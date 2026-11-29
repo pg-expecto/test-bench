@@ -73,3 +73,7 @@ pg_conf_params:
   log_rotation_age: "1d"
   log_line_prefix: "%m| %d| %a| %u| %h| %p| %e| "
   log_truncate_on_rotation: "on"
+
+# Путь к keyring-файлу ключа репозитория PGDG
+pgdg_keyring_path: /usr/share/keyrings/postgresql-archive-keyring.gpg
+
