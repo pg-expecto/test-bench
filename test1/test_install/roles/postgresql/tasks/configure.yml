@@ -3,6 +3,7 @@
   ansible.builtin.stat:
     path: "{{ pg_config_dir }}/postgresql.conf"
   register: pg_cluster_conf
+  become: true
 
 - name: Создание кластера в кастомном каталоге данных
   ansible.builtin.command:
@@ -13,19 +14,21 @@
       -- --waldir={{ pg_wal_dir }}
     creates: "{{ pg_config_dir }}/postgresql.conf"
   when: not pg_cluster_conf.stat.exists
+  become: true
 
-- name: Проверка параметров в postgresql.conf
+# Параметры: базовые из роли + pg_conf_params из defaults.
+# Значения хранятся в defaults БЕЗ кавычек — кавычки добавляет задача.
+- name: Настройка параметров postgresql.conf
   ansible.builtin.lineinfile:
     path: "{{ pg_config_dir }}/postgresql.conf"
     regexp: '^#?\s*{{ item.key }}\s*='
     line: "{{ item.key }} = '{{ item.value }}'"
     state: present
     backup: true
-  loop:
-    - { key: listen_addresses, value: "{{ pg_listen_addresses }}" }
-    - { key: port,             value: "{{ pg_port }}" }
-    - { key: log_directory,    value: "{{ pg_log_dir }}" }
-    - { key: data_directory,   value: "{{ pg_data_dir }}" }
+  loop: "{{ pg_base_conf_params + (pg_conf_params | dict2items) }}"
+  loop_control:
+    label: "{{ item.key }}"
+  become: true
   notify: restart postgresql
 
 - name: Запуск и автозапуск кластера
@@ -33,3 +36,4 @@
     name: "postgresql@{{ pg_version }}-main"
     state: started
     enabled: true
+  become: true
