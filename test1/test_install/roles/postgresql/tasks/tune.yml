@@ -25,14 +25,13 @@
   retries: 10
   delay: 3
 
-
-
 - name: Регистрация расширений
   community.postgresql.postgresql_ext:
+    login_db: postgres
     name: "{{ item }}"
-    db: postgres
   loop:
     - pg_stat_statements
     - pg_wait_sampling
   become: true
   become_user: postgres
+
