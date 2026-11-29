@@ -1,0 +1,15 @@
+---
+- name: Создание скрипта tune_after_install.sh
+  ansible.builtin.template:
+    src: tune_after_install.sh.j2
+    dest: /usr/local/bin/tune_after_install.sh
+    owner: root
+    group: root
+    mode: "0750"
+    backup: true
+  notify: restart postgresql
+
+- name: Выполнение tune_after_install.sh
+  ansible.builtin.command: /usr/local/bin/tune_after_install.sh
+  changed_when: true
+  notify: restart postgresql

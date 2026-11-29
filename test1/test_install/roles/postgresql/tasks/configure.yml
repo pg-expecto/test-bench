@@ -1,0 +1,35 @@
+---
+- name: Проверка существования кластера
+  ansible.builtin.stat:
+    path: "{{ pg_config_dir }}/postgresql.conf"
+  register: pg_cluster_conf
+
+- name: Создание кластера в кастомном каталоге данных
+  ansible.builtin.command:
+    cmd: >-
+      pg_createcluster {{ pg_version }} main
+      --user {{ pg_service_user }}
+      --datadir {{ pg_data_dir }}
+      -- --waldir={{ pg_wal_dir }}
+    creates: "{{ pg_config_dir }}/postgresql.conf"
+  when: not pg_cluster_conf.stat.exists
+
+- name: Проверка параметров в postgresql.conf
+  ansible.builtin.lineinfile:
+    path: "{{ pg_config_dir }}/postgresql.conf"
+    regexp: '^#?\s*{{ item.key }}\s*='
+    line: "{{ item.key }} = '{{ item.value }}'"
+    state: present
+    backup: true
+  loop:
+    - { key: listen_addresses, value: "{{ pg_listen_addresses }}" }
+    - { key: port,             value: "{{ pg_port }}" }
+    - { key: log_directory,    value: "{{ pg_log_dir }}" }
+    - { key: data_directory,   value: "{{ pg_data_dir }}" }
+  notify: restart postgresql
+
+- name: Запуск и автозапуск кластера
+  ansible.builtin.systemd:
+    name: "postgresql@{{ pg_version }}-main"
+    state: started
+    enabled: true

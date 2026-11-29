@@ -1,0 +1,16 @@
+---
+- name: Установка пакетов и репозитория PGDG
+  ansible.builtin.include_tasks: install.yml
+  tags: install
+
+- name: Создание учетной записи и каталогов
+  ansible.builtin.include_tasks: dirs.yml
+  tags: dirs
+
+- name: Создание и настройка кластера
+  ansible.builtin.include_tasks: configure.yml
+  tags: configure
+
+- name: Пост-инсталляционная настройка (tune_after_install.sh)
+  ansible.builtin.include_tasks: tune.yml
+  tags: tune

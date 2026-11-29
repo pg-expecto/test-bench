@@ -1,0 +1,71 @@
+---
+# ─── Блок проверок: ничего не меняем, пока не убедились в окружении ───
+- name: Сбор фактов о файловых системах (если факты не собраны)
+  ansible.builtin.setup:
+    filter:
+      - ansible_mounts
+  when: ansible_mounts is not defined
+
+- name: Проверка точек монтирования для каталогов PostgreSQL
+  ansible.builtin.assert:
+    that:
+      - item in (ansible_mounts | map(attribute='mount') | list)
+    fail_msg: >-
+      Точка монтирования {{ item }} не найдена.
+      Смонтируйте диск средствами LVM/cloud-init/fstab до запуска роли
+      или удалите путь из pg_mount_points, если он не на отдельной ФС.
+    success_msg: "Точка монтирования {{ item }} обнаружена"
+  loop: "{{ pg_mount_points }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Проверка свободного места на точках монтирования
+  ansible.builtin.assert:
+    that:
+      - (ansible_mounts | selectattr('mount', 'equalto', item) | list | first).size_available >= pg_min_free_bytes
+    fail_msg: >-
+      На {{ item }} свободного места меньше заданного минимума
+      ({{ pg_min_free_bytes }} байт).
+    success_msg: "На {{ item }} достаточно места"
+  loop: "{{ pg_mount_points }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Создание учетной записи владельца сервиса
+  ansible.builtin.user:
+    name: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    shell: /bin/bash
+    system: true
+    state: present
+
+# Родительские каталоги: владелец root, права 0755
+- name: Создание родительских каталогов
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /data
+    - /wal
+    - /log
+  loop_control:
+    label: "{{ item }}"
+
+# Листовые каталоги: владелец postgres
+- name: Создание рабочих каталогов PostgreSQL
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ pg_data_dir }}",   mode: "0700" }
+    - { path: "{{ pg_wal_dir }}",    mode: "0700" }
+    - { path: "{{ pg_log_dir }}",    mode: "0750" }
+    - { path: "{{ pg_backup_dir }}", mode: "0750" }
+  loop_control:
+    label: "{{ item.path }}"
