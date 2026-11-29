@@ -1,0 +1,3 @@
+---
+# Файл под vault-секреты (например, пароли пользователей БД).
+# Пример использования: ansible-vault encrypt roles/postgresql/vars/secret.yml
