@@ -1,4 +1,3 @@
----
 - name: Создание скрипта tune_after_install.sh
   ansible.builtin.template:
     src: tune_after_install.sh.j2
@@ -7,18 +6,24 @@
     group: root
     mode: "0750"
     backup: true
-  become: true
 
 - name: Выполнение tune_after_install.sh
   ansible.builtin.command: /usr/local/bin/tune_after_install.sh
-  changed_when: true
+  changed_when: false
   become: true
-  notify: restart postgresql
 
-# Если параметры менялись — рестарт нужно выполнить ДО создания расширений,
-# иначе расширения не увидят preload-библиотеки
 - name: Применение параметров — рестарт кластера
   ansible.builtin.meta: flush_handlers
+
+- name: Ожидание готовности PostgreSQL
+  community.postgresql.postgresql_ping:
+    db: postgres
+  become: true
+  become_user: postgres
+  register: pg_ready
+  until: pg_ready.is_available
+  retries: 10
+  delay: 3
 
 - name: Регистрация расширений
   community.postgresql.postgresql_ext:
