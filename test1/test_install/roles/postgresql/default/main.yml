@@ -2,6 +2,17 @@
 # Версия по умолчанию; фактическое значение приходит из vars_prompt / AWX survey
 pg_version: "17"
 
+# Системные пакеты
+pg_extra_packages:
+  - postgresql-contrib
+  - postgresql-{{ pg_version }}-pg-wait-sampling
+  - zip
+  - sysstat      # даёт iostat
+  - procps       # даёт vmstat
+
+# Репозиторий PGDG (нужен для pg-wait-sampling, если PostgreSQL ставится не из него)
+pgdg_repo_enabled: true
+
 # Пакеты дистрибутива PGDG
 pg_packages:
   - "postgresql-{{ pg_version }}"
