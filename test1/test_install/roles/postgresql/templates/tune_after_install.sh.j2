@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # tune_after_install.sh — корректировка конфигурации после инсталляции
 # Генерируется ролью postgresql; значения берутся из переменных роли.
+# Параметры preload/логирования задаёт configure.yml (pg_conf_params) —
+# здесь их дублировать не нужно.
 set -euo pipefail
 
-PG_VERSION="{{ pg_version }}"
-CONF="/etc/postgresql/${PG_VERSION}/main/postgresql.conf"
-LOG_DIR="{{ pg_log_dir }}"
+CONF="{{ pg_config_dir }}/postgresql.conf"
 DATA_DIR="{{ pg_data_dir }}"
+LOG_DIR="{{ pg_log_dir }}"
 
 log() { echo "[tune] $(date '+%F %T') ${*}"; }
 
+# Разделитель sed — '~': значения вида '%m| %d| ...' содержат '|' и сломали бы '|'
 set_param() {
   local name="$1" value="$2"
   if grep -qE "^#?[[:space:]]*${name}[[:space:]]*=" "${CONF}"; then
-    sed -ri "s|^#?[[:space:]]*${name}[[:space:]]*=.*|${name} = '${value}'|" "${CONF}"
+    sed -ri "s~^#?[[:space:]]*${name}[[:space:]]*=.*~${name} = '${value}'~" "${CONF}"
   else
     printf "%s = '%s'\n" "${name}" "${value}" >> "${CONF}"
   fi
@@ -24,8 +26,6 @@ set_param shared_buffers        "{{ pg_shared_buffers }}"
 set_param effective_cache_size  "{{ pg_effective_cache_size }}"
 set_param max_connections       "{{ pg_max_connections }}"
 set_param wal_keep_size         "{{ pg_wal_keep_size }}"
-set_param log_directory         "${LOG_DIR}"
-set_param logging_collector     "on"
 
 for d in "${DATA_DIR}" "${LOG_DIR}"; do
   if [ ! -d "${d}" ]; then
