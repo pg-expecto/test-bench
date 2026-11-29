@@ -1,0 +1,44 @@
+---
+# Версия по умолчанию; фактическое значение приходит из vars_prompt / AWX survey
+pg_version: "17"
+
+# Пакеты дистрибутива PGDG
+pg_packages:
+  - "postgresql-{{ pg_version }}"
+  - "postgresql-client-{{ pg_version }}"
+  - python3-psycopg2
+
+# Пути хранения (по требованиям задания)
+pg_data_dir: /data/pg_data
+pg_wal_dir: /wal/pg_wal
+pg_log_dir: /log/pg_log
+pg_backup_dir: /backup
+pg_config_dir: "/etc/postgresql/{{ pg_version }}/main"
+
+# Учетная запись владельца сервиса
+pg_service_user: postgres
+pg_service_group: postgres
+
+# Параметры кластера
+pg_listen_addresses: "*"
+pg_port: 5432
+pg_shared_buffers: "256MB"
+pg_effective_cache_size: "768MB"
+pg_max_connections: 100
+pg_wal_keep_size: "512MB"
+
+# Ключ и репозиторий PGDG
+pgdg_key_url: https://www.postgresql.org/media/keys/ACCC4CF8.asc
+pgdg_keyring_path: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+pgdg_sources_path: /etc/apt/sources.list.d/pgdg.sources
+
+# Точки монтирования, которые должны существовать ДО запуска роли.
+# Если /backup не на отдельном диске — уберите его из списка.
+pg_mount_points:
+  - /data
+  - /wal
+  - /log
+  - /backup
+
+# Минимум свободного места на точке монтирования (байты). 10 GiB.
+pg_min_free_bytes: 10737418240
