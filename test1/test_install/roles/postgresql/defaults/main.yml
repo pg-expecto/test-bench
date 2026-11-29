@@ -75,5 +75,4 @@ pg_conf_params:
   log_truncate_on_rotation: "on"
 
 # Путь к keyring-файлу ключа репозитория PGDG
-pgdg_keyring_path: /usr/share/keyrings/postgresql-archive-keyring.gpg
 
