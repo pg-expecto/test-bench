@@ -7,9 +7,25 @@
     group: root
     mode: "0750"
     backup: true
-  notify: restart postgresql
+  become: true
 
 - name: Выполнение tune_after_install.sh
   ansible.builtin.command: /usr/local/bin/tune_after_install.sh
   changed_when: true
+  become: true
   notify: restart postgresql
+
+# Если параметры менялись — рестарт нужно выполнить ДО создания расширений,
+# иначе расширения не увидят preload-библиотеки
+- name: Применение параметров — рестарт кластера
+  ansible.builtin.meta: flush_handlers
+
+- name: Регистрация расширений
+  community.postgresql.postgresql_ext:
+    name: "{{ item }}"
+    db: postgres
+  loop:
+    - pg_stat_statements
+    - pg_wait_sampling
+  become: true
+  become_user: postgres
