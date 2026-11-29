@@ -8,8 +8,9 @@
       - gnupg
     state: present
     update_cache: true
+  become: true
 
-# FIX: каталог /usr/share/postgresql-common/pgdg создаётся пакетом
+# Каталог /usr/share/postgresql-common/pgdg создаётся пакетом
 # postgresql-common, который на этом этапе ещё не установлен.
 # Без этой задачи get_url падает с "Destination ... does not exist".
 - name: Создание каталога для ключа репозитория PGDG
@@ -19,28 +20,35 @@
     owner: root
     group: root
     mode: "0755"
+  become: true
 
 - name: Скачивание ключа репозитория PGDG
   ansible.builtin.get_url:
     url: "{{ pgdg_key_url }}"
     dest: "{{ pgdg_keyring_path }}"
     mode: "0644"
+  become: true
 
 - name: Подключение репозитория PGDG
   ansible.builtin.template:
     src: pgdg.sources.j2
     dest: "{{ pgdg_sources_path }}"
     mode: "0644"
-  notify: apt update
+  become: true
+  notify: restart postgresql
 
 - name: Запрет автосоздания кластера при установке пакета
   ansible.builtin.copy:
     dest: /etc/postgresql-common/createconf.d/main.conf
     content: "create_main_cluster = false\n"
     mode: "0644"
+  become: true
 
-- name: Установка пакетов PostgreSQL
+# PGDG уже подключён строкой выше, поэтому pg-wait-sampling
+# и contrib ставятся одним вызовом вместе с сервером
+- name: Установка пакетов PostgreSQL и доп. пакетов
   ansible.builtin.apt:
-    name: "{{ pg_packages }}"
+    name: "{{ pg_packages + pg_extra_packages }}"
     state: present
     update_cache: true
+  become: true
