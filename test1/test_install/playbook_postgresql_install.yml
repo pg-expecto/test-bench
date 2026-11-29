@@ -1,0 +1,12 @@
+---
+- name: Установка и настройка PostgreSQL
+  hosts: psql_nodes
+  gather_facts: true
+  become: true
+  vars_prompt:
+    - name: pg_version
+      prompt: "Введите версию PostgreSQL для установки (например, 16/17/18)"
+      default: "17"
+      private: false
+  roles:
+    - postgresql

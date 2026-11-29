@@ -1,0 +1,13 @@
+---
+all:
+  children:
+    psql_nodes:
+      hosts:
+        psql1:
+          ansible_host: 192.168.0.105
+        psql2:
+          ansible_host: 192.168.0.108
+      vars:
+        ansible_user: test
+        ansible_become: true
+        ansible_python_interpreter: auto_silent
