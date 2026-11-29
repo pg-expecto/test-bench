@@ -16,8 +16,10 @@
   when: not pg_cluster_conf.stat.exists
   become: true
 
-# Параметры: базовые из роли + pg_conf_params из defaults.
-# Значения хранятся в defaults БЕЗ кавычек — кавычки добавляет задача.
+# FIX: объединённый loop — базовые параметры роли + pg_conf_params из
+# defaults/main.yml (там же preload-библиотеки и параметры логирования).
+# Значения в defaults хранятся БЕЗ кавычек — их добавляет эта задача,
+# поэтому дублирования кавычек не возникает.
 - name: Настройка параметров postgresql.conf
   ansible.builtin.lineinfile:
     path: "{{ pg_config_dir }}/postgresql.conf"
