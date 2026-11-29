@@ -17,13 +17,14 @@
 
 - name: Ожидание готовности PostgreSQL
   community.postgresql.postgresql_ping:
-    db: postgres
+    login_db: postgres
   become: true
   become_user: postgres
   register: pg_ready
   until: pg_ready.is_available | default(false)
   retries: 10
   delay: 3
+
 
 
 - name: Регистрация расширений
