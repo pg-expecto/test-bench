@@ -52,13 +52,22 @@
 При использовании `apt purge` каталоги удаляются автоматически; шаг выполняется как контрольный — для гарантированной очистки.
 
 1. Удалить каталоги данных и конфигурации:
+1.1 Каталоги данных по умолчанию
    ```bash
    sudo rm -rf /var/lib/postgresql
    sudo rm -rf /etc/postgresql
    sudo rm -rf /var/log/postgresql
    sudo rm -rf /var/run/postgresql
    ```
-2. Удалить системную учётную запись пользователя `postgres` (создавалась установщиком пакета):
+1.2 Кастомные каталоги данных
+   ```bash
+   sudo rm -rf /data/pg_data
+   sudo rm -rf /wal/pg_wal
+   sudo rm -rf /log/pg_log
+   sudo rm -f /backup/*
+   ```
+
+3. Удалить системную учётную запись пользователя `postgres` (создавалась установщиком пакета):
    ```bash
    sudo deluser --remove-home postgres
    ```
