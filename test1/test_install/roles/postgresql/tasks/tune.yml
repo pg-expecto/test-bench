@@ -21,9 +21,10 @@
   become: true
   become_user: postgres
   register: pg_ready
-  until: pg_ready.is_available
+  until: pg_ready.is_available | default(false)
   retries: 10
   delay: 3
+
 
 - name: Регистрация расширений
   community.postgresql.postgresql_ext:
