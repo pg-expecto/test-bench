@@ -1,0 +1,13 @@
+---
+- name: Пример задачи для psql-узлов
+  hosts: all
+  become: true
+  tasks:
+    - name: Показать версию ОС
+      ansible.builtin.debug:
+        msg: "{{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}"
+
+    - name: Проверить доступность SSH
+      ansible.builtin.wait_for:
+        port: 22
+        timeout: 5
