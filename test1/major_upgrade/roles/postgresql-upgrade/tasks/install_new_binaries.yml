@@ -1,20 +1,38 @@
 ---
 - name: Install PostgreSQL {{ pg_new_version }} packages
   ansible.builtin.apt:
-    name:
-      - "postgresql-{{ pg_new_version }}"
-      - "postgresql-client-{{ pg_new_version }}"
+    name: "{{ pg_new_packages }}"
     state: present
     update_cache: true
+  register: pg_install_new
 
-- name: Check whether the new cluster was auto-created by the package
+- name: Prevent auto-creation of new cluster during package install
+  ansible.builtin.copy:
+    dest: "/etc/postgresql/{{ pg_new_version }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0755"
+  when: pg_install_new is changed
+
+- name: Disable create_main_cluster for future installs
+  ansible.builtin.copy:
+    dest: /etc/postgresql-common/createcluster.d
+    content: "create_main_cluster = false\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when: pg_install_new is changed
+
+- name: Verify new binaries are present
   ansible.builtin.stat:
-    path: "{{ pg_new_datadir }}/PG_VERSION"
-  register: pg_new_cluster_exists
+    path: "{{ pg_new_bindir }}/pg_upgrade"
+  register: pg_new_pg_upgrade_after_install
 
-- name: Drop auto-created empty new cluster
-  ansible.builtin.command:
-    cmd: "pg_dropcluster --stop {{ pg_new_version }} main"
-  when: pg_new_cluster_exists.stat.exists
-  register: pg_dropcluster_result
-  changed_when: pg_dropcluster_result.rc == 0
+- name: Assert new binaries installed
+  ansible.builtin.assert:
+    that:
+      - pg_new_pg_upgrade_after_install.stat.exists
+    fail_msg: >-
+      После установки пакетов {{ pg_new_packages | join(', ') }} бинарник
+      {{ pg_new_bindir }}/pg_upgrade не найден. Проверьте вывод apt и репозиторий pgdg.

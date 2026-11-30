@@ -1,62 +1,99 @@
 ---
+- name: Ensure upgrade work directory exists
+  ansible.builtin.file:
+    path: "{{ pg_upgrade_dir }}"
+    state: directory
+    owner: "{{ pg_owner }}"
+    group: "{{ pg_owner }}"
+    mode: "0755"
+
 - name: Gather installed packages
   ansible.builtin.package_facts:
-    manager: auto
+    manager: apt
+
+- name: Collect installed postgresql client versions
+  ansible.builtin.set_fact:
+    pg_installed_versions: >-
+      {{ pg_installed_versions | default([]) +
+         [item.split('-')[-1]] }}
+  loop: "{{ ansible_facts.packages.keys() | select('match', '^' ~ pg_package_prefix ~ '-') | list }}"
+  when: item.split('-')[-1] | regex_search('^[0-9]+$')
+
+- name: Check that current version matches pg_old_version
+  ansible.builtin.assert:
+    that:
+      - pg_old_version in (pg_installed_versions | default([]))
+    fail_msg: >-
+      На сервере не найдены пакеты версии {{ pg_old_version }}.
+      Обнаружены: {{ pg_installed_versions | default([]) }}.
+      Сверьте pg_old_version в group_vars с фактической версией (pg_lsclusters).
 
 - name: Check whether new version binaries are installed
-  ansible.builtin.set_fact:
-    pg_new_packages_installed: >-
-      {{ ansible_facts.packages | select('match', 'postgresql-' ~ pg_new_version ~ '$') | list | length > 0 }}
+  ansible.builtin.stat:
+    path: "{{ pg_new_bindir }}/pg_upgrade"
+  register: pg_new_pg_upgrade
 
 - name: Stop host run until new binaries are installed
   ansible.builtin.meta: end_host
-  when: not pg_new_packages_installed
-
-- name: Verify free space on the data filesystem
-  ansible.builtin.shell: >-
-    df -BG --output=avail {{ pg_new_datadir | dirname }} | tail -1 | tr -d ' G'
-  register: pg_disk_avail
+  when: not pg_new_pg_upgrade.stat.exists
+  vars:
+    pg_upgrade_missing_packages: "{{ pg_new_packages | join(', ') }}"
   changed_when: false
+  failed_when: false
+  # Сообщение поясняет, что делать дальше
+  # Необходимо выполнить этап: --tags install-new (AWX: Tags = install-new)
 
-- name: Report free space
+- name: Report missing new binaries
   ansible.builtin.debug:
     msg: >-
-      Free space on the data filesystem: {{ pg_disk_avail.stdout }}G.
-      For pg_upgrade_transfer_mode={{ pg_upgrade_transfer_mode }}
-      make sure this is sufficient (copy mode needs roughly the DB size).
+      Бинарники версии {{ pg_new_version }} не найдены ({{ pg_new_bindir }}).
+      Запустите этап install-new (пакеты: {{ pg_new_packages | join(', ') }}), затем повторите pre-checks.
+  when: not pg_new_pg_upgrade.stat.exists
 
-- name: Run pg_upgrade compatibility check with the old cluster stopped
-  block:
-    - name: Ensure old cluster is stopped for the check
-      ansible.builtin.service:
-        name: "{{ pg_old_service }}"
-        state: stopped
+- name: Gather free disk space
+  ansible.builtin.set_fact:
+    pg_upgrade_disk_free: "{{ (ansible_mounts | selectattr('mount', 'equalto', '/var/lib/postgresql') | map(attribute='size_available') | list | first) if (ansible_mounts | selectattr('mount', 'equalto', '/var/lib/postgresql') | list) else (ansible_mounts | selectattr('mount', 'equalto', '/') | map(attribute='size_available') | list | first) }}"
 
-    - name: Run pg_upgrade --check
-      ansible.builtin.command:
-        cmd: >-
-          {{ pg_new_bindir }}/pg_upgrade
-          --old-bindir {{ pg_old_bindir }}
-          --new-bindir {{ pg_new_bindir }}
-          --old-datadir {{ pg_old_datadir }}
-          --new-datadir {{ pg_new_datadir }}
-          --check
-        chdir: "{{ pg_upgrade_workdir }}"
-      become_user: postgres
-      register: pg_upgrade_check
-      changed_when: false
+- name: Check disk space for copy mode
+  ansible.builtin.assert:
+    that:
+      - pg_upgrade_disk_free | int > 1073741824
+    fail_msg: >-
+      Свободного места на ФС с /var/lib/postgresql меньше 1 GiB.
+      В режиме {{ pg_upgrade_transfer_mode }} для миграции нужен запас примерно в размер кластера.
+  when: pg_upgrade_transfer_mode == 'copy'
 
-    - name: Report compatibility result
-      ansible.builtin.debug:
-        msg: "pg_upgrade --check passed."
-  rescue:
-    - name: Report compatibility failure
-      ansible.builtin.fail:
-        msg: >-
-          pg_upgrade --check failed. Inspect logs under
-          {{ pg_upgrade_workdir }} on the host.
+- name: Stop old cluster before pg_upgrade --check
+  ansible.builtin.systemd:
+    name: "{{ pg_old_service }}"
+    state: stopped
+  when: pg_new_pg_upgrade.stat.exists
 
-- name: Ensure old cluster is running again after the check
-  ansible.builtin.service:
+- name: Run pg_upgrade compatibility check
+  ansible.builtin.command: >-
+    {{ pg_new_bindir }}/pg_upgrade
+    --old-bindir {{ pg_old_bindir }}
+    --new-bindir {{ pg_new_bindir }}
+    --old-datadir {{ pg_old_data }}
+    --new-datadir {{ pg_new_data }}
+    --old-options "-c config_file={{ pg_old_conf }}/postgresql.conf"
+    --new-options "-c config_file={{ pg_new_conf }}/postgresql.conf"
+    --check
+    --link
+  args:
+    chdir: "{{ pg_upgrade_dir }}"
+  become_user: "{{ pg_owner }}"
+  register: pg_upgrade_check
+  changed_when: false
+  when: pg_new_pg_upgrade.stat.exists
+
+- name: Show pg_upgrade check output
+  ansible.builtin.debug:
+    msg: "{{ pg_upgrade_check.stdout | default('') }}"
+  when: pg_new_pg_upgrade.stat.exists
+
+- name: Restore old cluster after check
+  ansible.builtin.systemd:
     name: "{{ pg_old_service }}"
     state: started
+  when: pg_new_pg_upgrade.stat.exists

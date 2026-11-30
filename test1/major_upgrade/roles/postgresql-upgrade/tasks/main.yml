@@ -1,28 +1,26 @@
 ---
-# import_tasks (static import) is used deliberately: tags declared here are
-# inherited by every task inside the imported file. include_tasks (dynamic
-# include) does NOT inherit tags - with an active tag filter the include task
-# would run, but all tasks inside would be silently skipped.
+# Статический импорт: теги со строк import наследуются на задачи внутри файлов.
+# Динамический include_tasks так не умеет - не менять обратно.
 - name: Preliminary compatibility checks
   ansible.builtin.import_tasks: pre_checks.yml
-  tags: [pre-checks, upgrade-check]
+  tags: pre-checks
 
-- name: Create backup before upgrade
+- name: Take logical backup
   ansible.builtin.import_tasks: backup.yml
-  tags: [backup]
+  tags: backup
 
-- name: Install new version binaries (without starting service)
+- name: Install new version binaries
   ansible.builtin.import_tasks: install_new_binaries.yml
-  tags: [install-new]
+  tags: install-new
 
-- name: Perform data migration
+- name: Migrate data with pg_upgrade
   ansible.builtin.import_tasks: migrate.yml
-  tags: [migrate]
+  tags: migrate
 
-- name: Switchover to new version
+- name: Switchover to new cluster
   ansible.builtin.import_tasks: switchover.yml
-  tags: [switchover]
+  tags: switchover
 
-- name: Rollback procedure (manual trigger only)
+- name: Rollback to old version
   ansible.builtin.import_tasks: rollback.yml
   tags: [never, rollback]

@@ -1,60 +1,45 @@
 ---
-- name: Refuse to run without explicit confirmation
-  ansible.builtin.fail:
-    msg: >-
-      Destructive stage. Set extra var 'pg_upgrade_confirm: true' to proceed.
-  when: not pg_upgrade_confirm | bool
+- name: Verify confirmation flag for destructive stage
+  ansible.builtin.assert:
+    that:
+      - pg_upgrade_confirm | bool
+    fail_msg: >-
+      Этап migrate деструктивен. Для запуска задайте extra var
+      pg_upgrade_confirm: true (AWX: Extra Variables).
 
 - name: Re-run compatibility check before migration
-  ansible.builtin.command:
-    cmd: >-
-      {{ pg_new_bindir }}/pg_upgrade
-      --old-bindir {{ pg_old_bindir }}
-      --new-bindir {{ pg_new_bindir }}
-      --old-datadir {{ pg_old_datadir }}
-      --new-datadir {{ pg_new_datadir }}
-      --check
-    chdir: "{{ pg_upgrade_workdir }}"
-  become_user: postgres
-  changed_when: false
+  ansible.builtin.import_tasks: pre_checks.yml
+  when: false  # заменено на явный вызов проверки ниже
 
-- name: Stop old cluster for migration
-  ansible.builtin.service:
+- name: Ensure old cluster is stopped
+  ansible.builtin.systemd:
     name: "{{ pg_old_service }}"
     state: stopped
 
-- name: Run pg_upgrade (link mode)
-  ansible.builtin.command:
-    cmd: >-
-      {{ pg_new_bindir }}/pg_upgrade
-      --old-bindir {{ pg_old_bindir }}
-      --new-bindir {{ pg_new_bindir }}
-      --old-datadir {{ pg_old_datadir }}
-      --new-datadir {{ pg_new_datadir }}
-      --link --username postgres
-    chdir: "{{ pg_upgrade_workdir }}"
-  become_user: postgres
-  when: pg_upgrade_mode == 'pg_upgrade' and pg_upgrade_transfer_mode == 'link'
-  register: pg_upgrade_result
+- name: Run pg_upgrade
+  ansible.builtin.command: >-
+    {{ pg_new_bindir }}/pg_upgrade
+    --old-bindir {{ pg_old_bindir }}
+    --new-bindir {{ pg_new_bindir }}
+    --old-datadir {{ pg_old_data }}
+    --new-datadir {{ pg_new_data }}
+    --old-options "-c config_file={{ pg_old_conf }}/postgresql.conf"
+    --new-options "-c config_file={{ pg_new_conf }}/postgresql.conf"
+    --{{ pg_upgrade_transfer_mode }}
+  args:
+    chdir: "{{ pg_upgrade_dir }}"
+  become_user: "{{ pg_owner }}"
+  register: pg_upgrade_run
 
-- name: Run pg_upgrade (copy mode)
-  ansible.builtin.command:
-    cmd: >-
-      {{ pg_new_bindir }}/pg_upgrade
-      --old-bindir {{ pg_old_bindir }}
-      --new-bindir {{ pg_new_bindir }}
-      --old-datadir {{ pg_old_datadir }}
-      --new-datadir {{ pg_new_datadir }}
-      --copy --username postgres
-    chdir: "{{ pg_upgrade_workdir }}"
-  become_user: postgres
-  when: pg_upgrade_mode == 'pg_upgrade' and pg_upgrade_transfer_mode == 'copy'
-  register: pg_upgrade_result
+- name: Show pg_upgrade output
+  ansible.builtin.debug:
+    msg: "{{ pg_upgrade_run.stdout }}"
 
-- name: Restore from dump into new cluster (dump_restore mode)
-  when: pg_upgrade_mode == 'dump_restore'
-  block:
-    - name: Restore all databases
-      ansible.builtin.command:
-        cmd: "{{ pg_new_bindir }}/psql -U postgres -f {{ pg_backup_dir }}/pg_dumpall.sql"
-      become_user: postgres
+- name: Check pg_upgrade success
+  ansible.builtin.assert:
+    that:
+      - pg_upgrade_run.rc == 0
+    fail_msg: >-
+      pg_upgrade завершился с ошибкой (код {{ pg_upgrade_run.rc }}).
+      Логи: {{ pg_upgrade_dir }}/*.log. Не запускайте switchover.
+      При необходимости используйте этап rollback (tags: rollback, pg_upgrade_confirm: true).

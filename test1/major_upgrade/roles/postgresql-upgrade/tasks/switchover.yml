@@ -1,44 +1,82 @@
 ---
-- name: Refuse to run without explicit confirmation
-  ansible.builtin.fail:
-    msg: >-
-      Destructive stage. Set extra var 'pg_upgrade_confirm: true' to proceed.
-  when: not pg_upgrade_confirm | bool
+- name: Verify confirmation flag for destructive stage
+  ansible.builtin.assert:
+    that:
+      - pg_upgrade_confirm | bool
+    fail_msg: >-
+      Этап switchover деструктивен. Для запуска задайте extra var
+      pg_upgrade_confirm: true (AWX: Extra Variables).
 
-- name: Copy configuration from the old version directory
+- name: Ensure new config directory exists
+  ansible.builtin.file:
+    path: "{{ pg_new_conf }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0755"
+
+- name: Copy configuration files from old cluster
   ansible.builtin.copy:
-    src: "{{ pg_old_confdir }}/"
-    dest: "{{ pg_new_confdir }}/"
+    src: "{{ pg_old_conf }}/{{ item }}"
+    dest: "{{ pg_new_conf }}/{{ item }}"
     remote_src: true
     owner: postgres
     group: postgres
     mode: preserve
+  loop:
+    - postgresql.conf
+    - pg_hba.conf
+    - pg_ident.conf
+  failed_when: false
 
-- name: Point the new cluster configuration to its own data directory
+- name: Point new config to new data directory
   ansible.builtin.lineinfile:
-    path: "{{ pg_new_confdir }}/postgresql.conf"
-    line: "data_directory = '{{ pg_new_datadir }}'"
-    regexp: '^data_directory\s*=.*'
-    state: present
+    path: "{{ pg_new_conf }}/postgresql.conf"
+    regexp: '^data_directory\s*='
+    line: "data_directory = '{{ pg_new_data }}'"
+    create: true
+    owner: postgres
+    group: postgres
+    mode: "0644"
 
-- name: Start the new cluster
-  ansible.builtin.service:
+- name: Start new cluster
+  ansible.builtin.systemd:
     name: "{{ pg_new_service }}"
     state: started
     enabled: true
 
+- name: Wait for new cluster to accept connections
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 5432
+    timeout: 120
+
 - name: Update extensions
-  ansible.builtin.command:
-    cmd: >-
-      {{ pg_new_bindir }}/psql -U postgres -d postgres
-      -c "ALTER EXTENSION {{ item }} UPDATE"
-  become_user: postgres
-  loop: "{{ pg_extensions | default([]) }}"
+  ansible.builtin.command: >-
+    {{ pg_new_bindir }}/psql -U postgres -d postgres
+    -c "ALTER EXTENSION {{ item }} UPDATE;"
+  become_user: "{{ pg_owner }}"
+  loop: "{{ pg_extensions_to_update | default([]) }}"
+  when: pg_extensions_to_update | default([]) | length > 0
   failed_when: false
 
-- name: Refresh planner statistics in stages
-  ansible.builtin.command:
-    cmd: >-
-      {{ pg_new_bindir }}/vacuumdb -U postgres --all
-      --analyze-in-stages --jobs 4
-  become_user: postgres
+- name: Run analyze in stages
+  ansible.builtin.command: >-
+    {{ pg_new_bindir }}/vacuumdb --all --analyze-in-stages
+  become_user: "{{ pg_owner }}"
+  changed_when: true
+
+- name: Disable old cluster autostart
+  ansible.builtin.systemd:
+    name: "{{ pg_old_service }}"
+    enabled: false
+  failed_when: false
+
+- name: Show new cluster status
+  ansible.builtin.command: pg_lsclusters
+  register: pg_lsclusters_after
+  changed_when: false
+
+- name: Show cluster status
+  ansible.builtin.debug:
+    msg: "{{ pg_lsclusters_after.stdout }}"

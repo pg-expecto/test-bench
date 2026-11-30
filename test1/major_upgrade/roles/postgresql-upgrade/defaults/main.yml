@@ -1,30 +1,36 @@
 ---
-# Versions
+# Версии (переопределяются в group_vars)
 pg_old_version: 15
 pg_new_version: 16
 
-# Upgrade strategy: "pg_upgrade" or "dump_restore"
-pg_upgrade_mode: "pg_upgrade"
+# Пакеты новой версии, которые ставит этап install-new
+pg_new_packages:
+  - "postgresql-{{ pg_new_version }}"
+  - "postgresql-client-{{ pg_new_version }}"
 
-# File transfer method for pg_upgrade:
-#   link - fast, but the old cluster becomes unusable after migration
-#   copy - safer, the old cluster stays runnable, needs ~full DB size of free space
-pg_upgrade_transfer_mode: "copy"
+# Префикс пакетов текущей версии (для pre-checks)
+pg_package_prefix: "postgresql"
 
-# Paths (Debian/Ubuntu layout)
+# Каталоги бинарников (вычисляются из версий, можно переопределить)
 pg_old_bindir: "/usr/lib/postgresql/{{ pg_old_version }}/bin"
-pg_old_datadir: "/var/lib/postgresql/{{ pg_old_version }}/main"
-pg_old_confdir: "/etc/postgresql/{{ pg_old_version }}/main"
-pg_old_service: "postgresql@{{ pg_old_version }}-main"
-
 pg_new_bindir: "/usr/lib/postgresql/{{ pg_new_version }}/bin"
-pg_new_datadir: "/var/lib/postgresql/{{ pg_new_version }}/main"
-pg_new_confdir: "/etc/postgresql/{{ pg_new_version }}/main"
-pg_new_service: "postgresql@{{ pg_new_version }}-main"
 
-# Working area for dumps, logs and pg_upgrade
-pg_upgrade_workdir: "/var/lib/postgresql/upgrade"
-pg_backup_dir: "{{ pg_upgrade_workdir }}/backup"
+# Каталоги данных (Debian-раскладка)
+pg_old_data: "/var/lib/postgresql/{{ pg_old_version }}/main"
+pg_new_data: "/var/lib/postgresql/{{ pg_new_version }}/main"
+pg_old_conf: "/etc/postgresql/{{ pg_old_version }}/main"
+pg_new_conf: "/etc/postgresql/{{ pg_new_version }}/main"
 
-# Destructive stages require this flag set to true
+# Режим pg_upgrade: link быстрее, но требует одну файловую систему;
+# copy безопаснее и позволяет откат без восстановления из дампа
+pg_upgrade_transfer_mode: copy
+
+# Каталог для дампа и рабочих файлов
+pg_upgrade_dir: /var/lib/postgresql/upgrade
+
+# Защитный флаг для деструктивных этапов (migrate, switchover, rollback)
 pg_upgrade_confirm: false
+
+# Владелец и сервисы
+pg_owner: postgres
+pg_service_prefix: postgresql

@@ -1,45 +1,31 @@
-# PostgreSQL major upgrade role (postgresql-upgrade)
+# Major PostgreSQL upgrade (Ansible role)
 
-Пошаговое мажорное обновление PostgreSQL (по умолчанию 15 -> 16) для группы
-`psql_nodes`. Этапы запускаются по тегам, деструктивные шаги требуют явного
-подтверждения.
+Обновление кластера PostgreSQL с {{ pg_old_version }} на {{ pg_new_version }}
+через pg_upgrade. Этапы разделены тегами, деструктивные шаги защищены флагом
+`pg_upgrade_confirm`.
 
-## Этапы и теги
+## Инвентарь
 
-| Тег | Что делает | Деструктивно |
-|---|---|---|
-| `pre-checks` | Остановка старого кластера, `pg_upgrade --check`, место на диске | нет |
-| `backup` | `pg_dumpall` в `/var/lib/postgresql/upgrade/backup` | нет |
-| `install-new` | Пакеты новой версии, удаление авто-созданного кластера | нет |
-| `migrate` | `pg_upgrade --copy/--link` или dump/restore | да |
-| `switchover` | Перенос конфигов, запуск, `ALTER EXTENSION`, `ANALYZE` | да |
-| `rollback` | Только явный запуск: `tags: rollback` | да |
+Группа `psql_nodes` (в AWX используется инвентарь `psql-nodes`, hosts.ini — для ручных запусков).
 
-Деструктивные этапы (`migrate`, `switchover`, `rollback`) выполняются только
-с extra var `pg_upgrade_confirm: true`.
+## Переменные
 
-## Запуск в AWX
+Основные: `pg_old_version`, `pg_new_version`, `pg_new_packages`,
+`pg_upgrade_transfer_mode` (copy|link), `pg_upgrade_dir`, `pg_upgrade_confirm`.
 
-Job Template: `major_upgrade-postgresql-github`, проект
-`test-bench-major_upgrade-GitHub`, инвентарь `psql-nodes` (группа
-`psql_nodes`, хосты `psql1`, `psql2`), плейбук
-`test1/major_upgrade/playbook-upgrade.yml`.
+## Запуск в AWX (Job Template: major_upgrade-postgresql-github)
 
-Порядок на одном хосте (Limit = имя хоста, например `psql1`):
+| # | Limit | Tags | Extra Variables | Этап |
+|---|-------|------|-----------------|------|
+| 1 | `psql2` | `backup` | — | Логический дамп в `{{ pg_upgrade_dir }}/backup` |
+| 2 | `psql2` | `install-new` | — | Установка пакетов новой версии |
+| 3 | `psql2` | `pre-checks` | — | `pg_upgrade --check`, совместимость |
+| 4 | `psql2` | `migrate,switchover` | `pg_upgrade_confirm: true` | Миграция и переключение |
 
-| # | Tags | Extra Variables |
-|---|---|---|
-| 1 | `pre-checks` | — |
-| 2 | `backup,install-new` | — |
-| 3 | `migrate,switchover` | `pg_upgrade_confirm: true` |
-| 4 (аварийный) | `rollback` | `pg_upgrade_confirm: true` |
+Этап `rollback` (`pg_upgrade_confirm: true`) — только при сбое.
 
-Реплики обновляются первыми, мастер — последним. `serial: 1` в плейбуке
-не даёт задеть два сервера одновременно.
+## Замечания
 
-## Примечания
-
-- AWX не читает `requirements.yml` из подкаталогов проекта, поэтому копия
-  файла лежит рядом с ролью — для запусков вне AWX.
-- Инвентарь в `inventory/` нужен только для ручных запусков с командной
-  строки; в AWX используется инвентарь `psql-nodes`.
+- Реплики обновляются первыми, мастер — последним.
+- В режиме `copy` требуется свободное место ~ размер кластера.
+- В режиме `link` откат без дампа невозможен.

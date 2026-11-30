@@ -1,31 +1,34 @@
 ---
-- name: Create working directories
+- name: Ensure backup directory exists
   ansible.builtin.file:
-    path: "{{ item }}"
+    path: "{{ pg_upgrade_dir }}/backup"
     state: directory
-    owner: postgres
-    group: postgres
+    owner: "{{ pg_owner }}"
+    group: "{{ pg_owner }}"
     mode: "0700"
-  loop:
-    - "{{ pg_upgrade_workdir }}"
-    - "{{ pg_backup_dir }}"
-    - "{{ _pg_upgrade_logdir }}"
 
-- name: Dump all databases with pg_dumpall
-  ansible.builtin.command:
-    cmd: "{{ pg_old_bindir }}/pg_dumpall -U postgres -f {{ pg_backup_dir }}/pg_dumpall.sql"
-  become_user: postgres
+- name: Record backup start time
+  ansible.builtin.set_fact:
+    pg_backup_started: "{{ ansible_date_time.iso8601 }}"
+
+- name: Run pg_dumpall
+  ansible.builtin.command: >-
+    {{ pg_old_bindir }}/pg_dumpall
+    --file {{ pg_upgrade_dir }}/backup/dumpall.sql
+  become_user: "{{ pg_owner }}"
   register: pg_dumpall_result
   changed_when: pg_dumpall_result.rc == 0
 
-- name: Verify the dump is not empty
+- name: Check dump is not empty
   ansible.builtin.stat:
-    path: "{{ pg_backup_dir }}/pg_dumpall.sql"
-  register: pg_dump_stat
+    path: "{{ pg_upgrade_dir }}/backup/dumpall.sql"
+  register: pg_dump_file
 
-- name: Fail if the dump looks empty
-  ansible.builtin.fail:
-    msg: >-
-      Backup produced {{ pg_dump_stat.stat.size | default(0) }} bytes.
-      Do not proceed until a valid dump exists.
-  when: (pg_dump_stat.stat.size | default(0)) | int < 1024
+- name: Assert dump file size is reasonable
+  ansible.builtin.assert:
+    that:
+      - pg_dump_file.stat.exists
+      - pg_dump_file.stat.size | int > 1024
+    fail_msg: >-
+      Дамп отсутствует или подозрительно мал ({{ pg_dump_file.stat.size | default(0) }} байт).
+      Проверьте права и логи PostgreSQL, НЕ продолжайте миграцию без рабочей резервной копии.

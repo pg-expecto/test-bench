@@ -1,3 +1,4 @@
 ---
-# Internal computed values, not meant to be overridden
-_pg_upgrade_logdir: "{{ pg_upgrade_workdir }}/logs"
+# Вычисляемые значения, редко требующие переопределения
+pg_old_service: "{{ pg_service_prefix }}@{{ pg_old_version }}-main"
+pg_new_service: "{{ pg_service_prefix }}@{{ pg_new_version }}-main"

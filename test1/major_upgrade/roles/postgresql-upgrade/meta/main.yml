@@ -1,11 +1,2 @@
 ---
-galaxy_info:
-  author: pg-expecto
-  description: Major version upgrade for PostgreSQL (e.g. 15 -> 16)
-  license: MIT
-  min_ansible_version: "2.11"
-  platforms:
-    - name: Debian
-    - name: Ubuntu
-
 dependencies: []

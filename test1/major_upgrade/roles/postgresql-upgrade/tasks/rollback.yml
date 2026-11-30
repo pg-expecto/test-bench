@@ -1,48 +1,80 @@
 ---
-- name: Refuse to run without explicit confirmation
-  ansible.builtin.fail:
-    msg: >-
-      Destructive stage. Set extra var 'pg_upgrade_confirm: true' to proceed.
-  when: not pg_upgrade_confirm | bool
+# Аварийный этап: выполняется ТОЛЬКО при явном --tags rollback.
+# Тег never предотвращает случайный запуск в составе полного прогона.
+- name: Verify confirmation flag for rollback
+  ansible.builtin.assert:
+    that:
+      - pg_upgrade_confirm | bool
+    fail_msg: >-
+      Этап rollback деструктивен. Для запуска задайте extra var
+      pg_upgrade_confirm: true (AWX: Extra Variables).
 
-- name: Stop the new cluster
-  ansible.builtin.service:
+- name: Stop new cluster
+  ansible.builtin.systemd:
     name: "{{ pg_new_service }}"
     state: stopped
+    enabled: false
+  failed_when: false
 
-- name: Switch back to the intact old cluster (pg_upgrade in copy mode)
-  when: pg_upgrade_mode == 'pg_upgrade' and pg_upgrade_transfer_mode == 'copy'
-  block:
-    - name: Start the old cluster
-      ansible.builtin.service:
-        name: "{{ pg_old_service }}"
-        state: started
+- name: Re-create old cluster from dump (copy mode was used)
+  ansible.builtin.command: >-
+    {{ pg_old_bindir }}/initdb
+    --pgdata {{ pg_old_data }}
+    --username postgres
+    --auth trust
+  args:
+    creates: "{{ pg_old_data }}/PG_VERSION"
+  become_user: "{{ pg_owner }}"
+  when: pg_upgrade_transfer_mode == 'copy'
 
-    - name: Confirm rollback method
-      ansible.builtin.debug:
-        msg: "The old cluster was never modified in copy mode; it is running again."
+- name: Restore old configuration
+  ansible.builtin.copy:
+    src: "{{ pg_new_conf }}/"
+    dest: "{{ pg_old_conf }}/"
+    remote_src: true
+    owner: postgres
+    group: postgres
+    mode: preserve
+  failed_when: false
+  when: pg_upgrade_transfer_mode == 'copy'
 
-- name: Rebuild the old cluster from the dump (link or dump_restore mode)
-  when: pg_upgrade_transfer_mode == 'link' or pg_upgrade_mode == 'dump_restore'
-  block:
-    - name: Recreate the old cluster
-      ansible.builtin.command:
-        cmd: "pg_createcluster {{ pg_old_version }} main"
-      register: pg_createcluster_result
-      changed_when: pg_createcluster_result.rc == 0
+- name: Point old config to old data directory
+  ansible.builtin.lineinfile:
+    path: "{{ pg_old_conf }}/postgresql.conf"
+    regexp: '^data_directory\s*='
+    line: "data_directory = '{{ pg_old_data }}'"
+    create: true
+    owner: postgres
+    group: postgres
+    mode: "0644"
+  when: pg_upgrade_transfer_mode == 'copy'
 
-    - name: Restore the dump into the old cluster
-      ansible.builtin.command:
-        cmd: "{{ pg_old_bindir }}/psql -U postgres -f {{ pg_backup_dir }}/pg_dumpall.sql"
-      become_user: postgres
+- name: Restore dump into old cluster
+  ansible.builtin.command: >-
+    {{ pg_old_bindir }}/psql
+    --file {{ pg_upgrade_dir }}/backup/dumpall.sql
+    --username postgres
+    --port 5432
+  become_user: "{{ pg_owner }}"
+  when: pg_upgrade_transfer_mode == 'copy'
+  changed_when: true
 
-    - name: Start the old cluster
-      ansible.builtin.service:
-        name: "{{ pg_old_service }}"
-        state: started
+- name: Start old cluster
+  ansible.builtin.systemd:
+    name: "{{ pg_old_service }}"
+    state: started
+    enabled: true
 
-- name: Warn about data written after the backup
+- name: Wait for old cluster to accept connections
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 5432
+    timeout: 120
+
+- name: Warn about link mode rollback
   ansible.builtin.debug:
     msg: >-
-      Rollback restored the state as of the pg_dumpall backup.
-      All changes made after the backup are lost.
+      Режим link не позволяет простого отката: данные старого кластера
+      преобразованы через жёсткие ссылки. При сбое используйте восстановление
+      из дампа ({{ pg_upgrade_dir }}/backup/dumpall.sql) или бэкап виртуальной машины.
+  when: pg_upgrade_transfer_mode == 'link'
