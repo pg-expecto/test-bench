@@ -1,0 +1,9 @@
+---
+# Значения по умолчанию для группы dbservers.
+# Для продакшена используйте безопасный режим copy.
+pg_old_version: "15"
+pg_new_version: "16"
+pg_upgrade_mode: "pg_upgrade"
+pg_upgrade_transfer_mode: "copy"
+pg_extensions_to_upgrade: []
+pg_upgrade_confirm: false

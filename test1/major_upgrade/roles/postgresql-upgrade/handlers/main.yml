@@ -1,0 +1,13 @@
+---
+- name: Stop old PostgreSQL cluster
+  ansible.builtin.service:
+    name: "{{ pg_old_service }}"
+    state: stopped
+  listen: "stop old cluster"
+
+- name: Start new PostgreSQL cluster
+  ansible.builtin.service:
+    name: "{{ pg_new_service }}"
+    state: started
+    enabled: true
+  listen: "start new cluster"

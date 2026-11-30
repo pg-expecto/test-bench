@@ -1,0 +1,7 @@
+---
+- name: Major PostgreSQL upgrade
+  hosts: dbservers
+  become: true
+  serial: 1   # по одному серверу за раз — реплики/мастера обновляются последовательно
+  roles:
+    - role: postgresql-upgrade

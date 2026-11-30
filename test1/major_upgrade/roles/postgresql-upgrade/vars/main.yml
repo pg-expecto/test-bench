@@ -1,0 +1,14 @@
+---
+# Вычисляемые пути (Debian/Ubuntu). Не переопределяйте напрямую —
+# меняйте pg_old_version / pg_new_version / pg_cluster_name в defaults.
+pg_old_bindir: "/usr/lib/postgresql/{{ pg_old_version }}/bin"
+pg_new_bindir: "/usr/lib/postgresql/{{ pg_new_version }}/bin"
+
+pg_old_datadir: "/var/lib/postgresql/{{ pg_old_version }}/{{ pg_cluster_name }}"
+pg_new_datadir: "/var/lib/postgresql/{{ pg_new_version }}/{{ pg_cluster_name }}"
+
+pg_old_confdir: "/etc/postgresql/{{ pg_old_version }}/{{ pg_cluster_name }}"
+pg_new_confdir: "/etc/postgresql/{{ pg_new_version }}/{{ pg_cluster_name }}"
+
+pg_old_service: "postgresql@{{ pg_old_version }}-{{ pg_cluster_name }}"
+pg_new_service: "postgresql@{{ pg_new_version }}-{{ pg_cluster_name }}"

@@ -1,0 +1,77 @@
+---
+# Этап migrate: непосредственная миграция данных.
+# Деструктивный этап — требует pg_upgrade_confirm: true.
+
+- name: Require explicit confirmation for destructive operation
+  ansible.builtin.assert:
+    that: pg_upgrade_confirm | bool
+    fail_msg: >-
+      Установите pg_upgrade_confirm: true (extra vars в AWX),
+      чтобы выполнить миграцию. Это деструктивная операция.
+
+# ---------- Стратегия pg_upgrade ----------
+
+- name: Stop old cluster before pg_upgrade
+  ansible.builtin.service:
+    name: "{{ pg_old_service }}"
+    state: stopped
+  when: pg_upgrade_mode == "pg_upgrade"
+
+- name: Re-run pg_upgrade compatibility check before real migration
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_new_bindir }}/pg_upgrade
+      --old-bindir {{ pg_old_bindir }}
+      --new-bindir {{ pg_new_bindir }}
+      --old-datadir {{ pg_old_datadir }}
+      --new-datadir {{ pg_new_datadir }}
+      --check
+    chdir: "{{ pg_upgrade_workdir }}"
+  become: true
+  become_user: "{{ pg_admin_user }}"
+  changed_when: false
+  when: pg_upgrade_mode == "pg_upgrade"
+
+- name: Run pg_upgrade ({{ pg_upgrade_transfer_mode }} mode)
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_new_bindir }}/pg_upgrade
+      --old-bindir {{ pg_old_bindir }}
+      --new-bindir {{ pg_new_bindir }}
+      --old-datadir {{ pg_old_datadir }}
+      --new-datadir {{ pg_new_datadir }}
+      --{{ pg_upgrade_transfer_mode }}
+      --username {{ pg_admin_user }}
+    chdir: "{{ pg_upgrade_workdir }}"
+  become: true
+  become_user: "{{ pg_admin_user }}"
+  register: pg_upgrade_result
+  when: pg_upgrade_mode == "pg_upgrade"
+
+- name: Show pg_upgrade summary
+  ansible.builtin.debug:
+    msg: "{{ pg_upgrade_result.stdout_lines | default([]) | difference(pg_upgrade_result.stderr_lines | default([])) | last | default('pg_upgrade завершён') }}"
+  when: pg_upgrade_mode == "pg_upgrade"
+
+# ---------- Стратегия dump/restore ----------
+
+- name: Create new empty cluster (dump_restore mode)
+  ansible.builtin.command:
+    cmd: "pg_createcluster {{ pg_new_version }} {{ pg_cluster_name }}"
+  when: pg_upgrade_mode == "dump_restore"
+
+- name: Restore dump into new cluster (dump_restore mode)
+  ansible.builtin.shell: >
+    {{ pg_new_bindir }}/psql
+    -U {{ pg_admin_user }}
+    -d postgres
+    -f {{ pg_latest_dump | default(pg_backup_file) }}
+  become: true
+  become_user: "{{ pg_admin_user }}"
+  register: pg_restore_result
+  when: pg_upgrade_mode == "dump_restore"
+
+- name: Show restore summary (dump_restore mode)
+  ansible.builtin.debug:
+    msg: "Восстановление завершено, ошибок psql: {{ pg_restore_result.stderr_lines | default([]) | length }}"
+  when: pg_upgrade_mode == "dump_restore"

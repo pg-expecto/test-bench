@@ -1,0 +1,43 @@
+---
+# ===== Версии PostgreSQL =====
+pg_old_version: "15"
+pg_new_version: "16"
+
+# ===== Режим обновления =====
+# pg_upgrade    — быстрый in-place переход через pg_upgrade
+# dump_restore  — медленнее, но предсказуемее: pg_dumpall + восстановление
+pg_upgrade_mode: "pg_upgrade"
+
+# Перенос файлов при pg_upgrade:
+#   link — почти мгновенно, без лишнего места, НО старый кластер после
+#          миграции становится непригодным для запуска;
+#   copy — старый кластер остаётся рабочим (можно откатиться переключением),
+#          но требуется свободное место, сопоставимое с размером БД.
+pg_upgrade_transfer_mode: "link"
+
+# Имя кластера в терминологии Debian/Ubuntu
+pg_cluster_name: "main"
+
+# Административный пользователь СУБД
+pg_admin_user: "postgres"
+
+# Каталоги для служебных файлов pg_upgrade и резервных копий
+pg_upgrade_workdir: "/var/lib/postgresql/upgrade"
+pg_backup_dir: "/var/lib/postgresql/upgrade/backup"
+
+# ===== Защитный флаг =====
+# Деструктивные этапы (migrate, switchover, rollback) выполняются только
+# при значении true. Защита от случайного запуска на продакшене.
+pg_upgrade_confirm: false
+
+# Порог свободного места (в ГБ) на томе с datadir для режима copy
+pg_min_free_space_gb: 20
+
+# Расширения, для которых после миграции выполнить ALTER EXTENSION ... UPDATE
+pg_extensions_to_upgrade: []
+
+# Пакеты новой версии (Debian/Ubuntu, репозиторий PGDG)
+pg_new_packages:
+  - "postgresql-{{ pg_new_version }}"
+  - "postgresql-client-{{ pg_new_version }}"
+  - "postgresql-contrib-{{ pg_new_version }}"
