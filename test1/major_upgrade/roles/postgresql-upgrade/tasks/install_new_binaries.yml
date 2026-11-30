@@ -1,34 +1,26 @@
 ---
-# Этап install-new: ставим пакеты новой версии, но НЕ создаём
-# и НЕ запускаем новый кластер. Репозиторий PGDG считается
-# уже подключённым ролью установки (test_install).
-
-- name: Disable automatic cluster creation on package install
+- name: Disable automatic cluster creation for the new version
   ansible.builtin.copy:
+    dest: /etc/postgresql-common/create_cluster.d/no_autocluster.cfg
     content: "create_main_cluster = false\n"
-    dest: "/etc/postgresql-common/createcluster.d/disable_main.conf"
     owner: root
     group: root
     mode: "0644"
 
-- name: Update apt cache
+- name: Install PostgreSQL {{ pg_new_version }} server and client
   ansible.builtin.apt:
-    update_cache: true
-    cache_valid_time: 3600
-
-- name: Install PostgreSQL {{ pg_new_version }} packages
-  ansible.builtin.apt:
-    name: "{{ pg_new_packages }}"
+    name:
+      - "postgresql-{{ pg_new_version }}"
+      - "postgresql-client-{{ pg_new_version }}"
     state: present
+    update_cache: true
 
-- name: Verify new binaries are in place
+- name: Verify pg_upgrade of the new version is present
   ansible.builtin.stat:
     path: "{{ pg_new_bindir }}/pg_upgrade"
-  register: pg_new_binaries_after_install
+  register: pg_upgrade_bin
 
-- name: Fail if new binaries are still missing
-  ansible.builtin.assert:
-    that: pg_new_binaries_after_install.stat.exists
-    fail_msg: >-
-      После установки пакетов pg_upgrade не найден в {{ pg_new_bindir }}.
-      Проверьте имя пакета и подключение репозитория PGDG.
+- name: Fail if pg_upgrade is missing
+  ansible.builtin.fail:
+    msg: "pg_upgrade not found at {{ pg_new_bindir }}/pg_upgrade"
+  when: not pg_upgrade_bin.stat.exists

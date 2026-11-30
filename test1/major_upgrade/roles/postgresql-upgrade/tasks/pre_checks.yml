@@ -1,100 +1,85 @@
 ---
-# Этап pre-checks: проверяем совместимость и готовность хоста.
-# Ничего деструктивного здесь не делается.
+- name: Gather facts about installed packages
+  ansible.builtin.package_facts:
+    manager: apt
 
-- name: Collect service facts
-  ansible.builtin.service_facts:
+- name: Fail if old PostgreSQL is not installed
+  ansible.builtin.fail:
+    msg: >-
+      PostgreSQL {{ pg_old_version }} not found on {{ inventory_hostname }}.
+      Check the pg_old_version variable.
+  when: "'postgresql-' ~ pg_old_version not in ansible_facts.packages"
 
-- name: Check that old binaries exist
-  ansible.builtin.stat:
-    path: "{{ pg_old_bindir }}/pg_ctl"
-  register: pg_old_binaries
-
-- name: Fail if old PostgreSQL binaries are missing
-  ansible.builtin.assert:
-    that: pg_old_binaries.stat.exists
-    fail_msg: >-
-      Не найден pg_ctl старой версии в {{ pg_old_bindir }}.
-      Проверьте pg_old_version и наличие установленного PostgreSQL {{ pg_old_version }}.
-
-- name: Check new binaries state
-  ansible.builtin.stat:
-    path: "{{ pg_new_bindir }}/pg_upgrade"
-  register: pg_new_binaries
-
-- name: Warn if new binaries are not installed yet
+- name: Report current state
   ansible.builtin.debug:
     msg: >-
-      Бинарники PostgreSQL {{ pg_new_version }} не найдены в {{ pg_new_bindir }}.
-      Запустите этап install-new, затем повторите pre-checks —
-      проверка pg_upgrade --check будет выполнена на этапе migrate.
-  when: not pg_new_binaries.stat.exists
+      Old cluster: PostgreSQL {{ pg_old_version }}.
+      New version {{ pg_new_version }} packages:
+      {{ 'installed' if ('postgresql-' ~ pg_new_version) in ansible_facts.packages
+         else 'not installed yet — run the install-new stage first' }}
 
-- name: Stop old cluster (needed for pg_upgrade --check)
-  ansible.builtin.service:
-    name: "{{ pg_old_service }}"
-    state: stopped
-  when:
-    - pg_upgrade_mode == "pg_upgrade"
-    - pg_new_binaries.stat.exists
-    - "'postgresql@' ~ pg_old_version ~ '-' ~ pg_cluster_name in ansible_facts.services"
-    - ansible_facts.services[('postgresql@' ~ pg_old_version ~ '-' ~ pg_cluster_name)].state == 'running'
+- name: Ensure upgrade working directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+  loop:
+    - "{{ pg_upgrade_logdir }}"
+    - "{{ pg_upgrade_workdir }}"
 
-- name: Run pg_upgrade compatibility check
-  ansible.builtin.command:
-    cmd: >-
-      {{ pg_new_bindir }}/pg_upgrade
-      --old-bindir {{ pg_old_bindir }}
-      --new-bindir {{ pg_new_bindir }}
-      --old-datadir {{ pg_old_datadir }}
-      --new-datadir {{ pg_new_datadir }}
-      --check
-    chdir: "{{ pg_upgrade_workdir }}"
-  become: true
-  become_user: "{{ pg_admin_user }}"
-  register: pg_upgrade_check
+- name: Show free space on the data filesystem (copy mode needs space comparable to DB size)
+  ansible.builtin.command: df -h /var/lib/postgresql
+  register: pg_df_out
   changed_when: false
-  failed_when: pg_upgrade_check.rc != 0
-  when:
-    - pg_upgrade_mode == "pg_upgrade"
-    - pg_new_binaries.stat.exists
 
-- name: Display compatibility check result
+- name: Debug free space
   ansible.builtin.debug:
-    msg: "{{ pg_upgrade_check.stdout_lines[-1] | default('pg_upgrade --check не выполнен (нет новых бинарников)') }}"
-  when:
-    - pg_upgrade_mode == "pg_upgrade"
-    - pg_new_binaries.stat.exists
+    msg: "{{ pg_df_out.stdout_lines }}"
 
-- name: Ensure old cluster is running again after check
-  ansible.builtin.service:
-    name: "{{ pg_old_service }}"
-    state: started
-  when:
-    - pg_upgrade_mode == "pg_upgrade"
-    - pg_new_binaries.stat.exists
+- name: Check pg_upgrade binary presence
+  ansible.builtin.stat:
+    path: "{{ pg_new_bindir }}/pg_upgrade"
+  register: pg_upgrade_bin
 
-- name: Check pg_dumpall availability (dump_restore mode)
-  ansible.builtin.command:
-    cmd: "{{ pg_old_bindir }}/pg_dumpall --version"
-  changed_when: false
-  when: pg_upgrade_mode == "dump_restore"
+- name: Run pg_upgrade compatibility check (brief cluster downtime)
+  when: pg_upgrade_bin.stat.exists
+  block:
+    - name: Stop old cluster
+      ansible.builtin.service:
+        name: "{{ pg_old_service }}"
+        state: stopped
 
-- name: Report free disk space on data volume
-  ansible.builtin.set_fact:
-    pg_data_free_gb: >-
-      {{ (ansible_mounts
-          | selectattr('mount', 'equalto', pg_old_datadir | dirname)
-          | map(attribute='size_available') | first
-          | default(0) / 1073741824) | round(1) }}
-  when: pg_upgrade_transfer_mode == "copy" or pg_upgrade_mode == "dump_restore"
+    - name: Run pg_upgrade --check
+      become_user: "{{ pg_service_user }}"
+      ansible.builtin.command:
+        cmd: >-
+          {{ pg_new_bindir }}/pg_upgrade
+          --old-bindir {{ pg_old_bindir }}
+          --new-bindir {{ pg_new_bindir }}
+          --old-datadir {{ pg_old_datadir }}
+          --new-datadir {{ pg_new_datadir }}
+          --old-port {{ pg_port_old }}
+          --new-port {{ pg_port_new }}
+          --check
+        chdir: "{{ pg_upgrade_workdir }}"
+      register: pg_upgrade_check
+      changed_when: false
 
-- name: Fail if not enough space for dump/copy strategy
-  ansible.builtin.assert:
-    that:
-      - pg_data_free_gb | float >= pg_min_free_space_gb | float
-    fail_msg: >-
-      На томе с {{ pg_old_datadir }} свободно {{ pg_data_free_gb }} ГБ,
-      а требуется минимум {{ pg_min_free_space_gb }} ГБ
-      для режима {{ pg_upgrade_mode }} / {{ pg_upgrade_transfer_mode }}.
-  when: pg_upgrade_transfer_mode == "copy" or pg_upgrade_mode == "dump_restore"
+    - name: Show compatibility report
+      ansible.builtin.debug:
+        msg: "{{ pg_upgrade_check.stdout }}"
+
+  always:
+    - name: Start old cluster back
+      ansible.builtin.service:
+        name: "{{ pg_old_service }}"
+        state: started
+
+- name: New binaries are not installed yet — skip pg_upgrade check
+  ansible.builtin.debug:
+    msg: >-
+      pg_upgrade not found at {{ pg_new_bindir }} — new packages are not installed.
+      Compatibility check will run automatically during the migrate stage.
+  when: not pg_upgrade_bin.stat.exists

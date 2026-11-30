@@ -1,8 +1,4 @@
 ---
-# AWX читает requirements.yml строго из корня репозитория
-# (/runner/project/collections/requirements.yml).
-# Этот файл повторяет корневой; если добавляете зависимости —
-# обновите и корневой файл репозитория.
 collections:
   - name: community.postgresql
   - name: community.general

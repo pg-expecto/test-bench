@@ -1,103 +1,94 @@
 ---
-# Этап switchover: конфигурация, запуск новой версии, доводка.
+- name: Refuse without explicit confirmation
+  ansible.builtin.fail:
+    msg: >-
+      Destructive stage. Set the extra variable pg_upgrade_confirm: true to proceed.
+  when: not pg_upgrade_confirm | bool
 
-- name: Require explicit confirmation for destructive operation
-  ansible.builtin.assert:
-    that: pg_upgrade_confirm | bool
-    fail_msg: >-
-      Этап switchover меняет состояние сервера. Установите
-      pg_upgrade_confirm: true, чтобы продолжить.
+- name: Stop temporary new cluster if it was started by pg_ctl (dump_restore mode)
+  become_user: "{{ pg_service_user }}"
+  ansible.builtin.command:
+    cmd: "{{ pg_new_bindir }}/pg_ctl -D {{ pg_new_datadir }} -m fast stop"
+  when: pg_upgrade_mode == "dump_restore"
+  failed_when: false
+  register: temp_cluster_stop
+  changed_when: temp_cluster_stop.rc == 0
 
-- name: Stat old config files
-  ansible.builtin.stat:
-    path: "{{ pg_old_confdir }}/{{ item }}"
-  loop:
-    - postgresql.conf
-    - pg_hba.conf
-  register: pg_old_configs
-
-- name: Copy configs from old cluster to new cluster
-  ansible.builtin.copy:
-    src: "{{ item.stat.path }}"
-    dest: "{{ pg_new_confdir }}/{{ item.item }}"
-    remote_src: true
+- name: Ensure new configuration directory exists
+  ansible.builtin.file:
+    path: "{{ pg_new_etcdir }}"
+    state: directory
     owner: postgres
     group: postgres
-    mode: "0640"
-    backup: true
-  loop: "{{ pg_old_configs.results }}"
-  when: item.stat.exists
-  # pg_upgrade не переносит конфигурацию; dump/restore создаёт дефолтную —
-  # в обоих случаях берём проверенные конфиги старого кластера.
+    mode: "0755"
 
-- name: Stop old cluster (before starting new on same port)
-  ansible.builtin.service:
-    name: "{{ pg_old_service }}"
-    state: stopped
-  notify: "stop old cluster"
+- name: Copy configuration files from the old cluster
+  ansible.builtin.copy:
+    remote_src: true
+    src: "{{ pg_old_etcdir }}/{{ item }}"
+    dest: "{{ pg_new_etcdir }}/{{ item }}"
+    owner: postgres
+    group: postgres
+    mode: "0644"
+  loop: "{{ pg_config_files }}"
 
-- name: Flush handlers (ensure old cluster is down)
-  ansible.builtin.meta: flush_handlers
+- name: Repoint data_directory to the new data directory
+  ansible.builtin.lineinfile:
+    path: "{{ pg_new_etcdir }}/postgresql.conf"
+    regexp: '^\s*data_directory\s*='
+    line: "data_directory = '{{ pg_new_datadir }}'"
 
-- name: Start new PostgreSQL cluster
+- name: Start new cluster
   ansible.builtin.service:
     name: "{{ pg_new_service }}"
     state: started
     enabled: true
 
-- name: Verify new cluster is accepting connections
-  ansible.builtin.command:
-    cmd: "{{ pg_new_bindir }}/pg_isready"
-  changed_when: false
-  retries: 5
-  delay: 3
-  register: pg_isready_result
-  until: pg_isready_result.rc == 0
+- name: Wait for the new cluster to accept connections
+  ansible.builtin.wait_for:
+    port: "{{ pg_port_new }}"
+    host: 127.0.0.1
+    delay: 2
+    timeout: 60
 
-- name: Report new server version
-  ansible.builtin.command:
-    cmd: "{{ pg_new_bindir }}/psql -U {{ pg_admin_user }} -d postgres -tAc 'SELECT version();'"
-  become: true
-  become_user: "{{ pg_admin_user }}"
-  changed_when: false
-  register: pg_version_result
-
-- name: Show new server version
-  ansible.builtin.debug:
-    msg: "{{ pg_version_result.stdout | trim }}"
-
-- name: Update extensions (ALTER EXTENSION ... UPDATE)
+- name: Verify new cluster version
+  become_user: "{{ pg_service_user }}"
   ansible.builtin.command:
     cmd: >-
       {{ pg_new_bindir }}/psql
-      -U {{ pg_admin_user }}
-      -d postgres
-      -tAc "ALTER EXTENSION {{ item }} UPDATE;"
-  become: true
-  become_user: "{{ pg_admin_user }}"
-  changed_when: true
-  loop: "{{ pg_extensions_to_upgrade }}"
-  # Расширения могут хранить свои объекты в пользовательских базах —
-  # список расширений задаётся переменной pg_extensions_to_upgrade.
+      -U {{ pg_service_user }}
+      -p {{ pg_port_new }}
+      -tAc "SELECT version();"
+  register: pg_new_version_out
+  changed_when: false
 
-- name: Rebuild planner statistics (ANALYZE in stages)
-  ansible.builtin.command:
-    cmd: "{{ pg_new_bindir }}/vacuumdb -U {{ pg_admin_user }} --all --analyze-in-stages"
-  become: true
-  become_user: "{{ pg_admin_user }}"
-  changed_when: true
-  # После pg_upgrade статистика пуста — без ANALYZE планы запросов деградируют.
-
-- name: Disable old cluster autostart
-  ansible.builtin.systemd:
-    name: "{{ pg_old_service }}"
-    enabled: false
-  failed_when: false
-
-- name: Upgrade summary
+- name: Show running version
   ansible.builtin.debug:
-    msg: >-
-      Обновление до PostgreSQL {{ pg_new_version }} завершено.
-      Режим: {{ pg_upgrade_mode }}/{{ pg_upgrade_transfer_mode }}.
-      Дамп: {{ pg_latest_dump | default('не определён') }}.
-      Старая служба отключена из автозапуска.
+    msg: "{{ pg_new_version_out.stdout }}"
+
+- name: Update extensions
+  become_user: "{{ pg_service_user }}"
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_new_bindir }}/psql
+      -U {{ pg_service_user }}
+      -p {{ pg_port_new }}
+      -c "ALTER EXTENSION {{ item }} UPDATE;"
+  loop: "{{ pg_extensions_to_update }}"
+  register: pg_ext_result
+  changed_when: pg_ext_result.rc == 0
+  failed_when: false
+  when: pg_extensions_to_update | length > 0
+
+- name: Show extension update results
+  ansible.builtin.debug:
+    msg: "Extension {{ item.item }}: rc={{ item.rc }}"
+  loop: "{{ pg_ext_result.results | default([]) }}"
+  when: pg_extensions_to_update | length > 0
+  loop_control:
+    label: "{{ item.item | default('') }}"
+
+- name: Collect planner statistics (staged)
+  become_user: "{{ pg_service_user }}"
+  ansible.builtin.command:
+    cmd: "{{ pg_new_bindir }}/vacuumdb --all --analyze-in-stages"

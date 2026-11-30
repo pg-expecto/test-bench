@@ -1,13 +1,13 @@
 ---
+dependencies: []
+
 galaxy_info:
   author: pg-expecto
-  description: Major version upgrade of PostgreSQL clusters (pg_upgrade / dump_restore)
+  description: Staged major PostgreSQL upgrade with pre-checks, backup, rollback
   license: MIT
-  min_ansible_version: "2.12"
+  min_ansible_version: "2.10"
   platforms:
     - name: Debian
       versions: [bookworm, bullseye]
     - name: Ubuntu
-      versions: [jammy, noble]
-
-dependencies: []
+      versions: [focal, jammy]

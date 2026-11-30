@@ -1,107 +1,116 @@
 ---
-# Этап rollback. Запускается ТОЛЬКО явно:
-#   ansible-playbook playbook-upgrade.yml --tags rollback -e pg_upgrade_confirm=true
-#
-# Режимы отката:
-#   pg_upgrade + copy  — старый кластер цел, просто переключаемся обратно;
-#   pg_upgrade + link  — старые файлы мигрированы жёсткими ссылками и
-#                        непригодны, разворачиваем пустой кластер старой
-#                        версии и восстанавливаем логический дамп;
-#   dump_restore       — старый кластер цел, переключаемся обратно.
+- name: Refuse without explicit confirmation
+  ansible.builtin.fail:
+    msg: >-
+      Rollback is destructive. Set the extra variable pg_upgrade_confirm: true to proceed.
+  when: not pg_upgrade_confirm | bool
 
-- name: Require explicit confirmation for rollback
-  ansible.builtin.assert:
-    that: pg_upgrade_confirm | bool
-    fail_msg: >-
-      Установите pg_upgrade_confirm: true, чтобы выполнить откат.
-      Операция изменит состояние кластеров.
-
-- name: Check dump file exists
-  ansible.builtin.stat:
-    path: "{{ pg_latest_dump | default(pg_backup_file) }}"
-  register: pg_dump_stat
-
-- name: Fail if no dump is available for destructive rollback
-  ansible.builtin.assert:
-    that: pg_dump_stat.stat.exists
-    fail_msg: >-
-      Файл дампа {{ pg_latest_dump | default(pg_backup_file) }} не найден.
-      Откат через восстановление невозможен. Проверьте {{ pg_backup_dir }}.
-
-# ---------- Откат для режимов copy и dump_restore ----------
-
-- name: Stop new cluster (fast rollback path)
+- name: Stop new cluster if it was switched over
   ansible.builtin.service:
     name: "{{ pg_new_service }}"
     state: stopped
-  when: pg_upgrade_transfer_mode == "copy" or pg_upgrade_mode == "dump_restore"
+  failed_when: false
+  register: pg_new_stop
+  changed_when: pg_new_stop is changed
 
-- name: Start old cluster back
-  ansible.builtin.service:
-    name: "{{ pg_old_service }}"
-    state: started
-    enabled: true
-  when: pg_upgrade_transfer_mode == "copy" or pg_upgrade_mode == "dump_restore"
+- name: Find the latest dump file for restore
+  ansible.builtin.find:
+    paths: "{{ pg_backup_dir }}"
+    patterns: "pg_dumpall_*.sql"
+  register: pg_dumps_found
 
-- name: Fast rollback summary
-  ansible.builtin.debug:
-    msg: >-
-      Откат выполнен переключением на старый кластер
-      PostgreSQL {{ pg_old_version }} (режим {{ pg_upgrade_mode }}/{{ pg_upgrade_transfer_mode }}).
-  when: pg_upgrade_transfer_mode == "copy" or pg_upgrade_mode == "dump_restore"
-
-# ---------- Откат для режима link ----------
-
-- name: Stop new cluster (link rollback path)
-  ansible.builtin.service:
-    name: "{{ pg_new_service }}"
-    state: stopped
+- name: Fail if no dump is available
+  ansible.builtin.fail:
+    msg: "No dump file found in {{ pg_backup_dir }} — rollback without a dump is impossible in link mode."
   when:
     - pg_upgrade_mode == "pg_upgrade"
     - pg_upgrade_transfer_mode == "link"
+    - pg_dumps_found.matched | int == 0
 
-- name: Drop broken old cluster (link rollback path)
-  ansible.builtin.command:
-    cmd: "pg_dropcluster {{ pg_old_version }} {{ pg_cluster_name }} --stop"
-  when:
-    - pg_upgrade_mode == "pg_upgrade"
-    - pg_upgrade_transfer_mode == "link"
-  # После pg_upgrade --link файлы старого кластера непригодны для запуска.
+- name: Set dump file for restore (latest by mtime)
+  ansible.builtin.set_fact:
+    pg_restore_dump: >-
+      {{ (pg_dumps_found.files | sort(attribute='mtime') | last).path }}
+  when: pg_upgrade_mode == "pg_upgrade"
 
-- name: Create fresh old cluster (link rollback path)
-  ansible.builtin.command:
-    cmd: "pg_createcluster {{ pg_old_version }} {{ pg_cluster_name }}"
-  when:
-    - pg_upgrade_mode == "pg_upgrade"
-    - pg_upgrade_transfer_mode == "link"
+- name: Rollback in copy mode — old cluster is intact
+  when: pg_upgrade_mode == "pg_upgrade" and pg_upgrade_transfer_mode == "copy"
+  block:
+    - name: Start old cluster
+      ansible.builtin.service:
+        name: "{{ pg_old_service }}"
+        state: started
+        enabled: true
 
-- name: Restore dump into old cluster (link rollback path)
-  ansible.builtin.shell: >
-    {{ pg_old_bindir }}/psql
-    -U {{ pg_admin_user }}
-    -d postgres
-    -f {{ pg_latest_dump }}
-  become: true
-  become_user: "{{ pg_admin_user }}"
-  when:
-    - pg_upgrade_mode == "pg_upgrade"
-    - pg_upgrade_transfer_mode == "link"
+    - name: Verify old cluster version
+      become_user: "{{ pg_service_user }}"
+      ansible.builtin.command:
+        cmd: >-
+          {{ pg_old_bindir }}/psql
+          -U {{ pg_service_user }}
+          -p {{ pg_port_old }}
+          -tAc "SELECT version();"
+      register: pg_old_version_out
+      changed_when: false
 
-- name: Start old cluster (link rollback path)
-  ansible.builtin.service:
-    name: "{{ pg_old_service }}"
-    state: started
-    enabled: true
-  when:
-    - pg_upgrade_mode == "pg_upgrade"
-    - pg_upgrade_transfer_mode == "link"
+    - name: Show running version
+      ansible.builtin.debug:
+        msg: "Rolled back: {{ pg_old_version_out.stdout }}"
 
-- name: Link rollback summary
-  ansible.builtin.debug:
-    msg: >-
-      Откат выполнен восстановлением из дампа {{ pg_latest_dump }}.
-      ВНИМАНИЕ: изменения, внесённые в базу ПОСЛЕ создания дампа,
-      потеряны. Зафиксируйте факт и проверьте целостность данных.
-  when:
-    - pg_upgrade_mode == "pg_upgrade"
-    - pg_upgrade_transfer_mode == "link"
+- name: Rollback in link mode — recreate old cluster and restore dump
+  when: pg_upgrade_mode == "pg_upgrade" and pg_upgrade_transfer_mode == "link"
+  block:
+    - name: Remove unusable old data directory
+      ansible.builtin.file:
+        path: "{{ pg_old_datadir }}"
+        state: absent
+
+    - name: Recreate old data directory
+      ansible.builtin.file:
+        path: "{{ pg_old_datadir }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0700"
+
+    - name: Initialize old cluster
+      become_user: "{{ pg_service_user }}"
+      ansible.builtin.command:
+        cmd: "{{ pg_old_bindir }}/initdb -D {{ pg_old_datadir }} -E UTF8 --locale=C.UTF-8"
+
+    - name: Start old cluster
+      ansible.builtin.service:
+        name: "{{ pg_old_service }}"
+        state: started
+        enabled: true
+
+    - name: Restore dump into old cluster
+      become_user: "{{ pg_service_user }}"
+      ansible.builtin.command:
+        cmd: >-
+          {{ pg_old_bindir }}/psql
+          -U {{ pg_service_user }}
+          -p {{ pg_port_old }}
+          -v ON_ERROR_STOP=1
+          -f {{ pg_restore_dump | trim }}
+      register: pg_restore_result
+      changed_when: pg_restore_result.rc == 0
+
+    - name: Show restore summary
+      ansible.builtin.debug:
+        msg: "Restored from {{ pg_restore_dump | trim }}. Changes made after the dump are lost."
+
+- name: Rollback in dump_restore mode — old cluster was never modified
+  when: pg_upgrade_mode == "dump_restore"
+  block:
+    - name: Start old cluster
+      ansible.builtin.service:
+        name: "{{ pg_old_service }}"
+        state: started
+        enabled: true
+
+    - name: Note about new cluster
+      ansible.builtin.debug:
+        msg: >-
+          Old cluster is running again. The new data directory {{ pg_new_datadir }}
+          can be removed manually after verification.
