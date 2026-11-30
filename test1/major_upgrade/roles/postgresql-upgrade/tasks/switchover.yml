@@ -1,94 +1,44 @@
 ---
-- name: Refuse without explicit confirmation
+- name: Refuse to run without explicit confirmation
   ansible.builtin.fail:
     msg: >-
-      Destructive stage. Set the extra variable pg_upgrade_confirm: true to proceed.
+      Destructive stage. Set extra var 'pg_upgrade_confirm: true' to proceed.
   when: not pg_upgrade_confirm | bool
 
-- name: Stop temporary new cluster if it was started by pg_ctl (dump_restore mode)
-  become_user: "{{ pg_service_user }}"
-  ansible.builtin.command:
-    cmd: "{{ pg_new_bindir }}/pg_ctl -D {{ pg_new_datadir }} -m fast stop"
-  when: pg_upgrade_mode == "dump_restore"
-  failed_when: false
-  register: temp_cluster_stop
-  changed_when: temp_cluster_stop.rc == 0
-
-- name: Ensure new configuration directory exists
-  ansible.builtin.file:
-    path: "{{ pg_new_etcdir }}"
-    state: directory
-    owner: postgres
-    group: postgres
-    mode: "0755"
-
-- name: Copy configuration files from the old cluster
+- name: Copy configuration from the old version directory
   ansible.builtin.copy:
+    src: "{{ pg_old_confdir }}/"
+    dest: "{{ pg_new_confdir }}/"
     remote_src: true
-    src: "{{ pg_old_etcdir }}/{{ item }}"
-    dest: "{{ pg_new_etcdir }}/{{ item }}"
     owner: postgres
     group: postgres
-    mode: "0644"
-  loop: "{{ pg_config_files }}"
+    mode: preserve
 
-- name: Repoint data_directory to the new data directory
+- name: Point the new cluster configuration to its own data directory
   ansible.builtin.lineinfile:
-    path: "{{ pg_new_etcdir }}/postgresql.conf"
-    regexp: '^\s*data_directory\s*='
+    path: "{{ pg_new_confdir }}/postgresql.conf"
     line: "data_directory = '{{ pg_new_datadir }}'"
+    regexp: '^data_directory\s*=.*'
+    state: present
 
-- name: Start new cluster
+- name: Start the new cluster
   ansible.builtin.service:
     name: "{{ pg_new_service }}"
     state: started
     enabled: true
 
-- name: Wait for the new cluster to accept connections
-  ansible.builtin.wait_for:
-    port: "{{ pg_port_new }}"
-    host: 127.0.0.1
-    delay: 2
-    timeout: 60
-
-- name: Verify new cluster version
-  become_user: "{{ pg_service_user }}"
-  ansible.builtin.command:
-    cmd: >-
-      {{ pg_new_bindir }}/psql
-      -U {{ pg_service_user }}
-      -p {{ pg_port_new }}
-      -tAc "SELECT version();"
-  register: pg_new_version_out
-  changed_when: false
-
-- name: Show running version
-  ansible.builtin.debug:
-    msg: "{{ pg_new_version_out.stdout }}"
-
 - name: Update extensions
-  become_user: "{{ pg_service_user }}"
   ansible.builtin.command:
     cmd: >-
-      {{ pg_new_bindir }}/psql
-      -U {{ pg_service_user }}
-      -p {{ pg_port_new }}
-      -c "ALTER EXTENSION {{ item }} UPDATE;"
-  loop: "{{ pg_extensions_to_update }}"
-  register: pg_ext_result
-  changed_when: pg_ext_result.rc == 0
+      {{ pg_new_bindir }}/psql -U postgres -d postgres
+      -c "ALTER EXTENSION {{ item }} UPDATE"
+  become_user: postgres
+  loop: "{{ pg_extensions | default([]) }}"
   failed_when: false
-  when: pg_extensions_to_update | length > 0
 
-- name: Show extension update results
-  ansible.builtin.debug:
-    msg: "Extension {{ item.item }}: rc={{ item.rc }}"
-  loop: "{{ pg_ext_result.results | default([]) }}"
-  when: pg_extensions_to_update | length > 0
-  loop_control:
-    label: "{{ item.item | default('') }}"
-
-- name: Collect planner statistics (staged)
-  become_user: "{{ pg_service_user }}"
+- name: Refresh planner statistics in stages
   ansible.builtin.command:
-    cmd: "{{ pg_new_bindir }}/vacuumdb --all --analyze-in-stages"
+    cmd: >-
+      {{ pg_new_bindir }}/vacuumdb -U postgres --all
+      --analyze-in-stages --jobs 4
+  become_user: postgres

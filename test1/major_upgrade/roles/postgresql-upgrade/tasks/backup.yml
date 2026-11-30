@@ -1,33 +1,31 @@
 ---
-- name: Ensure backup directory exists
+- name: Create working directories
   ansible.builtin.file:
-    path: "{{ pg_backup_dir }}"
+    path: "{{ item }}"
     state: directory
     owner: postgres
     group: postgres
     mode: "0700"
+  loop:
+    - "{{ pg_upgrade_workdir }}"
+    - "{{ pg_backup_dir }}"
+    - "{{ _pg_upgrade_logdir }}"
 
-- name: Set dump file name
-  ansible.builtin.set_fact:
-    pg_dumpall_file: >-
-      {{ pg_backup_dir }}/pg_dumpall_{{ ansible_date_time.date }}_{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}.sql
-
-- name: Create full logical dump of the old cluster
+- name: Dump all databases with pg_dumpall
   ansible.builtin.command:
-    cmd: "{{ pg_old_bindir }}/pg_dumpall -f {{ pg_dumpall_file | trim }}"
-  become_user: "{{ pg_service_user }}"
+    cmd: "{{ pg_old_bindir }}/pg_dumpall -U postgres -f {{ pg_backup_dir }}/pg_dumpall.sql"
+  become_user: postgres
   register: pg_dumpall_result
+  changed_when: pg_dumpall_result.rc == 0
 
-- name: Verify the dump file exists
+- name: Verify the dump is not empty
   ansible.builtin.stat:
-    path: "{{ pg_dumpall_file | trim }}"
-  register: pg_dumpall_stat
+    path: "{{ pg_backup_dir }}/pg_dumpall.sql"
+  register: pg_dump_stat
 
-- name: Fail on empty or missing dump
+- name: Fail if the dump looks empty
   ansible.builtin.fail:
-    msg: "Dump file is empty or missing — aborting before any destructive action."
-  when: not pg_dumpall_stat.stat.exists or pg_dumpall_stat.stat.size | int < 1024
-
-- name: Show dump result
-  ansible.builtin.debug:
-    msg: "Dump created: {{ pg_dumpall_file | trim }} ({{ pg_dumpall_stat.stat.size }} bytes)"
+    msg: >-
+      Backup produced {{ pg_dump_stat.stat.size | default(0) }} bytes.
+      Do not proceed until a valid dump exists.
+  when: (pg_dump_stat.stat.size | default(0)) | int < 1024

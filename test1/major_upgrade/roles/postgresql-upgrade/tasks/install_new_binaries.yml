@@ -1,13 +1,5 @@
 ---
-- name: Disable automatic cluster creation for the new version
-  ansible.builtin.copy:
-    dest: /etc/postgresql-common/create_cluster.d/no_autocluster.cfg
-    content: "create_main_cluster = false\n"
-    owner: root
-    group: root
-    mode: "0644"
-
-- name: Install PostgreSQL {{ pg_new_version }} server and client
+- name: Install PostgreSQL {{ pg_new_version }} packages
   ansible.builtin.apt:
     name:
       - "postgresql-{{ pg_new_version }}"
@@ -15,12 +7,14 @@
     state: present
     update_cache: true
 
-- name: Verify pg_upgrade of the new version is present
+- name: Check whether the new cluster was auto-created by the package
   ansible.builtin.stat:
-    path: "{{ pg_new_bindir }}/pg_upgrade"
-  register: pg_upgrade_bin
+    path: "{{ pg_new_datadir }}/PG_VERSION"
+  register: pg_new_cluster_exists
 
-- name: Fail if pg_upgrade is missing
-  ansible.builtin.fail:
-    msg: "pg_upgrade not found at {{ pg_new_bindir }}/pg_upgrade"
-  when: not pg_upgrade_bin.stat.exists
+- name: Drop auto-created empty new cluster
+  ansible.builtin.command:
+    cmd: "pg_dropcluster --stop {{ pg_new_version }} main"
+  when: pg_new_cluster_exists.stat.exists
+  register: pg_dropcluster_result
+  changed_when: pg_dropcluster_result.rc == 0

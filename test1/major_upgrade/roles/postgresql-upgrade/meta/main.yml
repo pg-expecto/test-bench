@@ -1,13 +1,11 @@
 ---
-dependencies: []
-
 galaxy_info:
   author: pg-expecto
-  description: Staged major PostgreSQL upgrade with pre-checks, backup, rollback
+  description: Major version upgrade for PostgreSQL (e.g. 15 -> 16)
   license: MIT
-  min_ansible_version: "2.10"
+  min_ansible_version: "2.11"
   platforms:
     - name: Debian
-      versions: [bookworm, bullseye]
     - name: Ubuntu
-      versions: [focal, jammy]
+
+dependencies: []

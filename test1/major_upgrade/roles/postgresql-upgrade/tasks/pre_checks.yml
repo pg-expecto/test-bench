@@ -1,58 +1,38 @@
 ---
-- name: Gather facts about installed packages
+- name: Gather installed packages
   ansible.builtin.package_facts:
-    manager: apt
+    manager: auto
 
-- name: Fail if old PostgreSQL is not installed
-  ansible.builtin.fail:
-    msg: >-
-      PostgreSQL {{ pg_old_version }} not found on {{ inventory_hostname }}.
-      Check the pg_old_version variable.
-  when: "'postgresql-' ~ pg_old_version not in ansible_facts.packages"
+- name: Check whether new version binaries are installed
+  ansible.builtin.set_fact:
+    pg_new_packages_installed: >-
+      {{ ansible_facts.packages | select('match', 'postgresql-' ~ pg_new_version ~ '$') | list | length > 0 }}
 
-- name: Report current state
-  ansible.builtin.debug:
-    msg: >-
-      Old cluster: PostgreSQL {{ pg_old_version }}.
-      New version {{ pg_new_version }} packages:
-      {{ 'installed' if ('postgresql-' ~ pg_new_version) in ansible_facts.packages
-         else 'not installed yet — run the install-new stage first' }}
+- name: Stop host run until new binaries are installed
+  ansible.builtin.meta: end_host
+  when: not pg_new_packages_installed
 
-- name: Ensure upgrade working directories exist
-  ansible.builtin.file:
-    path: "{{ item }}"
-    state: directory
-    owner: postgres
-    group: postgres
-    mode: "0700"
-  loop:
-    - "{{ pg_upgrade_logdir }}"
-    - "{{ pg_upgrade_workdir }}"
-
-- name: Show free space on the data filesystem (copy mode needs space comparable to DB size)
-  ansible.builtin.command: df -h /var/lib/postgresql
-  register: pg_df_out
+- name: Verify free space on the data filesystem
+  ansible.builtin.shell: >-
+    df -BG --output=avail {{ pg_new_datadir | dirname }} | tail -1 | tr -d ' G'
+  register: pg_disk_avail
   changed_when: false
 
-- name: Debug free space
+- name: Report free space
   ansible.builtin.debug:
-    msg: "{{ pg_df_out.stdout_lines }}"
+    msg: >-
+      Free space on the data filesystem: {{ pg_disk_avail.stdout }}G.
+      For pg_upgrade_transfer_mode={{ pg_upgrade_transfer_mode }}
+      make sure this is sufficient (copy mode needs roughly the DB size).
 
-- name: Check pg_upgrade binary presence
-  ansible.builtin.stat:
-    path: "{{ pg_new_bindir }}/pg_upgrade"
-  register: pg_upgrade_bin
-
-- name: Run pg_upgrade compatibility check (brief cluster downtime)
-  when: pg_upgrade_bin.stat.exists
+- name: Run pg_upgrade compatibility check with the old cluster stopped
   block:
-    - name: Stop old cluster
+    - name: Ensure old cluster is stopped for the check
       ansible.builtin.service:
         name: "{{ pg_old_service }}"
         state: stopped
 
     - name: Run pg_upgrade --check
-      become_user: "{{ pg_service_user }}"
       ansible.builtin.command:
         cmd: >-
           {{ pg_new_bindir }}/pg_upgrade
@@ -60,26 +40,23 @@
           --new-bindir {{ pg_new_bindir }}
           --old-datadir {{ pg_old_datadir }}
           --new-datadir {{ pg_new_datadir }}
-          --old-port {{ pg_port_old }}
-          --new-port {{ pg_port_new }}
           --check
         chdir: "{{ pg_upgrade_workdir }}"
+      become_user: postgres
       register: pg_upgrade_check
       changed_when: false
 
-    - name: Show compatibility report
+    - name: Report compatibility result
       ansible.builtin.debug:
-        msg: "{{ pg_upgrade_check.stdout }}"
+        msg: "pg_upgrade --check passed."
+  rescue:
+    - name: Report compatibility failure
+      ansible.builtin.fail:
+        msg: >-
+          pg_upgrade --check failed. Inspect logs under
+          {{ pg_upgrade_workdir }} on the host.
 
-  always:
-    - name: Start old cluster back
-      ansible.builtin.service:
-        name: "{{ pg_old_service }}"
-        state: started
-
-- name: New binaries are not installed yet — skip pg_upgrade check
-  ansible.builtin.debug:
-    msg: >-
-      pg_upgrade not found at {{ pg_new_bindir }} — new packages are not installed.
-      Compatibility check will run automatically during the migrate stage.
-  when: not pg_upgrade_bin.stat.exists
+- name: Ensure old cluster is running again after the check
+  ansible.builtin.service:
+    name: "{{ pg_old_service }}"
+    state: started

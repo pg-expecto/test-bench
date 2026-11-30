@@ -1,27 +1,30 @@
 ---
-# Версии и режим обновления
+# Versions
 pg_old_version: 15
 pg_new_version: 16
+
+# Upgrade strategy: "pg_upgrade" or "dump_restore"
 pg_upgrade_mode: "pg_upgrade"
+
+# File transfer method for pg_upgrade:
+#   link - fast, but the old cluster becomes unusable after migration
+#   copy - safer, the old cluster stays runnable, needs ~full DB size of free space
 pg_upgrade_transfer_mode: "copy"
 
-# Защитный флаг деструктивных этапов
-pg_upgrade_confirm: false
-
-pg_service_user: "postgres"
-pg_port_old: 5432
-pg_port_new: 5432
-
-pg_backup_dir: "/var/lib/postgresql/upgrade/backup"
-
+# Paths (Debian/Ubuntu layout)
 pg_old_bindir: "/usr/lib/postgresql/{{ pg_old_version }}/bin"
 pg_old_datadir: "/var/lib/postgresql/{{ pg_old_version }}/main"
+pg_old_confdir: "/etc/postgresql/{{ pg_old_version }}/main"
+pg_old_service: "postgresql@{{ pg_old_version }}-main"
+
 pg_new_bindir: "/usr/lib/postgresql/{{ pg_new_version }}/bin"
 pg_new_datadir: "/var/lib/postgresql/{{ pg_new_version }}/main"
-pg_old_etcdir: "/etc/postgresql/{{ pg_old_version }}/main"
-pg_new_etcdir: "/etc/postgresql/{{ pg_new_version }}/main"
-
-pg_old_service: "postgresql@{{ pg_old_version }}-main"
+pg_new_confdir: "/etc/postgresql/{{ pg_new_version }}/main"
 pg_new_service: "postgresql@{{ pg_new_version }}-main"
 
-pg_extensions_to_update: []
+# Working area for dumps, logs and pg_upgrade
+pg_upgrade_workdir: "/var/lib/postgresql/upgrade"
+pg_backup_dir: "{{ pg_upgrade_workdir }}/backup"
+
+# Destructive stages require this flag set to true
+pg_upgrade_confirm: false

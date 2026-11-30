@@ -1,18 +1,6 @@
 ---
-# Версии и режим обновления
 pg_old_version: 15
 pg_new_version: 16
-
-# Стратегия: "pg_upgrade" (in-place) или "dump_restore" (дамп + восстановление)
-pg_upgrade_mode: "pg_upgrade"
-# Перенос файлов для pg_upgrade: "copy" (старый кластер остаётся целым) или "link" (быстро, без отката)
-pg_upgrade_transfer_mode: "copy"
-
-# Защитный флаг для деструктивных этапов (migrate, switchover, rollback)
-pg_upgrade_confirm: false
-
-pg_service_user: "postgres"
-pg_backup_dir: "/var/lib/postgresql/upgrade/backup"
-
-# Расширения, требующие ALTER EXTENSION ... UPDATE после обновления
-pg_extensions_to_update: []
+pg_upgrade_mode: "pg_upgrade"      # pg_upgrade | dump_restore
+pg_upgrade_transfer_mode: "copy"   # link | copy (copy keeps the old cluster intact)
+pg_upgrade_confirm: false          # must be overridden on destructive stages

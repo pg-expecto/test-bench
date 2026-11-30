@@ -1,127 +1,60 @@
 ---
-- name: Refuse destructive run without explicit confirmation
+- name: Refuse to run without explicit confirmation
   ansible.builtin.fail:
     msg: >-
-      Destructive stage. Set the extra variable pg_upgrade_confirm: true to proceed.
+      Destructive stage. Set extra var 'pg_upgrade_confirm: true' to proceed.
   when: not pg_upgrade_confirm | bool
 
-- name: In-place migration (pg_upgrade)
-  when: pg_upgrade_mode == "pg_upgrade"
+- name: Re-run compatibility check before migration
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_new_bindir }}/pg_upgrade
+      --old-bindir {{ pg_old_bindir }}
+      --new-bindir {{ pg_new_bindir }}
+      --old-datadir {{ pg_old_datadir }}
+      --new-datadir {{ pg_new_datadir }}
+      --check
+    chdir: "{{ pg_upgrade_workdir }}"
+  become_user: postgres
+  changed_when: false
+
+- name: Stop old cluster for migration
+  ansible.builtin.service:
+    name: "{{ pg_old_service }}"
+    state: stopped
+
+- name: Run pg_upgrade (link mode)
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_new_bindir }}/pg_upgrade
+      --old-bindir {{ pg_old_bindir }}
+      --new-bindir {{ pg_new_bindir }}
+      --old-datadir {{ pg_old_datadir }}
+      --new-datadir {{ pg_new_datadir }}
+      --link --username postgres
+    chdir: "{{ pg_upgrade_workdir }}"
+  become_user: postgres
+  when: pg_upgrade_mode == 'pg_upgrade' and pg_upgrade_transfer_mode == 'link'
+  register: pg_upgrade_result
+
+- name: Run pg_upgrade (copy mode)
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_new_bindir }}/pg_upgrade
+      --old-bindir {{ pg_old_bindir }}
+      --new-bindir {{ pg_new_bindir }}
+      --old-datadir {{ pg_old_datadir }}
+      --new-datadir {{ pg_new_datadir }}
+      --copy --username postgres
+    chdir: "{{ pg_upgrade_workdir }}"
+  become_user: postgres
+  when: pg_upgrade_mode == 'pg_upgrade' and pg_upgrade_transfer_mode == 'copy'
+  register: pg_upgrade_result
+
+- name: Restore from dump into new cluster (dump_restore mode)
+  when: pg_upgrade_mode == 'dump_restore'
   block:
-    - name: Stop old cluster
-      ansible.builtin.service:
-        name: "{{ pg_old_service }}"
-        state: stopped
-
-    - name: Re-run compatibility check before migration
-      become_user: "{{ pg_service_user }}"
+    - name: Restore all databases
       ansible.builtin.command:
-        cmd: >-
-          {{ pg_new_bindir }}/pg_upgrade
-          --old-bindir {{ pg_old_bindir }}
-          --new-bindir {{ pg_new_bindir }}
-          --old-datadir {{ pg_old_datadir }}
-          --new-datadir {{ pg_new_datadir }}
-          --old-port {{ pg_port_old }}
-          --new-port {{ pg_port_new }}
-          --check
-        chdir: "{{ pg_upgrade_workdir }}"
-      register: pg_upgrade_check
-      changed_when: false
-
-    - name: Show compatibility report
-      ansible.builtin.debug:
-        msg: "{{ pg_upgrade_check.stdout }}"
-
-    - name: Stat new data directory
-      ansible.builtin.stat:
-        path: "{{ pg_new_datadir }}"
-      register: pg_new_data
-
-    - name: List contents of new data directory
-      ansible.builtin.find:
-        paths: "{{ pg_new_datadir }}"
-      register: pg_new_data_files
-      when: pg_new_data.stat.exists
-
-    - name: Fail if new data directory is not empty
-      ansible.builtin.fail:
-        msg: "New data directory {{ pg_new_datadir }} is not empty — check its contents manually."
-      when: pg_new_data.stat.exists and (pg_new_data_files.matched | int) > 0
-
-    - name: Remove empty new data directory
-      ansible.builtin.file:
-        path: "{{ pg_new_datadir }}"
-        state: absent
-      when: pg_new_data.stat.exists and (pg_new_data_files.matched | int) == 0
-
-    - name: Run pg_upgrade ({{ pg_upgrade_transfer_mode }} mode)
-      become_user: "{{ pg_service_user }}"
-      ansible.builtin.command:
-        cmd: >-
-          {{ pg_new_bindir }}/pg_upgrade
-          --old-bindir {{ pg_old_bindir }}
-          --new-bindir {{ pg_new_bindir }}
-          --old-datadir {{ pg_old_datadir }}
-          --new-datadir {{ pg_new_datadir }}
-          --old-port {{ pg_port_old }}
-          --new-port {{ pg_port_new }}
-          --username {{ pg_service_user }}
-          --{{ pg_upgrade_transfer_mode }}
-          --jobs 4
-        chdir: "{{ pg_upgrade_workdir }}"
-      register: pg_upgrade_result
-      changed_when: pg_upgrade_result.rc == 0
-
-    - name: Show pg_upgrade summary
-      ansible.builtin.debug:
-        msg:
-          - "{{ pg_upgrade_result.stdout_lines | default([]) }}"
-          - "{{ pg_upgrade_result.stderr_lines | default([]) }}"
-
-- name: Dump/restore migration
-  when: pg_upgrade_mode == "dump_restore"
-  block:
-    - name: Ensure new data directory does not exist
-      ansible.builtin.file:
-        path: "{{ pg_new_datadir }}"
-        state: absent
-
-    - name: Initialize new cluster
-      become_user: "{{ pg_service_user }}"
-      ansible.builtin.command:
-        cmd: "{{ pg_new_bindir }}/initdb -D {{ pg_new_datadir }} -E UTF8 --locale=C.UTF-8"
-      register: initdb_result
-      changed_when: initdb_result.rc == 0
-
-    - name: Start new cluster on temporary port
-      become_user: "{{ pg_service_user }}"
-      ansible.builtin.command:
-        cmd: >-
-          {{ pg_new_bindir }}/pg_ctl
-          -D {{ pg_new_datadir }}
-          -l {{ pg_upgrade_logdir }}/new_temp.log
-          -o "-p {{ pg_temp_port }}"
-          -w start
-
-    - name: Dump old cluster to file
-      become_user: "{{ pg_service_user }}"
-      ansible.builtin.command:
-        cmd: "{{ pg_old_bindir }}/pg_dumpall -f {{ pg_upgrade_workdir }}/restore_dump.sql"
-
-    - name: Restore dump into new cluster
-      become_user: "{{ pg_service_user }}"
-      ansible.builtin.command:
-        cmd: >-
-          {{ pg_new_bindir }}/psql
-          -U {{ pg_service_user }}
-          -p {{ pg_temp_port }}
-          -v ON_ERROR_STOP=1
-          -f {{ pg_upgrade_workdir }}/restore_dump.sql
-      register: restore_result
-      changed_when: restore_result.rc == 0
-
-    - name: Stop new temporary cluster
-      become_user: "{{ pg_service_user }}"
-      ansible.builtin.command:
-        cmd: "{{ pg_new_bindir }}/pg_ctl -D {{ pg_new_datadir }} -m fast stop"
+        cmd: "{{ pg_new_bindir }}/psql -U postgres -f {{ pg_backup_dir }}/pg_dumpall.sql"
+      become_user: postgres
