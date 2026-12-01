@@ -28,17 +28,84 @@
     path: "{{ pg_new_datadir }}/PG_VERSION"
   register: pg_new_cluster_check
 
+- name: Detect data checksums usage on old cluster for fallback initdb
+  when: not pg_new_cluster_check.stat.exists
+  ansible.builtin.command:
+    cmd: "{{ pg_old_bindir }}/pg_controldata {{ pg_old_datadir }}"
+  environment:
+    LC_ALL: C
+  register: pg_migrate_old_controldata
+  changed_when: false
+
+- name: Resolve old cluster checksum setting for fallback initdb
+  when: not pg_new_cluster_check.stat.exists
+  ansible.builtin.set_fact:
+    pg_migrate_checksums_disabled: >-
+      {{ ((pg_migrate_old_controldata.stdout_lines
+           | select('search', 'Data page checksum version')
+           | first | default('')) | regex_replace('[^0-9]', '') | int) == 0 }}
+
 - name: Initialize empty new cluster if pre-checks was not run
   when: not pg_new_cluster_check.stat.exists
   become_user: postgres
   ansible.builtin.command:
-    cmd: "{{ pg_new_bindir }}/initdb -D {{ pg_new_datadir }}"
+    cmd: >-
+      {{ pg_new_bindir }}/initdb -D {{ pg_new_datadir }}
+      {{ '--no-data-checksums' if (pg_migrate_checksums_disabled | default(true)) | bool else '' }}
     creates: "{{ pg_new_datadir }}/PG_VERSION"
 
-- name: Stop old cluster
+- name: Check whether old cluster is running
+  become_user: postgres
   ansible.builtin.command:
-    cmd: pg_ctlcluster {{ pg_old_version }} main stop
+    cmd: "{{ pg_old_bindir }}/pg_ctl -D {{ pg_old_datadir }} status"
+  register: pg_old_cluster_status
+  changed_when: false
+  failed_when: false
+
+- name: Stop old cluster (idempotent)
+  when: pg_old_cluster_status.rc == 0
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: "{{ pg_old_bindir }}/pg_ctl -D {{ pg_old_datadir }} stop -m fast -w"
   register: pg_stop_old
+  changed_when: true
+
+- name: Remove stale postmaster.pid of stopped old cluster
+  become_user: postgres
+  ansible.builtin.file:
+    path: "{{ pg_old_datadir }}/postmaster.pid"
+    state: absent
+  register: pg_migrate_pid_cleanup
+
+- name: Detect Debian-style config file of old cluster
+  ansible.builtin.stat:
+    path: "{{ pg_old_etcdir }}/postgresql.conf"
+  register: pg_old_debian_config
+
+- name: Resolve external_pid_file from Debian config
+  when: pg_old_debian_config.stat.exists
+  ansible.builtin.command:
+    cmd: >-
+      awk -F= '/external_pid_file/ { gsub(/[[:space:]]/, "", $2); print $2 }'
+      {{ pg_old_etcdir }}/postgresql.conf
+  register: pg_old_external_pid
+  changed_when: false
+  failed_when: false
+
+- name: Remove stale external pid file of stopped old cluster
+  when:
+    - pg_old_external_pid.stdout is defined
+    - pg_old_external_pid.stdout | trim | length > 0
+  become_user: postgres
+  ansible.builtin.file:
+    path: "{{ pg_old_external_pid.stdout | trim }}"
+    state: absent
+  register: pg_migrate_external_pid_cleanup
+
+- name: Report pid cleanup result
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Зачищены устаревшие pid-файлы остановленного старого кластера.' if ((pg_migrate_pid_cleanup.changed | default(false)) or (pg_migrate_external_pid_cleanup.changed | default(false))) else 'Устаревших pid-файлов не обнаружено.' }}
 
 - name: Ensure upgrade workdir exists
   ansible.builtin.file:
@@ -52,17 +119,55 @@
   become_user: postgres
   args:
     chdir: "{{ pg_upgrade_workdir }}"
-  ansible.builtin.command:
-    cmd: >-
-      {{ pg_new_bindir }}/pg_upgrade
-      --old-bindir {{ pg_old_bindir }}
-      --new-bindir {{ pg_new_bindir }}
-      --old-datadir {{ pg_old_datadir }}
-      --new-datadir {{ pg_new_datadir }}
-      -o "-c config_file={{ pg_old_etcdir }}/postgresql.conf"
-      -O "-c config_file={{ pg_new_datadir }}/postgresql.conf"
-      {{ '--link' if pg_upgrade_mode == 'link' else '' }}
-  register: pg_upgrade_run
+  block:
+    - name: Execute pg_upgrade
+      ansible.builtin.command:
+        cmd: >-
+          {{ pg_new_bindir }}/pg_upgrade
+          --old-bindir {{ pg_old_bindir }}
+          --new-bindir {{ pg_new_bindir }}
+          --old-datadir {{ pg_old_datadir }}
+          --new-datadir {{ pg_new_datadir }}
+          {{ ('-o "-c config_file=' ~ pg_old_etcdir ~ '/postgresql.conf"') if pg_old_debian_config.stat.exists else '' }}
+          {{ ('-O "-c config_file=' ~ pg_new_datadir ~ '/postgresql.conf"') if pg_old_debian_config.stat.exists else '' }}
+          {{ '--link' if pg_upgrade_mode == 'link' else '' }}
+      register: pg_upgrade_run
+
+  rescue:
+    - name: Find latest pg_upgrade output directory
+      become_user: postgres
+      ansible.builtin.shell:
+        cmd: ls -1dt {{ pg_new_datadir }}/pg_upgrade_output.d/* 2>/dev/null | head -1
+      register: pg_upgrade_output_dir
+      changed_when: false
+      failed_when: false
+
+    - name: Show temporary server log for diagnosis
+      when:
+        - pg_upgrade_output_dir.stdout is defined
+        - pg_upgrade_output_dir.stdout | trim | length > 0
+      become_user: postgres
+      ansible.builtin.command:
+        cmd: tail -30 {{ pg_upgrade_output_dir.stdout | trim }}/log/pg_upgrade_server.log
+      register: pg_upgrade_server_log
+      changed_when: false
+      failed_when: false
+
+    - name: Print temporary server log
+      when: pg_upgrade_server_log.stdout is defined
+      ansible.builtin.debug:
+        msg: "pg_upgrade_server.log: {{ pg_upgrade_server_log.stdout }}"
+
+    - name: Re-raise original pg_upgrade error
+      ansible.builtin.fail:
+        msg: >-
+          pg_upgrade завершился с ошибкой (rc={{ pg_upgrade_run.rc | default('n/a') }}).
+          Вывод: {{ pg_upgrade_run.stdout | default('') }}
+          Stderr: {{ pg_upgrade_run.stderr | default('') }}
+          Лог временного сервера выведен выше (если найден).
+          Состояние: старый кластер 17 остановлен, данные не тронуты
+          (в режиме link pg_upgrade останавливается до переноса файлов).
+          Откат возможен только восстановлением из дампа этапа backup.
 
 - name: Show pg_upgrade report
   ansible.builtin.debug:
