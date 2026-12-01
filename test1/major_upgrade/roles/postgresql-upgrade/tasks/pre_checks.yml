@@ -160,21 +160,60 @@
 - name: Detect data checksums usage on old cluster
   ansible.builtin.command:
     cmd: "{{ pg_old_bindir }}/pg_controldata {{ pg_old_datadir }}"
+  environment:
+    LC_ALL: C
   register: pg_old_controldata
+  changed_when: false
+
+- name: Detect data checksums usage on new cluster (if already initialized)
+  when: pg_new_cluster.stat.exists
+  ansible.builtin.command:
+    cmd: "{{ pg_new_bindir }}/pg_controldata {{ pg_new_datadir }}"
+  environment:
+    LC_ALL: C
+  register: pg_new_controldata
   changed_when: false
 
 - name: Resolve old cluster checksum setting
   ansible.builtin.set_fact:
     pg_old_checksums_disabled: >-
-      {{ (pg_old_controldata.stdout | regex_findall('Data page checksum version:\\s+0') | length) > 0 }}
+      {{ ((pg_old_controldata.stdout_lines
+           | select('search', 'Data page checksum version')
+           | first | default('')) | regex_replace('[^0-9]', '') | int) == 0 }}
+
+- name: Resolve new cluster checksum setting (if initialized)
+  when: pg_new_cluster.stat.exists
+  ansible.builtin.set_fact:
+    pg_new_checksums_disabled: >-
+      {{ ((pg_new_controldata.stdout_lines
+           | select('search', 'Data page checksum version')
+           | first | default('')) | regex_replace('[^0-9]', '') | int) == 0 }}
 
 - name: Report checksum compatibility decision
   ansible.builtin.debug:
     msg: >-
-      Старый кластер: checksums {{ 'отключены' if pg_old_checksums_disabled else 'включены' }}.
+      Старый кластер: checksums {{ 'отключены' if pg_old_checksums_disabled | bool else 'включены' }}.
       Новый кластер будет инициализирован с тем же режимом
       (PostgreSQL 18 по умолчанию включает checksums, поэтому при отсутствии
       checksums у старого кластера передаётся --no-data-checksums).
+
+- name: Re-initialize empty new cluster when checksum mode differs (safe - cluster is empty)
+  when:
+    - pg_new_cluster.stat.exists
+    - pg_new_checksums_disabled != (pg_old_checksums_disabled | bool)
+  block:
+    - name: Remove empty new cluster with mismatching checksums
+      ansible.builtin.file:
+        path: "{{ pg_new_datadir }}"
+        state: absent
+
+    - name: Re-initialize empty new cluster matching old checksums
+      become_user: postgres
+      ansible.builtin.command:
+        cmd: >-
+          {{ pg_new_bindir }}/initdb -D {{ pg_new_datadir }}
+          {{ '--no-data-checksums' if pg_old_checksums_disabled | bool else '' }}
+        creates: "{{ pg_new_datadir }}/PG_VERSION"
 
 - name: Initialize empty new cluster matching old checksums (safe - does not touch old data)
   when: not pg_new_cluster.stat.exists
@@ -182,7 +221,7 @@
   ansible.builtin.command:
     cmd: >-
       {{ pg_new_bindir }}/initdb -D {{ pg_new_datadir }}
-      {{ '--no-data-checksums' if pg_old_checksums_disabled else '' }}
+      {{ '--no-data-checksums' if pg_old_checksums_disabled | bool else '' }}
     creates: "{{ pg_new_datadir }}/PG_VERSION"
 
 - name: Run pg_upgrade compatibility check
