@@ -16,6 +16,36 @@
     pg_new_version: "{{ ansible_local.pg_upgrade.pg_new_version }}"
     pg_upgrade_mode: "{{ ansible_local.pg_upgrade.pg_upgrade_mode | default('link') }}"
 
+# --- fix6: реальный каталог данных старого кластера берётся из Debian-конфига ---
+- name: Detect Debian-style config file of old cluster (early - before cluster operations)
+  ansible.builtin.stat:
+    path: "{{ pg_old_etcdir }}/postgresql.conf"
+  register: pg_old_debian_config
+
+- name: Read Debian config of old cluster
+  when: pg_old_debian_config.stat.exists
+  ansible.builtin.slurp:
+    src: "{{ pg_old_etcdir }}/postgresql.conf"
+  register: pg_old_debian_config_raw
+
+- name: Resolve real data directory of old cluster from Debian config
+  when: pg_old_debian_config.stat.exists
+  ansible.builtin.set_fact:
+    pg_old_datadir_real: >-
+      {{ ((pg_old_debian_config_raw.content | b64decode).split('\n')
+          | select('match', 'data_directory')
+          | first | default('')
+          | regex_replace('^.*=', '')
+          | replace("'", '')
+          | replace('"', '')
+          | trim) }}
+
+- name: Re-point old cluster paths to real data directory
+  when: pg_old_debian_config.stat.exists
+  ansible.builtin.set_fact:
+    pg_old_datadir: "{{ pg_old_datadir_real if (pg_old_datadir_real | length > 0) else pg_old_datadir }}"
+# --- конец fix6 ---
+
 - name: Require explicit confirmation
   ansible.builtin.assert:
     that: pg_upgrade_confirm | bool
@@ -70,17 +100,36 @@
   register: pg_stop_old
   changed_when: true
 
+# --- fix6: зачистка pid-файлов только при мёртвом процессе ---
+- name: Extract recorded PID from postmaster.pid of old cluster
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: head -1 {{ pg_old_datadir }}/postmaster.pid
+  register: pg_migrate_pid_value
+  changed_when: false
+  failed_when: false
+
+- name: Check whether recorded postmaster PID is alive
+  when: pg_migrate_pid_value.stdout | default('') | trim | length > 0
+  ansible.builtin.stat:
+    path: "/proc/{{ pg_migrate_pid_value.stdout | trim }}"
+  register: pg_migrate_pid_proc
+
+- name: Refuse to delete a live pid file of running old cluster
+  when: pg_migrate_pid_proc.stat.exists | default(false)
+  ansible.builtin.fail:
+    msg: >-
+      Обнаружен живой постмастер старого кластера (PID {{ pg_migrate_pid_value.stdout | trim }}),
+      хотя команда остановки уже выполнена. Остановите кластер штатно:
+      pg_ctlcluster {{ pg_old_version }} main stop — и повторите прогон.
+
 - name: Remove stale postmaster.pid of stopped old cluster
+  when: not (pg_migrate_pid_proc.stat.exists | default(false))
   become_user: postgres
   ansible.builtin.file:
     path: "{{ pg_old_datadir }}/postmaster.pid"
     state: absent
   register: pg_migrate_pid_cleanup
-
-- name: Detect Debian-style config file of old cluster
-  ansible.builtin.stat:
-    path: "{{ pg_old_etcdir }}/postgresql.conf"
-  register: pg_old_debian_config
 
 - name: Resolve external_pid_file from Debian config
   when: pg_old_debian_config.stat.exists
@@ -92,10 +141,30 @@
   changed_when: false
   failed_when: false
 
+- name: Extract recorded PID from external pid file of old cluster
+  when:
+    - pg_old_external_pid.stdout is defined
+    - pg_old_external_pid.stdout | trim | length > 0
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: head -1 {{ pg_old_external_pid.stdout | trim }}
+  register: pg_migrate_external_pid_value
+  changed_when: false
+  failed_when: false
+
+- name: Check whether external pid file belongs to a live process
+  when:
+    - pg_migrate_external_pid_value.stdout is defined
+    - pg_migrate_external_pid_value.stdout | trim | length > 0
+  ansible.builtin.stat:
+    path: "/proc/{{ pg_migrate_external_pid_value.stdout | trim }}"
+  register: pg_migrate_external_pid_proc
+
 - name: Remove stale external pid file of stopped old cluster
   when:
     - pg_old_external_pid.stdout is defined
     - pg_old_external_pid.stdout | trim | length > 0
+    - not (pg_migrate_external_pid_proc.stat.exists | default(false))
   become_user: postgres
   ansible.builtin.file:
     path: "{{ pg_old_external_pid.stdout | trim }}"
@@ -105,7 +174,11 @@
 - name: Report pid cleanup result
   ansible.builtin.debug:
     msg: >-
-      {{ 'Зачищены устаревшие pid-файлы остановленного старого кластера.' if ((pg_migrate_pid_cleanup.changed | default(false)) or (pg_migrate_external_pid_cleanup.changed | default(false))) else 'Устаревших pid-файлов не обнаружено.' }}
+      {{ 'Зачищены устаревшие pid-файлы остановленного старого кластера.'
+         if ((pg_migrate_pid_cleanup.changed | default(false))
+             or (pg_migrate_external_pid_cleanup.changed | default(false)))
+         else 'Устаревших pid-файлов не обнаружено.' }}
+# --- конец fix6 ---
 
 - name: Ensure upgrade workdir exists
   ansible.builtin.file:
