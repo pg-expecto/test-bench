@@ -224,6 +224,35 @@
       {{ '--no-data-checksums' if pg_old_checksums_disabled | bool else '' }}
     creates: "{{ pg_new_datadir }}/PG_VERSION"
 
+- name: Check whether old cluster is running
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: "{{ pg_old_bindir }}/pg_ctl -D {{ pg_old_datadir }} status"
+  register: pg_old_cluster_status
+  changed_when: false
+  failed_when: false
+
+- name: Stop old cluster for compatibility check (pg_upgrade starts its own temporary instance)
+  when: pg_old_cluster_status.rc == 0
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: "{{ pg_old_bindir }}/pg_ctl -D {{ pg_old_datadir }} stop -m fast -w"
+  register: pg_old_cluster_stop
+  changed_when: true
+
+- name: Report old cluster state for compatibility check
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Старый кластер был запущен и остановлен для pg_upgrade --check:
+          pg_upgrade требует остановленных серверов и поднимает временные экземпляры сам.
+          До запуска migrate кластер останется остановлен.' if pg_old_cluster_status.rc == 0 else
+         'Старый кластер уже остановлен.' }}
+
+- name: Detect Debian-style config file of old cluster
+  ansible.builtin.stat:
+    path: "{{ pg_old_etcdir }}/postgresql.conf"
+  register: pg_old_debian_config
+
 - name: Run pg_upgrade compatibility check
   become_user: postgres
   args:
@@ -235,6 +264,7 @@
       --new-bindir {{ pg_new_bindir }}
       --old-datadir {{ pg_old_datadir }}
       --new-datadir {{ pg_new_datadir }}
+      {{ ('-o "-c config_file=' ~ pg_old_etcdir ~ '/postgresql.conf"') if pg_old_debian_config.stat.exists else '' }}
       --check {{ '--link' if pg_upgrade_mode == 'link' else '' }}
   register: pg_upgrade_check
   changed_when: false
