@@ -292,11 +292,11 @@
   when: pg_old_cluster_status.rc != 0
 
 - name: Run pg_upgrade compatibility check
-  become_user: postgres
-  args:
-    chdir: "{{ pg_upgrade_workdir }}"
   block:
     - name: Execute pg_upgrade --check
+      become_user: postgres
+      args:
+        chdir: "{{ pg_upgrade_workdir }}"
       ansible.builtin.command:
         cmd: >-
           {{ pg_new_bindir }}/pg_upgrade

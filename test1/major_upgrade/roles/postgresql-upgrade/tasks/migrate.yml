@@ -116,11 +116,11 @@
     mode: "0755"
 
 - name: Run pg_upgrade (mode {{ pg_upgrade_mode }})
-  become_user: postgres
-  args:
-    chdir: "{{ pg_upgrade_workdir }}"
   block:
     - name: Execute pg_upgrade
+      become_user: postgres
+      args:
+        chdir: "{{ pg_upgrade_workdir }}"
       ansible.builtin.command:
         cmd: >-
           {{ pg_new_bindir }}/pg_upgrade
