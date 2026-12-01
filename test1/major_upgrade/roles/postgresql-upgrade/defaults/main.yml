@@ -1,36 +1,35 @@
 ---
-# Версии (переопределяются в group_vars)
-pg_old_version: 15
-pg_new_version: 16
+# Версии по умолчанию ПУСТЫЕ: они задаются один раз на первом запуске
+# этапа pre-checks через Extra Variables AWX и сохраняются на хосте
+# как local facts. Захардкоженные значения здесь не нужны.
+pg_old_version: ""
+pg_new_version: ""
 
-# Пакеты новой версии, которые ставит этап install-new
-pg_new_packages:
-  - "postgresql-{{ pg_new_version }}"
-  - "postgresql-client-{{ pg_new_version }}"
-
-# Префикс пакетов текущей версии (для pre-checks)
-pg_package_prefix: "postgresql"
-
-# Каталоги бинарников (вычисляются из версий, можно переопределить)
-pg_old_bindir: "/usr/lib/postgresql/{{ pg_old_version }}/bin"
-pg_new_bindir: "/usr/lib/postgresql/{{ pg_new_version }}/bin"
-
-# Каталоги данных (Debian-раскладка)
-pg_old_data: "/var/lib/postgresql/{{ pg_old_version }}/main"
-pg_new_data: "/var/lib/postgresql/{{ pg_new_version }}/main"
-pg_old_conf: "/etc/postgresql/{{ pg_old_version }}/main"
-pg_new_conf: "/etc/postgresql/{{ pg_new_version }}/main"
-
-# Режим pg_upgrade: link быстрее, но требует одну файловую систему;
-# copy безопаснее и позволяет откат без восстановления из дампа
+# Режим миграции pg_upgrade: link (по умолчанию) или copy
+pg_upgrade_mode: link
 pg_upgrade_transfer_mode: copy
 
-# Каталог для дампа и рабочих файлов
-pg_upgrade_dir: /var/lib/postgresql/upgrade
-
-# Защитный флаг для деструктивных этапов (migrate, switchover, rollback)
+# Подтверждение миграции: этап migrate не выполнится без true
 pg_upgrade_confirm: false
 
-# Владелец и сервисы
-pg_owner: postgres
-pg_service_prefix: postgresql
+# Где хранятся зафиксированные параметры (local facts)
+pg_upgrade_facts_dir: /etc/ansible/facts.d
+pg_upgrade_facts_file: "{{ pg_upgrade_facts_dir }}/pg_upgrade.fact"
+
+# Каталоги, вычисляемые из эффективных версий
+pg_bindir_prefix: /usr/lib/postgresql
+pg_datadir_prefix: /var/lib/postgresql
+pg_etcdir_prefix: /etc/postgresql
+pg_old_bindir: "{{ pg_bindir_prefix }}/{{ pg_old_version }}/bin"
+pg_new_bindir: "{{ pg_bindir_prefix }}/{{ pg_new_version }}/bin"
+pg_old_datadir: "{{ pg_datadir_prefix }}/{{ pg_old_version }}/main"
+pg_new_datadir: "{{ pg_datadir_prefix }}/{{ pg_new_version }}/main"
+pg_old_etcdir: "{{ pg_etcdir_prefix }}/{{ pg_old_version }}/main"
+pg_new_etcdir: "{{ pg_etcdir_prefix }}/{{ pg_new_version }}/main"
+
+# Рабочая и резервная директории
+pg_upgrade_workdir: /var/lib/postgresql/upgrade
+pg_backup_dir: "{{ pg_upgrade_workdir }}/backup"
+
+# Дополнительные пакеты новой версии (расширения и т.п.)
+pg_new_packages_extra: []

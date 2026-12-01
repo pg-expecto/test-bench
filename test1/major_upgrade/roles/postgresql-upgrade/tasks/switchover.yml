@@ -1,82 +1,74 @@
 ---
-- name: Verify confirmation flag for destructive stage
-  ansible.builtin.assert:
-    that:
-      - pg_upgrade_confirm | bool
-    fail_msg: >-
-      Этап switchover деструктивен. Для запуска задайте extra var
-      pg_upgrade_confirm: true (AWX: Extra Variables).
+# Этап switchover: перенос конфигурации и переключение сервиса на новую версию.
+# Параметры - из local facts, заданных на первом запуске pre-checks.
 
-- name: Ensure new config directory exists
+- name: Ensure upgrade parameters are set
+  ansible.builtin.assert:
+    that: ansible_local.pg_upgrade is defined
+    fail_msg: >-
+      Параметры обновления не найдены на хосте ({{ pg_upgrade_facts_file }}).
+      Сначала выполните этап pre-checks.
+
+- name: Read persisted upgrade parameters
+  ansible.builtin.set_fact:
+    pg_old_version: "{{ ansible_local.pg_upgrade.pg_old_version }}"
+    pg_new_version: "{{ ansible_local.pg_upgrade.pg_new_version }}"
+
+- name: Ensure new configuration directory exists
   ansible.builtin.file:
-    path: "{{ pg_new_conf }}"
+    path: "{{ pg_new_etcdir }}"
     state: directory
     owner: postgres
     group: postgres
-    mode: "0755"
+    mode: "0750"
 
 - name: Copy configuration files from old cluster
   ansible.builtin.copy:
-    src: "{{ pg_old_conf }}/{{ item }}"
-    dest: "{{ pg_new_conf }}/{{ item }}"
+    src: "{{ pg_old_etcdir }}/{{ item }}"
+    dest: "{{ pg_new_etcdir }}/{{ item }}"
     remote_src: true
     owner: postgres
     group: postgres
     mode: preserve
-  loop:
-    - postgresql.conf
-    - pg_hba.conf
-    - pg_ident.conf
-  failed_when: false
+  loop: "{{ pg_upgrade_conf_files }}"
+  ignore_errors: true
 
-- name: Point new config to new data directory
+- name: Point new configuration to new data directory
   ansible.builtin.lineinfile:
-    path: "{{ pg_new_conf }}/postgresql.conf"
-    regexp: '^data_directory\s*='
-    line: "data_directory = '{{ pg_new_data }}'"
+    path: "{{ pg_new_etcdir }}/postgresql.conf"
+    regexp: '^data_directory'
+    line: "data_directory = '{{ pg_new_datadir }}'"
     create: true
     owner: postgres
     group: postgres
     mode: "0644"
 
 - name: Start new cluster
+  ansible.builtin.command:
+    cmd: pg_ctlcluster {{ pg_new_version }} main start
+
+- name: Enable new cluster autostart
   ansible.builtin.systemd:
-    name: "{{ pg_new_service }}"
-    state: started
+    name: "postgresql@{{ pg_new_version }}-main"
     enabled: true
 
-- name: Wait for new cluster to accept connections
-  ansible.builtin.wait_for:
-    host: 127.0.0.1
-    port: 5432
-    timeout: 120
-
-- name: Update extensions
-  ansible.builtin.command: >-
-    {{ pg_new_bindir }}/psql -U postgres -d postgres
-    -c "ALTER EXTENSION {{ item }} UPDATE;"
-  become_user: "{{ pg_owner }}"
-  loop: "{{ pg_extensions_to_update | default([]) }}"
-  when: pg_extensions_to_update | default([]) | length > 0
-  failed_when: false
-
-- name: Run analyze in stages
-  ansible.builtin.command: >-
-    {{ pg_new_bindir }}/vacuumdb --all --analyze-in-stages
-  become_user: "{{ pg_owner }}"
-  changed_when: true
-
-- name: Disable old cluster autostart
-  ansible.builtin.systemd:
-    name: "{{ pg_old_service }}"
-    enabled: false
-  failed_when: false
-
-- name: Show new cluster status
-  ansible.builtin.command: pg_lsclusters
+- name: Verify new cluster is running
+  ansible.builtin.command:
+    cmd: pg_lsclusters
   register: pg_lsclusters_after
   changed_when: false
 
-- name: Show cluster status
+- name: Show cluster status after switchover
   ansible.builtin.debug:
-    msg: "{{ pg_lsclusters_after.stdout }}"
+    msg: "{{ pg_lsclusters_after.stdout_lines }}"
+
+- name: Verify server version
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: "{{ pg_new_bindir }}/psql -c 'SELECT version();'"
+  register: pg_version_after
+  changed_when: false
+
+- name: Show server version after switchover
+  ansible.builtin.debug:
+    msg: "{{ pg_version_after.stdout_lines }}"

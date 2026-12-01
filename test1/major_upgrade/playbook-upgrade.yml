@@ -4,4 +4,4 @@
   become: true
   serial: 1
   roles:
-    - role: postgresql-upgrade
+    - postgresql-upgrade

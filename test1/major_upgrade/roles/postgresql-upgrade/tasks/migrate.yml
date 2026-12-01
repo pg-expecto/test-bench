@@ -1,45 +1,69 @@
 ---
-- name: Verify confirmation flag for destructive stage
+# Этап migrate: остановка старого кластера и миграция данных pg_upgrade.
+# Требует pg_upgrade_confirm: true в Extra Variables при запуске.
+# Параметры версий и режимов - из local facts, заданных на первом запуске pre-checks.
+
+- name: Ensure upgrade parameters are set
   ansible.builtin.assert:
-    that:
-      - pg_upgrade_confirm | bool
+    that: ansible_local.pg_upgrade is defined
     fail_msg: >-
-      Этап migrate деструктивен. Для запуска задайте extra var
-      pg_upgrade_confirm: true (AWX: Extra Variables).
+      Параметры обновления не найдены на хосте ({{ pg_upgrade_facts_file }}).
+      Сначала выполните этап pre-checks.
 
-- name: Re-run compatibility check before migration
-  ansible.builtin.import_tasks: pre_checks.yml
-  when: false  # заменено на явный вызов проверки ниже
+- name: Read persisted upgrade parameters
+  ansible.builtin.set_fact:
+    pg_old_version: "{{ ansible_local.pg_upgrade.pg_old_version }}"
+    pg_new_version: "{{ ansible_local.pg_upgrade.pg_new_version }}"
+    pg_upgrade_mode: "{{ ansible_local.pg_upgrade.pg_upgrade_mode | default('link') }}"
 
-- name: Ensure old cluster is stopped
-  ansible.builtin.systemd:
-    name: "{{ pg_old_service }}"
-    state: stopped
+- name: Require explicit confirmation
+  ansible.builtin.assert:
+    that: pg_upgrade_confirm | bool
+    fail_msg: >-
+      Миграция заблокирована: задайте pg_upgrade_confirm: true
+      в Extra Variables при запуске этого этапа.
 
-- name: Run pg_upgrade
-  ansible.builtin.command: >-
-    {{ pg_new_bindir }}/pg_upgrade
-    --old-bindir {{ pg_old_bindir }}
-    --new-bindir {{ pg_new_bindir }}
-    --old-datadir {{ pg_old_data }}
-    --new-datadir {{ pg_new_data }}
-    --old-options "-c config_file={{ pg_old_conf }}/postgresql.conf"
-    --new-options "-c config_file={{ pg_new_conf }}/postgresql.conf"
-    --{{ pg_upgrade_transfer_mode }}
+- name: Verify new cluster is initialized (pre-checks did it)
+  ansible.builtin.stat:
+    path: "{{ pg_new_datadir }}/PG_VERSION"
+  register: pg_new_cluster_check
+
+- name: Initialize empty new cluster if pre-checks was not run
+  when: not pg_new_cluster_check.stat.exists
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: "{{ pg_new_bindir }}/initdb -D {{ pg_new_datadir }}"
+    creates: "{{ pg_new_datadir }}/PG_VERSION"
+
+- name: Stop old cluster
+  ansible.builtin.command:
+    cmd: pg_ctlcluster {{ pg_old_version }} main stop
+  register: pg_stop_old
+
+- name: Ensure upgrade workdir exists
+  ansible.builtin.file:
+    path: "{{ pg_upgrade_workdir }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0755"
+
+- name: Run pg_upgrade (mode {{ pg_upgrade_mode }})
+  become_user: postgres
   args:
-    chdir: "{{ pg_upgrade_dir }}"
-  become_user: "{{ pg_owner }}"
+    chdir: "{{ pg_upgrade_workdir }}"
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_new_bindir }}/pg_upgrade
+      --old-bindir {{ pg_old_bindir }}
+      --new-bindir {{ pg_new_bindir }}
+      --old-datadir {{ pg_old_datadir }}
+      --new-datadir {{ pg_new_datadir }}
+      -o "-c config_file={{ pg_old_etcdir }}/postgresql.conf"
+      -O "-c config_file={{ pg_new_datadir }}/postgresql.conf"
+      {{ '--link' if pg_upgrade_mode == 'link' else '' }}
   register: pg_upgrade_run
 
-- name: Show pg_upgrade output
+- name: Show pg_upgrade report
   ansible.builtin.debug:
-    msg: "{{ pg_upgrade_run.stdout }}"
-
-- name: Check pg_upgrade success
-  ansible.builtin.assert:
-    that:
-      - pg_upgrade_run.rc == 0
-    fail_msg: >-
-      pg_upgrade завершился с ошибкой (код {{ pg_upgrade_run.rc }}).
-      Логи: {{ pg_upgrade_dir }}/*.log. Не запускайте switchover.
-      При необходимости используйте этап rollback (tags: rollback, pg_upgrade_confirm: true).
+    msg: "{{ pg_upgrade_run.stdout_lines[-20:] | default([]) }}"

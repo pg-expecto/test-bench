@@ -1,99 +1,184 @@
 ---
-- name: Ensure upgrade work directory exists
-  ansible.builtin.file:
-    path: "{{ pg_upgrade_dir }}"
-    state: directory
-    owner: "{{ pg_owner }}"
-    group: "{{ pg_owner }}"
-    mode: "0755"
+# Этап pre-checks.
+#
+# Первый запуск в AWX задаёт параметры обновления ОДИН РАЗ:
+#   pg_old_version, pg_new_version, pg_upgrade_mode, pg_upgrade_transfer_mode
+# Значения сохраняются на хосте в /etc/ansible/facts.d/pg_upgrade.fact
+# и используются всеми последующими этапами. Повторный запуск с другими
+# значениями блокируется: чтобы изменить параметры, удалите fact-файл
+# на хосте и перезапустите pre-checks с новыми значениями.
+
+- name: Check whether upgrade parameters are already persisted
+  ansible.builtin.stat:
+    path: "{{ pg_upgrade_facts_file }}"
+  register: pg_upgrade_facts_stat
+
+- name: Read persisted upgrade parameters
+  when: pg_upgrade_facts_stat.stat.exists
+  block:
+    - name: Slurp persisted parameters
+      ansible.builtin.slurp:
+        src: "{{ pg_upgrade_facts_file }}"
+      register: pg_upgrade_facts_raw
+
+    - name: Decode persisted parameters
+      ansible.builtin.set_fact:
+        pg_upgrade_persisted: "{{ pg_upgrade_facts_raw.content | b64decode | from_json }}"
+
+    - name: Reject changed versions on repeat run
+      when: pg_old_version | string | length > 0 or pg_new_version | string | length > 0
+      ansible.builtin.assert:
+        that:
+          - pg_old_version | string == pg_upgrade_persisted.pg_old_version
+          - pg_new_version | string == pg_upgrade_persisted.pg_new_version
+        fail_msg: >-
+          Параметры версий уже зафиксированы на хосте:
+          old={{ pg_upgrade_persisted.pg_old_version }},
+          new={{ pg_upgrade_persisted.pg_new_version }}.
+          Чтобы задать другие значения, удалите {{ pg_upgrade_facts_file }}
+          на хосте и перезапустите pre-checks с новыми значениями.
+
+    - name: Reject changed modes on repeat run
+      when: pg_upgrade_mode != 'link' or pg_upgrade_transfer_mode != 'copy'
+      ansible.builtin.assert:
+        that:
+          - pg_upgrade_mode == (pg_upgrade_persisted.pg_upgrade_mode | default('link'))
+          - pg_upgrade_transfer_mode == (pg_upgrade_persisted.pg_upgrade_transfer_mode | default('copy'))
+        fail_msg: >-
+          Режимы уже зафиксированы на хосте:
+          mode={{ pg_upgrade_persisted.pg_upgrade_mode | default('link') }},
+          transfer={{ pg_upgrade_persisted.pg_upgrade_transfer_mode | default('copy') }}.
+          Чтобы изменить, удалите {{ pg_upgrade_facts_file }} и перезапустите pre-checks.
+
+- name: First run - require and persist parameters
+  when: not pg_upgrade_facts_stat.stat.exists
+  block:
+    - name: Require versions via Extra Variables on first run
+      ansible.builtin.assert:
+        that:
+          - pg_old_version | string | length > 0
+          - pg_new_version | string | length > 0
+        fail_msg: >-
+          Первый запуск pre-checks: задайте pg_old_version и pg_new_version
+          в Extra Variables (например, pg_old_version: 15, pg_new_version: 16).
+
+    - name: Require distinct versions
+      ansible.builtin.assert:
+        that: pg_old_version | string != pg_new_version | string
+        fail_msg: pg_old_version и pg_new_version не должны совпадать.
+
+    - name: Validate migration mode value
+      ansible.builtin.assert:
+        that: pg_upgrade_mode in ['copy', 'link']
+        fail_msg: pg_upgrade_mode допускает только copy или link.
+
+    - name: Ensure facts directory exists
+      ansible.builtin.file:
+        path: "{{ pg_upgrade_facts_dir }}"
+        state: directory
+        owner: root
+        mode: "0755"
+
+    - name: Persist upgrade parameters on the host
+      ansible.builtin.copy:
+        dest: "{{ pg_upgrade_facts_file }}"
+        owner: root
+        mode: "0644"
+        content: >-
+          {{ {
+               'pg_old_version': pg_old_version | string,
+               'pg_new_version': pg_new_version | string,
+               'pg_upgrade_mode': pg_upgrade_mode,
+               'pg_upgrade_transfer_mode': pg_upgrade_transfer_mode
+             } | to_nice_json }}
+
+- name: Resolve effective parameters
+  ansible.builtin.set_fact:
+    pg_old_version: >-
+      {{ pg_upgrade_persisted.pg_old_version if pg_upgrade_facts_stat.stat.exists else pg_old_version }}
+    pg_new_version: >-
+      {{ pg_upgrade_persisted.pg_new_version if pg_upgrade_facts_stat.stat.exists else pg_new_version }}
+    pg_upgrade_mode: >-
+      {{ (pg_upgrade_persisted.pg_upgrade_mode | default('link')) if pg_upgrade_facts_stat.stat.exists else pg_upgrade_mode }}
+    pg_upgrade_transfer_mode: >-
+      {{ (pg_upgrade_persisted.pg_upgrade_transfer_mode | default('copy')) if pg_upgrade_facts_stat.stat.exists else pg_upgrade_transfer_mode }}
 
 - name: Gather installed packages
   ansible.builtin.package_facts:
-    manager: apt
+    manager: auto
 
-- name: Collect installed postgresql client versions
-  ansible.builtin.set_fact:
-    pg_installed_versions: >-
-      {{ pg_installed_versions | default([]) +
-         [item.split('-')[-1]] }}
-  loop: "{{ ansible_facts.packages.keys() | select('match', '^' ~ pg_package_prefix ~ '-') | list }}"
-  when: item.split('-')[-1] | regex_search('^[0-9]+$')
-
-- name: Check that current version matches pg_old_version
-  ansible.builtin.assert:
-    that:
-      - pg_old_version in (pg_installed_versions | default([]))
-    fail_msg: >-
-      На сервере не найдены пакеты версии {{ pg_old_version }}.
-      Обнаружены: {{ pg_installed_versions | default([]) }}.
-      Сверьте pg_old_version в group_vars с фактической версией (pg_lsclusters).
-
-- name: Check whether new version binaries are installed
+- name: Verify old version binaries
   ansible.builtin.stat:
-    path: "{{ pg_new_bindir }}/pg_upgrade"
-  register: pg_new_pg_upgrade
+    path: "{{ pg_old_bindir }}/pg_ctl"
+  register: pg_old_ctl
+
+- name: Fail when declared old version is not installed
+  when: not pg_old_ctl.stat.exists
+  ansible.builtin.fail:
+    msg: >-
+      Бинарники PostgreSQL {{ pg_old_version }} не найдены ({{ pg_old_bindir }}).
+      Проверьте фактическую версию кластера (pg_lsclusters) и параметр pg_old_version.
+
+- name: Verify new version binaries
+  ansible.builtin.stat:
+    path: "{{ pg_new_bindir }}/pg_ctl"
+  register: pg_new_ctl
+
+- name: Hint - run install-new first
+  ansible.builtin.debug:
+    msg: >-
+      Бинарники PostgreSQL {{ pg_new_version }} не установлены.
+      Параметры обновления зафиксированы. Запустите этап install-new,
+      затем повторите pre-checks для отчёта pg_upgrade --check.
+  when: not pg_new_ctl.stat.exists
 
 - name: Stop host run until new binaries are installed
   ansible.builtin.meta: end_host
-  when: not pg_new_pg_upgrade.stat.exists
-  vars:
-    pg_upgrade_missing_packages: "{{ pg_new_packages | join(', ') }}"
-  changed_when: false
-  failed_when: false
-  # Сообщение поясняет, что делать дальше
-  # Необходимо выполнить этап: --tags install-new (AWX: Tags = install-new)
+  when: not pg_new_ctl.stat.exists
 
-- name: Report missing new binaries
-  ansible.builtin.debug:
-    msg: >-
-      Бинарники версии {{ pg_new_version }} не найдены ({{ pg_new_bindir }}).
-      Запустите этап install-new (пакеты: {{ pg_new_packages | join(', ') }}), затем повторите pre-checks.
-  when: not pg_new_pg_upgrade.stat.exists
+- name: Ensure upgrade workdir exists
+  ansible.builtin.file:
+    path: "{{ pg_upgrade_workdir }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0755"
 
-- name: Gather free disk space
-  ansible.builtin.set_fact:
-    pg_upgrade_disk_free: "{{ (ansible_mounts | selectattr('mount', 'equalto', '/var/lib/postgresql') | map(attribute='size_available') | list | first) if (ansible_mounts | selectattr('mount', 'equalto', '/var/lib/postgresql') | list) else (ansible_mounts | selectattr('mount', 'equalto', '/') | map(attribute='size_available') | list | first) }}"
+- name: Ensure new data directory parent is owned by postgres
+  ansible.builtin.file:
+    path: "{{ pg_new_datadir | dirname }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
 
-- name: Check disk space for copy mode
-  ansible.builtin.assert:
-    that:
-      - pg_upgrade_disk_free | int > 1073741824
-    fail_msg: >-
-      Свободного места на ФС с /var/lib/postgresql меньше 1 GiB.
-      В режиме {{ pg_upgrade_transfer_mode }} для миграции нужен запас примерно в размер кластера.
-  when: pg_upgrade_transfer_mode == 'copy'
+- name: Check whether new cluster is initialized
+  ansible.builtin.stat:
+    path: "{{ pg_new_datadir }}/PG_VERSION"
+  register: pg_new_cluster
 
-- name: Stop old cluster before pg_upgrade --check
-  ansible.builtin.systemd:
-    name: "{{ pg_old_service }}"
-    state: stopped
-  when: pg_new_pg_upgrade.stat.exists
+- name: Initialize empty new cluster (safe - does not touch old data)
+  when: not pg_new_cluster.stat.exists
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: "{{ pg_new_bindir }}/initdb -D {{ pg_new_datadir }}"
+    creates: "{{ pg_new_datadir }}/PG_VERSION"
 
 - name: Run pg_upgrade compatibility check
-  ansible.builtin.command: >-
-    {{ pg_new_bindir }}/pg_upgrade
-    --old-bindir {{ pg_old_bindir }}
-    --new-bindir {{ pg_new_bindir }}
-    --old-datadir {{ pg_old_data }}
-    --new-datadir {{ pg_new_data }}
-    --old-options "-c config_file={{ pg_old_conf }}/postgresql.conf"
-    --new-options "-c config_file={{ pg_new_conf }}/postgresql.conf"
-    --check
-    --link
+  become_user: postgres
   args:
-    chdir: "{{ pg_upgrade_dir }}"
-  become_user: "{{ pg_owner }}"
+    chdir: "{{ pg_upgrade_workdir }}"
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_new_bindir }}/pg_upgrade
+      --old-bindir {{ pg_old_bindir }}
+      --new-bindir {{ pg_new_bindir }}
+      --old-datadir {{ pg_old_datadir }}
+      --new-datadir {{ pg_new_datadir }}
+      --check {{ '--link' if pg_upgrade_mode == 'link' else '' }}
   register: pg_upgrade_check
   changed_when: false
-  when: pg_new_pg_upgrade.stat.exists
 
-- name: Show pg_upgrade check output
+- name: Show compatibility check report
   ansible.builtin.debug:
-    msg: "{{ pg_upgrade_check.stdout | default('') }}"
-  when: pg_new_pg_upgrade.stat.exists
-
-- name: Restore old cluster after check
-  ansible.builtin.systemd:
-    name: "{{ pg_old_service }}"
-    state: started
-  when: pg_new_pg_upgrade.stat.exists
+    msg: "{{ pg_upgrade_check.stdout }}"

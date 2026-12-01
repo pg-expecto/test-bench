@@ -1,38 +1,50 @@
 ---
-- name: Install PostgreSQL {{ pg_new_version }} packages
+# Этап install-new: установка пакетов новой версии.
+# Кластер новой версии не создаётся (create_main_cluster = false) и не запускается.
+# Версия берётся из параметров, зафиксированных на первом запуске pre-checks.
+
+- name: Ensure upgrade parameters are set
+  ansible.builtin.assert:
+    that: ansible_local.pg_upgrade is defined
+    fail_msg: >-
+      Параметры обновления не найдены на хосте ({{ pg_upgrade_facts_file }}).
+      Сначала выполните этап pre-checks с Extra Variables.
+
+- name: Read persisted upgrade parameters
+  ansible.builtin.set_fact:
+    pg_old_version: "{{ ansible_local.pg_upgrade.pg_old_version }}"
+    pg_new_version: "{{ ansible_local.pg_upgrade.pg_new_version }}"
+    pg_upgrade_mode: "{{ ansible_local.pg_upgrade.pg_upgrade_mode | default('link') }}"
+
+- name: Disable automatic cluster creation by package install
+  ansible.builtin.lineinfile:
+    path: /etc/postgresql-common/createcluster.conf
+    line: create_main_cluster = false
+    state: present
+    create: true
+    mode: "0644"
+
+- name: Install new version packages
   ansible.builtin.apt:
-    name: "{{ pg_new_packages }}"
+    name: "{{ (['postgresql-' ~ pg_new_version, 'postgresql-client-' ~ pg_new_version] + pg_new_packages_extra) | unique }}"
     state: present
     update_cache: true
-  register: pg_install_new
 
-- name: Prevent auto-creation of new cluster during package install
-  ansible.builtin.copy:
-    dest: "/etc/postgresql/{{ pg_new_version }}"
-    state: directory
-    owner: postgres
-    group: postgres
-    mode: "0755"
-  when: pg_install_new is changed
-
-- name: Disable create_main_cluster for future installs
-  ansible.builtin.copy:
-    dest: /etc/postgresql-common/createcluster.d
-    content: "create_main_cluster = false\n"
-    owner: root
-    group: root
-    mode: "0644"
-  when: pg_install_new is changed
-
-- name: Verify new binaries are present
+- name: Verify new version binaries
   ansible.builtin.stat:
-    path: "{{ pg_new_bindir }}/pg_upgrade"
-  register: pg_new_pg_upgrade_after_install
+    path: "{{ pg_new_bindir }}/pg_ctl"
+  register: pg_new_ctl_after_install
 
-- name: Assert new binaries installed
+- name: Fail if new binaries are still missing
   ansible.builtin.assert:
-    that:
-      - pg_new_pg_upgrade_after_install.stat.exists
+    that: pg_new_ctl_after_install.stat.exists
     fail_msg: >-
-      После установки пакетов {{ pg_new_packages | join(', ') }} бинарник
-      {{ pg_new_bindir }}/pg_upgrade не найден. Проверьте вывод apt и репозиторий pgdg.
+      Пакеты установлены, но бинарники не найдены в {{ pg_new_bindir }}.
+      Проверьте список пакетов и вывод apt.
+
+- name: Show installed packages
+  ansible.builtin.debug:
+    msg: >-
+      Установлены пакеты новой версии: postgresql-{{ pg_new_version }},
+      postgresql-client-{{ pg_new_version }}{{ (', ' ~ (pg_new_packages_extra | join(', '))) if pg_new_packages_extra else '' }}.
+      Кластер новой версии не создаётся и не запущен.

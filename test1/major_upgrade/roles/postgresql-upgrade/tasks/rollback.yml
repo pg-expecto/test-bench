@@ -1,80 +1,50 @@
 ---
-# Аварийный этап: выполняется ТОЛЬКО при явном --tags rollback.
-# Тег never предотвращает случайный запуск в составе полного прогона.
-- name: Verify confirmation flag for rollback
+# Этап rollback: возврат сервиса на старую версию.
+# Защищён тегом [never, rollback]: выполняется ТОЛЬКО при явном запуске с тегом rollback.
+
+- name: Ensure upgrade parameters are set
   ansible.builtin.assert:
-    that:
-      - pg_upgrade_confirm | bool
+    that: ansible_local.pg_upgrade is defined
     fail_msg: >-
-      Этап rollback деструктивен. Для запуска задайте extra var
-      pg_upgrade_confirm: true (AWX: Extra Variables).
+      Параметры обновления не найдены на хосте ({{ pg_upgrade_facts_file }}).
+      Сначала выполните этап pre-checks.
 
-- name: Stop new cluster
-  ansible.builtin.systemd:
-    name: "{{ pg_new_service }}"
-    state: stopped
-    enabled: false
-  failed_when: false
+- name: Read persisted upgrade parameters
+  ansible.builtin.set_fact:
+    pg_old_version: "{{ ansible_local.pg_upgrade.pg_old_version }}"
+    pg_new_version: "{{ ansible_local.pg_upgrade.pg_new_version }}"
+    pg_upgrade_mode: "{{ ansible_local.pg_upgrade.pg_upgrade_mode | default('link') }}"
 
-- name: Re-create old cluster from dump (copy mode was used)
-  ansible.builtin.command: >-
-    {{ pg_old_bindir }}/initdb
-    --pgdata {{ pg_old_data }}
-    --username postgres
-    --auth trust
-  args:
-    creates: "{{ pg_old_data }}/PG_VERSION"
-  become_user: "{{ pg_owner }}"
-  when: pg_upgrade_transfer_mode == 'copy'
-
-- name: Restore old configuration
-  ansible.builtin.copy:
-    src: "{{ pg_new_conf }}/"
-    dest: "{{ pg_old_conf }}/"
-    remote_src: true
-    owner: postgres
-    group: postgres
-    mode: preserve
-  failed_when: false
-  when: pg_upgrade_transfer_mode == 'copy'
-
-- name: Point old config to old data directory
-  ansible.builtin.lineinfile:
-    path: "{{ pg_old_conf }}/postgresql.conf"
-    regexp: '^data_directory\s*='
-    line: "data_directory = '{{ pg_old_data }}'"
-    create: true
-    owner: postgres
-    group: postgres
-    mode: "0644"
-  when: pg_upgrade_transfer_mode == 'copy'
-
-- name: Restore dump into old cluster
-  ansible.builtin.command: >-
-    {{ pg_old_bindir }}/psql
-    --file {{ pg_upgrade_dir }}/backup/dumpall.sql
-    --username postgres
-    --port 5432
-  become_user: "{{ pg_owner }}"
-  when: pg_upgrade_transfer_mode == 'copy'
-  changed_when: true
-
-- name: Start old cluster
-  ansible.builtin.systemd:
-    name: "{{ pg_old_service }}"
-    state: started
-    enabled: true
-
-- name: Wait for old cluster to accept connections
-  ansible.builtin.wait_for:
-    host: 127.0.0.1
-    port: 5432
-    timeout: 120
-
-- name: Warn about link mode rollback
+- name: Warn about link mode limitations
   ansible.builtin.debug:
     msg: >-
-      Режим link не позволяет простого отката: данные старого кластера
-      преобразованы через жёсткие ссылки. При сбое используйте восстановление
-      из дампа ({{ pg_upgrade_dir }}/backup/dumpall.sql) или бэкап виртуальной машины.
-  when: pg_upgrade_transfer_mode == 'link'
+      Режим pg_upgrade_mode={{ pg_upgrade_mode }}: данные перенесены в каталог
+      новой версии. Откат возможен только восстановлением из дампа
+      ({{ pg_backup_dir }}), созданного на этапе backup.
+  when: pg_upgrade_mode == 'link'
+
+- name: Stop new cluster if running
+  ansible.builtin.command:
+    cmd: pg_ctlcluster {{ pg_new_version }} main stop
+  failed_when: false
+
+- name: Restore old configuration data_directory
+  ansible.builtin.lineinfile:
+    path: "{{ pg_old_etcdir }}/postgresql.conf"
+    regexp: '^data_directory'
+    line: "data_directory = '{{ pg_old_datadir }}'"
+  failed_when: false
+
+- name: Start old cluster
+  ansible.builtin.command:
+    cmd: pg_ctlcluster {{ pg_old_version }} main start
+
+- name: Show cluster status after rollback
+  ansible.builtin.command:
+    cmd: pg_lsclusters
+  register: pg_lsclusters_rb
+  changed_when: false
+
+- name: Show cluster status
+  ansible.builtin.debug:
+    msg: "{{ pg_lsclusters_rb.stdout_lines }}"

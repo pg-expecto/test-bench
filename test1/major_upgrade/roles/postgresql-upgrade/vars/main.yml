@@ -1,4 +1,8 @@
 ---
-# Вычисляемые значения, редко требующие переопределения
-pg_old_service: "{{ pg_service_prefix }}@{{ pg_old_version }}-main"
-pg_new_service: "{{ pg_service_prefix }}@{{ pg_new_version }}-main"
+# Внутренние константы роли (пользователем не задаются)
+
+# Конфигурационные файлы, переносимые на этапе switchover
+pg_upgrade_conf_files:
+  - postgresql.conf
+  - pg_hba.conf
+  - pg_ident.conf

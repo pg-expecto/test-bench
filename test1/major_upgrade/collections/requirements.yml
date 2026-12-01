@@ -1,2 +1,5 @@
 ---
+# Роль postgresql-upgrade использует только встроенные модули Ansible.
+# Пустой список исключает сетевые загрузки коллекций на этапе project_update
+# в AWX (источник падения job 286 - таймаут скачивания с galaxy.ansible.com).
 collections: []

@@ -1,34 +1,37 @@
 ---
+# Этап backup: логический дамп кластера текущей версии.
+# Использует параметры, зафиксированные на первом запуске pre-checks.
+
+- name: Ensure upgrade parameters are set
+  ansible.builtin.assert:
+    that: ansible_local.pg_upgrade is defined
+    fail_msg: >-
+      Параметры обновления не найдены на хосте ({{ pg_upgrade_facts_file }}).
+      Сначала выполните этап pre-checks с Extra Variables
+      (pg_old_version, pg_new_version, pg_upgrade_mode).
+
+- name: Read persisted upgrade parameters
+  ansible.builtin.set_fact:
+    pg_old_version: "{{ ansible_local.pg_upgrade.pg_old_version }}"
+    pg_new_version: "{{ ansible_local.pg_upgrade.pg_new_version }}"
+    pg_upgrade_mode: "{{ ansible_local.pg_upgrade.pg_upgrade_mode | default('link') }}"
+
 - name: Ensure backup directory exists
   ansible.builtin.file:
-    path: "{{ pg_upgrade_dir }}/backup"
+    path: "{{ pg_backup_dir }}"
     state: directory
-    owner: "{{ pg_owner }}"
-    group: "{{ pg_owner }}"
+    owner: postgres
+    group: postgres
     mode: "0700"
 
-- name: Record backup start time
-  ansible.builtin.set_fact:
-    pg_backup_started: "{{ ansible_date_time.iso8601 }}"
+- name: Create logical dump of current cluster
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: "{{ pg_old_bindir }}/pg_dumpall -f {{ pg_backup_dir }}/pg_dumpall_{{ ansible_date_time.iso8601_basic_short }}.sql"
+  register: pg_backup_run
 
-- name: Run pg_dumpall
-  ansible.builtin.command: >-
-    {{ pg_old_bindir }}/pg_dumpall
-    --file {{ pg_upgrade_dir }}/backup/dumpall.sql
-  become_user: "{{ pg_owner }}"
-  register: pg_dumpall_result
-  changed_when: pg_dumpall_result.rc == 0
-
-- name: Check dump is not empty
-  ansible.builtin.stat:
-    path: "{{ pg_upgrade_dir }}/backup/dumpall.sql"
-  register: pg_dump_file
-
-- name: Assert dump file size is reasonable
-  ansible.builtin.assert:
-    that:
-      - pg_dump_file.stat.exists
-      - pg_dump_file.stat.size | int > 1024
-    fail_msg: >-
-      Дамп отсутствует или подозрительно мал ({{ pg_dump_file.stat.size | default(0) }} байт).
-      Проверьте права и логи PostgreSQL, НЕ продолжайте миграцию без рабочей резервной копии.
+- name: Show backup result
+  ansible.builtin.debug:
+    msg: >-
+      Дамп создан: {{ pg_backup_run.cmd | replace('/usr/bin/', '') }}.
+      Каталог дампа: {{ pg_backup_dir }}

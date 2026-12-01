@@ -1,26 +1,24 @@
 ---
-# Статический импорт: теги со строк import наследуются на задачи внутри файлов.
-# Динамический include_tasks так не умеет - не менять обратно.
-- name: Preliminary compatibility checks
+- name: Preliminary compatibility checks and parameter setup
   ansible.builtin.import_tasks: pre_checks.yml
-  tags: pre-checks
+  tags: [pre-checks]
 
-- name: Take logical backup
+- name: Create safety backup
   ansible.builtin.import_tasks: backup.yml
-  tags: backup
+  tags: [backup]
 
 - name: Install new version binaries
   ansible.builtin.import_tasks: install_new_binaries.yml
-  tags: install-new
+  tags: [install-new]
 
-- name: Migrate data with pg_upgrade
+- name: Migrate data to new version
   ansible.builtin.import_tasks: migrate.yml
-  tags: migrate
+  tags: [migrate]
 
-- name: Switchover to new cluster
+- name: Switch service to new version
   ansible.builtin.import_tasks: switchover.yml
-  tags: switchover
+  tags: [switchover]
 
-- name: Rollback to old version
+- name: Rollback (explicit tag only)
   ansible.builtin.import_tasks: rollback.yml
   tags: [never, rollback]

@@ -1,10 +1,12 @@
 ---
-# Версии PostgreSQL: текущая и целевая
-pg_old_version: 15
-pg_new_version: 16
+# ВНИМАНИЕ: версии обновления (pg_old_version / pg_new_version) и режимы
+# (pg_upgrade_mode / pg_upgrade_transfer_mode) здесь НЕ задаются.
+#
+# Они указываются один раз через Extra Variables при ПЕРВОМ запуске этапа
+# pre-checks в AWX и сохраняются на целевом хосте в виде local facts:
+#   /etc/ansible/facts.d/pg_upgrade.fact
+# Все последующие этапы читают параметры из этого файла.
 
-# Режим pg_upgrade: link (жёсткие ссылки, быстро, требует одну ФС) или copy
-pg_upgrade_transfer_mode: copy
-
-# Каталог для дампа и рабочих файлов
-pg_upgrade_dir: /var/lib/postgresql/upgrade
+# Дополнительные пакеты новой версии помимо сервера и клиента
+# (расширения и т.п.), добавляются к базовому списку этапа install-new:
+pg_new_packages_extra: []
