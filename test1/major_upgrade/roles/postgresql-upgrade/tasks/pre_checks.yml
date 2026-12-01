@@ -482,16 +482,20 @@
   register: pg_ext_pkg_results
   failed_when: false
 
-- name: Resolve extension package results
+- name: Resolve failed extension packages
   ansible.builtin.set_fact:
     pg_ext_pkg_failed: >-
       {{ pg_ext_pkg_results.results | default([])
          | selectattr('failed', 'defined') | selectattr('failed')
          | map(attribute='item') | list }}
+
+- name: Resolve successfully handled extension packages
+  ansible.builtin.set_fact:
     pg_ext_pkg_ok: >-
       {{ pg_old_extensions.stdout_lines | default([])
          | difference(pg_ext_skip_packages)
          | difference(pg_ext_pkg_failed) }}
+
 
 - name: Report extension packages result
   ansible.builtin.debug:
