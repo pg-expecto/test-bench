@@ -191,6 +191,78 @@
     group: postgres
     mode: "0755"
 
+# --- fix8: сбор изменённых параметров и расширений старого кластера ---
+- name: Check whether old cluster is running (for configuration collection)
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: "{{ pg_old_bindir }}/pg_ctl -D {{ pg_old_datadir }} status"
+  register: pg_collect_status
+  changed_when: false
+  failed_when: false
+
+- name: Start old cluster temporarily for configuration collection
+  when: pg_collect_status.rc != 0
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_old_bindir }}/pg_ctl -D {{ pg_old_datadir }}
+      -l {{ pg_upgrade_workdir }}/collect_server.log
+      -o "-p 50431 -c listen_addresses=''" start -w
+  register: pg_collect_start
+  changed_when: true
+
+- name: Collect modified GUC settings of old cluster
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_old_bindir }}/psql -p 50431 -d postgres -At
+      -c "SELECT name || '=' || setting FROM pg_settings
+          WHERE source NOT IN ('default', 'database-specific', 'user-specific')
+          ORDER BY name"
+  register: pg_old_guc_overrides
+  changed_when: false
+
+- name: Report collected GUC settings
+  ansible.builtin.debug:
+    msg: >-
+      Изменённые параметры старого кластера:
+      {{ (pg_old_guc_overrides.stdout_lines | join('; ')) if (pg_old_guc_overrides.stdout_lines | length > 0) else 'не обнаружены' }}
+
+- name: Save modified GUC settings for audit
+  ansible.builtin.copy:
+    dest: "{{ pg_upgrade_workdir }}/old_guc_overrides.txt"
+    content: "{{ pg_old_guc_overrides.stdout }}"
+    owner: postgres
+    group: postgres
+    mode: "0644"
+
+- name: Collect installed extensions across all databases
+  become_user: postgres
+  ansible.builtin.shell: |
+    {{ pg_old_bindir }}/psql -p 50431 -d postgres -At -c "SELECT datname FROM pg_database WHERE datallowconn" |
+    while read -r db; do
+      [ -n "$db" ] || continue
+      {{ pg_old_bindir }}/psql -p 50431 -d "$db" -At -c "SELECT extname FROM pg_extension" || true
+    done | sort -u
+  register: pg_old_extensions
+  changed_when: false
+
+- name: Report collected extensions
+  ansible.builtin.debug:
+    msg: >-
+      Расширения старого кластера:
+      {{ (pg_old_extensions.stdout_lines | join(', ')) if (pg_old_extensions.stdout_lines | length > 0) else 'не обнаружены' }}
+
+- name: Save extensions list for audit
+  ansible.builtin.copy:
+    dest: "{{ pg_upgrade_workdir }}/old_extensions.txt"
+    content: "{{ pg_old_extensions.stdout }}"
+    owner: postgres
+    group: postgres
+    mode: "0644"
+# --- конец fix8 (часть 1) ---
+
+
 - name: Ensure new data directory parent is owned by postgres
   ansible.builtin.file:
     path: "{{ pg_new_datadir | dirname }}"
@@ -385,6 +457,123 @@
              or (pg_old_external_pid_cleanup.changed | default(false)))
          else 'Устаревших pid-файлов не обнаружено (или внешний pid-файл принадлежит живому процессу).' }}
 # --- конец fix6 ---
+
+# --- fix8: установка расширений для новой версии ---
+- name: Resolve extension package skip list
+  ansible.builtin.set_fact:
+    pg_ext_skip_packages: >-
+      {{ pg_ext_skip_packages | default(['plpgsql']) }}
+
+- name: Install contrib package for new version
+  become: true
+  ansible.builtin.apt:
+    name: "postgresql-contrib-{{ pg_new_version }}"
+    state: present
+    update_cache: true
+  register: pg_contrib_pkg
+  failed_when: false
+
+- name: Install extension packages for new version
+  become: true
+  ansible.builtin.apt:
+    name: "postgresql-{{ pg_new_version }}-{{ item | replace('_', '-') }}"
+    state: present
+  loop: "{{ pg_old_extensions.stdout_lines | default([]) | difference(pg_ext_skip_packages) }}"
+  register: pg_ext_pkg_results
+  failed_when: false
+
+- name: Resolve extension package results
+  ansible.builtin.set_fact:
+    pg_ext_pkg_failed: >-
+      {{ pg_ext_pkg_results.results | default([])
+         | selectattr('failed', 'defined') | selectattr('failed')
+         | map(attribute='item') | list }}
+    pg_ext_pkg_ok: >-
+      {{ pg_old_extensions.stdout_lines | default([])
+         | difference(pg_ext_skip_packages)
+         | difference(pg_ext_pkg_failed) }}
+
+- name: Report extension packages result
+  ansible.builtin.debug:
+    msg: >-
+      Пакет contrib для версии {{ pg_new_version }}: {{ 'установлен/обновлён' if (pg_contrib_pkg.changed | default(false)) else ('уже присутствовал' if ((pg_contrib_pkg.rc | default(0)) == 0) else 'НЕ УСТАНОВЛЕН: ' ~ (pg_contrib_pkg.msg | default(''))) }}.
+      Установлены пакеты: {{ (pg_ext_pkg_ok | join(', ')) if (pg_ext_pkg_ok | length > 0) else 'нет' }}.
+      Не удалось (требуется ручная установка): {{ (pg_ext_pkg_failed | join(', ')) if (pg_ext_pkg_failed | length > 0) else 'нет' }}.
+
+# --- fix8: перенос конфигурации в новый кластер ---
+- name: Resolve GUC transfer exclusion list
+  ansible.builtin.set_fact:
+    pg_guc_transfer_skip: >-
+      {{ pg_guc_transfer_skip | default(['config_file', 'data_directory', 'hba_file',
+         'ident_file', 'external_pid_file', 'port', 'listen_addresses',
+         'unix_socket_directories', 'unix_socket_permissions', 'log_directory']) }}
+
+- name: Clear previous GUC transfer reports
+  become_user: postgres
+  ansible.builtin.file:
+    path: "{{ pg_upgrade_workdir }}/{{ item }}"
+    state: absent
+  loop:
+    - guc_applied.txt
+    - guc_skipped.txt
+
+- name: Start new cluster temporarily for configuration transfer
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_new_bindir }}/pg_ctl -D {{ pg_new_datadir }}
+      -l {{ pg_upgrade_workdir }}/new_apply_server.log
+      -o "-p 50433 -c listen_addresses=''" start -w
+  register: pg_new_apply_start
+  changed_when: true
+
+- name: Apply old-cluster GUC overrides to new cluster
+  become_user: postgres
+  ansible.builtin.shell: |
+    line={{ item | quote }}
+    name="${line%%=*}"
+    value="${line#*=}"
+    if {{ pg_old_bindir }}/psql -p 50433 -d postgres -v n="$name" -v v="$value" -c 'ALTER SYSTEM SET :"n" = :'v';' >/dev/null 2>&1; then
+      echo "$name" >> {{ pg_upgrade_workdir }}/guc_applied.txt
+    else
+      echo "$name" >> {{ pg_upgrade_workdir }}/guc_skipped.txt
+    fi
+  loop: >-
+    {{ pg_old_guc_overrides.stdout_lines | default([])
+       | reject('match', '^(' ~ (pg_guc_transfer_skip | join('|')) ~ ')=')
+       | list }}
+  changed_when: true
+
+- name: Stop new cluster after configuration transfer
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: "{{ pg_new_bindir }}/pg_ctl -D {{ pg_new_datadir }} stop -m fast -w"
+  changed_when: true
+
+- name: Read GUC transfer results
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: cat {{ pg_upgrade_workdir }}/{{ item }}
+  loop:
+    - guc_applied.txt
+    - guc_skipped.txt
+  register: pg_guc_reports
+  changed_when: false
+  failed_when: false
+
+- name: Resolve GUC transfer results
+  ansible.builtin.set_fact:
+    pg_guc_applied: "{{ (pg_guc_reports.results[0].stdout | default('')).splitlines() | list }}"
+    pg_guc_skipped: "{{ (pg_guc_reports.results[1].stdout | default('')).splitlines() | list }}"
+
+- name: Report configuration transfer
+  ansible.builtin.debug:
+    msg: >-
+      Перенесено в новый кластер: {{ (pg_guc_applied | join(', ')) if (pg_guc_applied | length > 0) else 'ничего' }}.
+      Пропущено как устаревшие или недопустимые в версии {{ pg_new_version }}:
+      {{ (pg_guc_skipped | join(', ')) if (pg_guc_skipped | length > 0) else 'нет' }}.
+# --- конец fix8 (часть 2) ---
+
 
 - name: Run pg_upgrade compatibility check
   block:
