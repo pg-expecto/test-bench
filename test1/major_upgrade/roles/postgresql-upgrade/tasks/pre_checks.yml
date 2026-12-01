@@ -166,7 +166,7 @@
 - name: Resolve old cluster checksum setting
   ansible.builtin.set_fact:
     pg_old_checksums_disabled: >-
-      {{ (pg_old_controldata.stdout | regex_search('Data page checksum version:\\s+0', '0') | default('', true) | length) > 0 }}
+      {{ (pg_old_controldata.stdout | regex_findall('Data page checksum version:\\s+0') | length) > 0 }}
 
 - name: Report checksum compatibility decision
   ansible.builtin.debug:
