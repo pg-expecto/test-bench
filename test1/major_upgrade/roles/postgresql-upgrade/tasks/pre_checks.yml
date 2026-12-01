@@ -136,7 +136,6 @@
   ansible.builtin.meta: end_host
   when: not pg_new_ctl.stat.exists
 
-# --- fix6: реальный каталог данных старого кластера берётся из Debian-конфига ---
 - name: Detect Debian-style config file of old cluster (early - before cluster operations)
   ansible.builtin.stat:
     path: "{{ pg_old_etcdir }}/postgresql.conf"
@@ -148,29 +147,41 @@
     src: "{{ pg_old_etcdir }}/postgresql.conf"
   register: pg_old_debian_config_raw
 
-- name: Resolve real data directory of old cluster from Debian config
+- name: Extract data_directory lines from Debian config (diagnostics)
   when: pg_old_debian_config.stat.exists
   ansible.builtin.set_fact:
+    pg_old_datadir_lines: >-
+      {{ (pg_old_debian_config_raw.content | b64decode).splitlines()
+          | select('match', 'data_directory') | list }}
+
+- name: Resolve real data directory of old cluster from Debian config
+  when:
+    - pg_old_debian_config.stat.exists
+    - pg_old_datadir_lines | length > 0
+  ansible.builtin.set_fact:
     pg_old_datadir_real: >-
-      {{ ((pg_old_debian_config_raw.content | b64decode).split('\n')
-          | select('match', 'data_directory')
-          | first | default('')
+      {{ (pg_old_datadir_lines | first
           | regex_replace('^.*=', '')
           | replace("'", '')
           | replace('"', '')
           | trim) }}
 
+- name: Validate resolved data directory is an absolute path
+  when: (pg_old_datadir_real | default('')) | length > 0
+  ansible.builtin.assert:
+    that: pg_old_datadir_real.startswith('/')
+    fail_msg: "Разобранное значение data_directory не является абсолютным путём: '{{ pg_old_datadir_real }}'"
+
 - name: Re-point old cluster paths to real data directory
-  when: pg_old_debian_config.stat.exists
+  when: (pg_old_datadir_real | default('')) | length > 0
   ansible.builtin.set_fact:
-    pg_old_datadir: "{{ pg_old_datadir_real if (pg_old_datadir_real | length > 0) else pg_old_datadir }}"
+    pg_old_datadir: "{{ pg_old_datadir_real }}"
 
 - name: Report resolved old cluster data directory
   ansible.builtin.debug:
     msg: >-
-      Каталог данных старого кластера: {{ pg_old_datadir }}
-      {{ '(взят из data_directory в Debian-конфиге)' if pg_old_debian_config.stat.exists else '(путь по умолчанию)' }}
-# --- конец fix6 ---
+      Найденные строки data_directory: {{ pg_old_datadir_lines | default([]) | join('; ') if (pg_old_datadir_lines | default([])) | length > 0 else 'не найдены' }}.
+      Каталог данных старого кластера: {{ pg_old_datadir }}.
 
 - name: Ensure upgrade workdir exists
   ansible.builtin.file:
@@ -221,7 +232,7 @@
   when: pg_new_cluster.stat.exists
   ansible.builtin.set_fact:
     pg_new_checksums_disabled: >-
-      {{ ((pg_new_controldata.stdout_lines
+        {{ ((pg_new_controldata.stdout_lines
            | select('search', 'Data page checksum version')
            | first | default('')) | regex_replace('[^0-9]', '') | int) == 0 }}
 
