@@ -43,6 +43,65 @@
     group: postgres
     mode: "0644"
 
+# --- fix9: приведение Debian-конфига нового кластера в рабочее состояние ---
+- name: Check Debian config of new cluster exists
+  ansible.builtin.stat:
+    path: "{{ pg_new_etcdir }}/postgresql.conf"
+  register: pg_new_debian_config
+
+- name: Rewrite version-specific paths in new cluster config (fix9b)
+  when: pg_new_debian_config.stat.exists
+  become: true
+  ansible.builtin.replace:
+    path: "{{ pg_new_etcdir }}/postgresql.conf"
+    regexp: "{{ item.regexp }}"
+    replace: "{{ item.replace }}"
+  loop:
+    - regexp: "([/[:space:]']){{ pg_old_version }}(-main)"
+      replace: "\\g<1>{{ pg_new_version }}\\g<2>"
+    - regexp: "(/etc/postgresql/){{ pg_old_version }}(/)"
+      replace: "\\g<1>{{ pg_new_version }}\\g<2>"
+    - regexp: "cluster_name\\s*=\\s*'{{ pg_old_version }}/"
+      replace: "cluster_name = '{{ pg_new_version }}/"
+  register: pg_new_config_version_fix
+  changed_when: pg_new_config_version_fix.changed
+  loop_control:
+    label: "{{ item.regexp }}"
+
+- name: Ensure new cluster config files have standard ownership and mode (fix9b)
+  when: pg_new_debian_config.stat.exists
+  become: true
+  ansible.builtin.file:
+    path: "{{ pg_new_etcdir }}/{{ item }}"
+    owner: root
+    group: postgres
+    mode: "0644"
+  loop:
+    - postgresql.conf
+    - pg_hba.conf
+    - pg_ident.conf
+
+
+- name: Ensure referenced conf.d directory of new cluster exists (fix9)
+  when: pg_new_debian_config.stat.exists
+  become: true
+  ansible.builtin.file:
+    path: "{{ pg_new_etcdir }}/conf.d"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0755"
+
+- name: Report new cluster config fixes (fix9)
+  when: pg_new_debian_config.stat.exists
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Исправлены пути старой версии в Debian-конфиге кластера {{ pg_new_version }} и создан conf.d.'
+         if (pg_new_config_version_fix.changed | default(false))
+         else 'Debian-конфиг кластера {{ pg_new_version }} в порядке (исправлений не потребовалось).' }}
+# --- конец fix9 ---
+
+
 - name: Start new cluster
   ansible.builtin.command:
     cmd: pg_ctlcluster {{ pg_new_version }} main start
