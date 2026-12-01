@@ -157,11 +157,32 @@
     path: "{{ pg_new_datadir }}/PG_VERSION"
   register: pg_new_cluster
 
-- name: Initialize empty new cluster (safe - does not touch old data)
+- name: Detect data checksums usage on old cluster
+  ansible.builtin.command:
+    cmd: "{{ pg_old_bindir }}/pg_controldata {{ pg_old_datadir }}"
+  register: pg_old_controldata
+  changed_when: false
+
+- name: Resolve old cluster checksum setting
+  ansible.builtin.set_fact:
+    pg_old_checksums_disabled: >-
+      {{ (pg_old_controldata.stdout | regex_search('Data page checksum version:\\s+0', '0') | default('', true) | length) > 0 }}
+
+- name: Report checksum compatibility decision
+  ansible.builtin.debug:
+    msg: >-
+      Старый кластер: checksums {{ 'отключены' if pg_old_checksums_disabled else 'включены' }}.
+      Новый кластер будет инициализирован с тем же режимом
+      (PostgreSQL 18 по умолчанию включает checksums, поэтому при отсутствии
+      checksums у старого кластера передаётся --no-data-checksums).
+
+- name: Initialize empty new cluster matching old checksums (safe - does not touch old data)
   when: not pg_new_cluster.stat.exists
   become_user: postgres
   ansible.builtin.command:
-    cmd: "{{ pg_new_bindir }}/initdb -D {{ pg_new_datadir }}"
+    cmd: >-
+      {{ pg_new_bindir }}/initdb -D {{ pg_new_datadir }}
+      {{ '--no-data-checksums' if pg_old_checksums_disabled else '' }}
     creates: "{{ pg_new_datadir }}/PG_VERSION"
 
 - name: Run pg_upgrade compatibility check
