@@ -74,16 +74,36 @@
     echo "$(date '+%Y%m%dT%H%M%S') ALTER COLLATION : STARTED" >> "$LOG"
 
     for DB in $($PSQL -c "SELECT datname FROM pg_database ORDER BY datname"); do
-      COLLATE="$($PSQL -d postgres -Atc "SELECT datcollate FROM pg_database WHERE datname = '$DB'")"
+      INFO="$($PSQL -d postgres -Atc "SELECT coalesce(datcollate,'(null)') || '|' || datlocprovider || '|' || coalesce(datcollversion::text,'(null)') FROM pg_database WHERE datname = '$DB'")"
+      if [ -z "$INFO" ]; then
+        echo "WARN: no collation info returned for '$DB' - skipping" >> "$LOG"
+        continue
+      fi
+      COLLATE="$(printf '%s' "$INFO" | cut -d'|' -f1)"
+      echo "$DB: collate='$COLLATE' info='$INFO'" >> "$LOG"
+
+      if [ "$DB" = "template0" ]; then
+        echo "SKIP $DB: template0 always has C locale - REFRESH not needed" >> "$LOG"
+        continue
+      fi
+
       case "$COLLATE" in
         C|POSIX)
           echo "SKIP $DB: locale '$COLLATE' has no collation version - REFRESH not needed" >> "$LOG"
           ;;
         *)
-          if ! $PSQL -d postgres -c "ALTER DATABASE \"$DB\" REFRESH COLLATION VERSION" >> "$LOG" 2>&1; then
-            echo "FAILED: ALTER DATABASE \"$DB\" REFRESH COLLATION VERSION" >&2
-            tail -n 5 "$LOG" >&2
-            exit 1
+          if OUT="$($PSQL -d postgres -c "ALTER DATABASE \"$DB\" REFRESH COLLATION VERSION" 2>&1)"; then
+            printf '%s\n' "$OUT" >> "$LOG"
+          else
+            RC=$?
+            printf '%s\n' "$OUT" >> "$LOG"
+            if printf '%s' "$OUT" | grep -q "invalid collation version change"; then
+              echo "SKIP $DB: no collation version to refresh (treated as OK)" >> "$LOG"
+            else
+              echo "FAILED: ALTER DATABASE \"$DB\" REFRESH COLLATION VERSION (rc=$RC)" >&2
+              tail -n 10 "$LOG" >&2
+              exit 1
+            fi
           fi
           ;;
       esac
