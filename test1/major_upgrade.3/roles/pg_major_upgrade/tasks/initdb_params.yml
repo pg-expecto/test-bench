@@ -1,4 +1,3 @@
----
 # =============================================================================
 # initdb_params.yml — секция 4: чекосуммы, локаль и encoding старого кластера.
 # =============================================================================
@@ -19,6 +18,9 @@
     pg_old_encoding: "{{ (pg_controldata.stdout | regex_search('Database encoding:\\s*(\\S+)')) | default('', true) | regex_replace('Database encoding:\\s*', '') }}"
     pg_old_locale: "{{ (pg_controldata.stdout | regex_search('LC_COLLATE:\\s*([^\\n]+)')) | default('', true) | regex_replace('LC_COLLATE:\\s*', '') | trim }}"
 
+- name: Показать строки pg_controldata для диагностики
+  ansible.builtin.debug:
+    msg: "{{ pg_controldata.stdout_lines | select('search', 'encoding|LC_COLLATE|checksum') | list }}"
 
 - name: Убедиться, что локаль и encoding старого кластера распознаны
   ansible.builtin.assert:
