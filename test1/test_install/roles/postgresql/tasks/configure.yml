@@ -16,6 +16,14 @@
   when: not pg_cluster_conf.stat.exists
   become: true
 
+- name: Установка shared_preload_libraries
+  community.postgresql.postgresql_set:
+    login_unix_socket: /var/run/postgresql
+    name: shared_preload_libraries
+    value: "{{ pg_shared_preload_libraries }}"
+  notify: restart postgresql
+
+
 # FIX: объединённый loop — базовые параметры роли + pg_conf_params из
 # defaults/main.yml (там же preload-библиотеки и параметры логирования).
 # Значения в defaults хранятся БЕЗ кавычек — их добавляет эта задача,
