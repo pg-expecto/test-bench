@@ -47,3 +47,15 @@
     state: started
     enabled: true
   become: true
+
+  # configure.yml (в конец) или отдельный extensions.yml
+- name: Применение хендлеров до создания расширений
+  ansible.builtin.meta: flush_handlers
+
+- name: Создание расширений в базе postgres
+  community.postgresql.postgresql_query:
+    query: "CREATE EXTENSION IF NOT EXISTS {{ item }};"
+  become: true
+  become_user: postgres
+  loop: "{{ pg_extensions }}"
+
