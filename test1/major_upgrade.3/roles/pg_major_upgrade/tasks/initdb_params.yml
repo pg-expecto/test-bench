@@ -17,7 +17,8 @@
   ansible.builtin.set_fact:
     pg_old_has_checksums: "{{ 'Data page checksum version: 1' in pg_controldata.stdout }}"
     pg_old_encoding: "{{ (pg_controldata.stdout | regex_search('Database encoding:\\s*(\\S+)')) | default('', true) | regex_replace('Database encoding:\\s*', '') }}"
-    pg_old_locale: "{{ (pg_controldata.stdout | regex_search('^LC_COLLATE:\\s*(.+)$', 'multiline')) | default('', true) | regex_replace('^LC_COLLATE:\\s*', '') | trim }}"
+    pg_old_locale: "{{ (pg_controldata.stdout | regex_search('LC_COLLATE:\\s*([^\\n]+)')) | default('', true) | regex_replace('LC_COLLATE:\\s*', '') | trim }}"
+
 
 - name: Убедиться, что локаль и encoding старого кластера распознаны
   ansible.builtin.assert:
