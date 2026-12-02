@@ -12,15 +12,37 @@
   become_user: "{{ pg_os_user }}"
   changed_when: false
 
-- name: Определить параметры initdb из состояния старого кластера
+- name: Определить наличие чекосумм в старом кластере
   ansible.builtin.set_fact:
     pg_old_has_checksums: "{{ 'Data page checksum version: 1' in pg_controldata.stdout }}"
-    pg_old_encoding: "{{ (pg_controldata.stdout | regex_search('Database encoding:\\s*(\\S+)')) | default('', true) | regex_replace('Database encoding:\\s*', '') }}"
-    pg_old_locale: "{{ (pg_controldata.stdout | regex_search('LC_COLLATE:\\s*([^\\n]+)')) | default('', true) | regex_replace('LC_COLLATE:\\s*', '') | trim }}"
 
-- name: Показать строки pg_controldata для диагностики
+- name: Определить encoding и локаль из живого кластера (template1)
+  ansible.builtin.command: >
+    {{ pg_old_bindir }}/psql -X -A -t -p {{ pg_port }} -d template1
+    -c "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = 'template1'"
+    -c "SELECT datcollate FROM pg_database WHERE datname = 'template1'"
+    -c "SELECT datlocprovider FROM pg_database WHERE datname = 'template1'"
+  register: pg_enc_locale
+  environment:
+    LC_ALL: C
+    LANG: C
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+
+- name: Сохранить encoding и локаль старого кластера
+  ansible.builtin.set_fact:
+    pg_old_encoding: "{{ (pg_enc_locale.stdout_lines | first) | default('', true) | trim }}"
+    pg_old_locale: "{{ (pg_enc_locale.stdout_lines[1] | default('')) | trim }}"
+    pg_old_locale_provider: "{{ (pg_enc_locale.stdout_lines[2] | default('')) | trim }}"
+
+- name: Показать распознанные параметры
   ansible.builtin.debug:
-    msg: "{{ pg_controldata.stdout_lines | select('search', 'encoding|LC_COLLATE|checksum') | list }}"
+    msg:
+      - "encoding: {{ pg_old_encoding }}"
+      - "locale:   {{ pg_old_locale }}"
+      - "provider: {{ pg_old_locale_provider }}"
+      - "checksums: {{ pg_old_has_checksums }}"
 
 - name: Убедиться, что локаль и encoding старого кластера распознаны
   ansible.builtin.assert:
@@ -28,7 +50,7 @@
       - pg_old_encoding | length > 0
       - pg_old_locale | length > 0
     fail_msg: >
-      Не удалось извлечь encoding/LC_COLLATE из pg_controldata.
+      Не удалось извлечь encoding/LC_COLLATE из template1.
       Задайте pg_initdb_encoding и pg_initdb_locale явно
       (внимание: pg_upgrade требует их совпадения со старым кластером).
 
