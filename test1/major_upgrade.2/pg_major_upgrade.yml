@@ -1,0 +1,76 @@
+---
+# =============================================================================
+# Playbook: Major upgrade PostgreSQL 17 -> 18
+# Требует установленную роль pg_major_upgrade (defaults/main.yml и tasks/main.yml
+# из исправленной версии, обсуждённой ранее).
+#
+# Структура проекта:
+#   .
+#   ├── ansible.cfg
+#   ├── inventory/
+#   │   └── hosts.ini
+#   ├── playbooks/
+#   │   └── pg_major_upgrade.yml   <- этот файл
+#   └── roles/
+#       └── pg_major_upgrade/
+#           ├── defaults/main.yml
+#           └── tasks/main.yml
+#
+# Запуск (сухой прогон):
+#   ansible-playbook playbooks/pg_major_upgrade.yml --check --diff
+# Реальный запуск:
+#   ansible-playbook playbooks/pg_major_upgrade.yml
+# Очистка после успешного апгрейда (старый кластер и пакеты):
+#   ansible-playbook playbooks/pg_major_upgrade.yml --tags cleanup
+# =============================================================================
+- name: Major upgrade PostgreSQL {{ pg_old_version }} -> {{ pg_new_version }}
+  hosts: pg_servers
+  become: true
+  serial: 1                     # по одному хосту за раз; для одного хоста можно убрать
+
+  vars:
+    # Переопределения переменных роли по необходимости.
+    # Значения по умолчанию берутся из roles/pg_major_upgrade/defaults/main.yml.
+    pg_old_version: 17
+    pg_new_version: 18
+    pg_data: /data/pg_data
+    pg_wal: /wal/pg_wal
+    pg_log: /log/pg_log
+    pg_backup: /backup/pg_backup
+    pg_use_pg_wrapper: false    # true только для Postgres Pro
+    pg_run_reindex: false       # true — если менялась локаль/collation-версия
+
+  pre_tasks:
+    - name: Проверить доступность хоста и собрать факты
+      ansible.builtin.setup:
+
+    - name: Проверить, что целевой хост — Debian/Ubuntu
+      ansible.builtin.assert:
+        that: ansible_facts['os_family'] == 'Debian'
+        fail_msg: >
+          Роль рассчитана на Debian/Ubuntu (apt, pg_dropcluster).
+          На других семействах ОС задачи установки и systemd потребуют адаптации.
+
+    - name: Убедиться, что запуск не из-под root без become
+      ansible.builtin.assert:
+        that: ansible_user_id != 'root' or ansible_become_user is defined
+        fail_msg: >
+          Роль переключается на пользователя {{ pg_os_user }} через become_user.
+          Запускайте плейбук с правами sudo (become: true) от непривилегированного
+          пользователя или явно укажите become_user для root-задач.
+
+    - name: Зафиксировать время начала апгрейда
+      ansible.builtin.set_fact:
+        pg_upgrade_started_at: "{{ ansible_date_time.iso8601 }}"
+
+  roles:
+    - role: pg_major_upgrade
+      tags: [always]
+
+  post_tasks:
+    - name: Итоговая сводка
+      ansible.builtin.debug:
+        msg:
+          - "Апгрейд завершён. Начало: {{ pg_upgrade_started_at }}, окончание: {{ ansible_date_time.iso8601 }}."
+          - "Бэкапы и логи: {{ pg_backup }}/{{ WORKDIR }}"
+          - "Очистку старых данных запускайте отдельно: --tags cleanup (после проверки сервиса)."
