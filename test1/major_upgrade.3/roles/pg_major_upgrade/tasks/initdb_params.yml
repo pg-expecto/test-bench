@@ -5,6 +5,9 @@
 - name: Проверить состояние старого кластера через pg_controldata
   ansible.builtin.command:
     cmd: "{{ pg_old_bindir }}/pg_controldata {{ pg_data }}"
+  environment:
+    LC_ALL: C
+    LANG: C
   register: pg_controldata
   become: true
   become_user: "{{ pg_os_user }}"
@@ -13,9 +16,8 @@
 - name: Определить параметры initdb из состояния старого кластера
   ansible.builtin.set_fact:
     pg_old_has_checksums: "{{ 'Data page checksum version: 1' in pg_controldata.stdout }}"
-    pg_old_encoding: "{{ pg_controldata.stdout | regex_search('Database encoding:\\s*(\\S+)', '\\1') | default('') }}"
-    pg_old_locale: >-
-      {{ (pg_controldata.stdout | regex_search('LC_COLLATE:\\s*(\\S.*?)\\s*$', '\\1') | trim) | default('') }}
+    pg_old_encoding: "{{ (pg_controldata.stdout | regex_search('Database encoding:\\s*(\\S+)')) | default('', true) | regex_replace('Database encoding:\\s*', '') }}"
+    pg_old_locale: "{{ (pg_controldata.stdout | regex_search('^LC_COLLATE:\\s*(.+)$', 'multiline')) | default('', true) | regex_replace('^LC_COLLATE:\\s*', '') | trim }}"
 
 - name: Убедиться, что локаль и encoding старого кластера распознаны
   ansible.builtin.assert:
