@@ -2,10 +2,9 @@
 - name: Установка и настройка PostgreSQL
   hosts: all
   become: true
-  vars:
-    # Версия задаётся через extra_vars шаблона AWX или берётся из
-    # defaults/main.yml роли (pg_version: 17). Ничего не переопределяем —
-    #.vars_prompt убран: в non-interactive окружении AWX он блокирует
-    # выполнение playbook'а (playbook_on_vars_prompt без stdin).
+  # Версия задаётся через extra_vars шаблона AWX или берётся из
+  # defaults/main.yml роли (pg_version: 17). Ничего не переопределяем —
+  # vars_prompt убран: в non-interactive окружении AWX он блокирует
+  # выполнение playbook'а (playbook_on_vars_prompt без stdin).
   roles:
     - postgresql
