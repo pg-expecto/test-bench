@@ -1,6 +1,13 @@
 ---
+- name: apt update
+  ansible.builtin.apt:
+    update_cache: true
+  become: true
+  listen: apt update
+
 - name: restart postgresql
   ansible.builtin.systemd:
     name: "postgresql@{{ pg_version }}-main"
     state: restarted
   become: true
+  listen: restart postgresql
