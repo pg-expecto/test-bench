@@ -42,6 +42,12 @@
     mode: "0644"
   become: true
 
+- name: Установка пакета pg_wait_sampling из PGDG
+  ansible.builtin.apt:
+    name: "postgresql-{{ pg_version }}-pg-wait-sampling"
+    state: present
+    update_cache: true
+
 # FIX: pg_extra_packages (contrib, pg-wait-sampling, zip, sysstat, procps)
 # ставятся одним вызовом вместе с сервером — PGDG уже подключён выше.
 - name: Установка пакетов PostgreSQL и доп. пакетов
