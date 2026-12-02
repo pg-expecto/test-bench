@@ -1,0 +1,268 @@
+---
+# =============================================================================
+# upgrade.yml — секции 13–18: критический участок pg_upgrade с полным откатом.
+# Подготовка WAL, initdb нового кластера, перенос конфигов, pg_upgrade --check
+# и сам pg_upgrade; при любой ошибке — rescue с восстановлением старого
+# кластера.
+# =============================================================================
+- name: Major upgrade — критический участок с откатом
+  block:
+    # ================== 13. Подготовка WAL к переносу ========================
+    - name: Проверить тип pg_wal в каталоге данных
+      ansible.builtin.stat:
+        path: "{{ pg_data }}/pg_wal"
+      register: pg_wal_stat
+
+    - name: Убедиться, что pg_wal в каталоге данных является симлинком
+      ansible.builtin.assert:
+        that: pg_wal_stat.stat.exists and pg_wal_stat.stat.islnk
+        fail_msg: >
+          {{ pg_data }}/pg_wal не является симлинком. Если WAL встроен в каталог
+          данных, задайте pg_wal так, чтобы указывать на фактический каталог WAL,
+          либо приведите раскладку к внешнему WAL до запуска роли.
+
+    - name: Запомнить, что pg_wal был симлинком (для отката)
+      ansible.builtin.set_fact:
+        pg_wal_was_link: "{{ pg_wal_stat.stat.islnk }}"
+
+    - name: Удалить симлинк pg_wal в каталоге данных
+      ansible.builtin.file:
+        path: "{{ pg_data }}/pg_wal"
+        state: absent
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Переместить WAL-каталог внутрь каталога данных
+      ansible.builtin.command:
+        cmd: "mv {{ pg_wal }} {{ pg_data }}/pg_wal"
+      args:
+        creates: "{{ pg_data }}/pg_wal"
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Переименовать каталог данных старой версии
+      ansible.builtin.command:
+        cmd: "mv {{ pg_data }} {{ pg_data }}_{{ pg_old_version }}"
+      args:
+        creates: "{{ pg_data }}_{{ pg_old_version }}"
+      become: true
+      become_user: root
+
+    # ============ 14. Перенос учётных данных и initdb нового кластера ========
+    - name: Восстановить .pgpass для пользователя {{ pg_os_user }}
+      ansible.builtin.copy:
+        src: "{{ pg_backup }}/{{ WORKDIR }}/.pgpass_{{ pg_os_user }}"
+        dest: "~{{ pg_os_user }}/.pgpass"
+        remote_src: true
+        mode: '0600'
+      when: (pg_backup + '/' + WORKDIR + '/.pgpass_' + pg_os_user) is exists
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Инициализировать новый кластер PostgreSQL {{ pg_new_version }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ pg_new_bindir }}/initdb
+          --username=postgres
+          {{ pg_checksum_opt }}
+          --encoding={{ pg_initdb_encoding_effective }}
+          --locale={{ pg_initdb_locale_effective }}
+          --pgdata={{ pg_data }}
+          --waldir={{ pg_wal }}
+          {{ pg_initdb_extra_opts }}
+      become: true
+      become_user: "{{ pg_os_user }}"
+      args:
+        creates: "{{ pg_data }}/PG_VERSION"
+
+    # ================= 15. Перенос конфигурации в новый кластер ==============
+    - name: Скопировать pg_hba.conf в новый кластер
+      ansible.builtin.copy:
+        src: "{{ pg_backup }}/{{ WORKDIR }}/pg_hba.conf"
+        dest: "{{ pg_data }}/pg_hba.conf"
+        remote_src: true
+        mode: '0600'
+      when: (pg_backup + '/' + WORKDIR + '/pg_hba.conf') is exists
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Скопировать postgresql.conf в новый кластер
+      ansible.builtin.copy:
+        src: "{{ pg_backup }}/{{ WORKDIR }}/postgresql.conf"
+        dest: "{{ pg_data }}/postgresql.conf"
+        remote_src: true
+        mode: '0600'
+      when: (pg_backup + '/' + WORKDIR + '/postgresql.conf') is exists
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Скопировать postgresql.auto.conf в новый кластер
+      ansible.builtin.copy:
+        src: "{{ pg_backup }}/{{ WORKDIR }}/postgresql.auto.conf"
+        dest: "{{ pg_data }}/postgresql.auto.conf"
+        remote_src: true
+        mode: '0600'
+      when: (pg_backup + '/' + WORKDIR + '/postgresql.auto.conf') is exists
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    # ============= 16. Отключение несовместимых параметров ===================
+    - name: Закомментировать несовместимые параметры в postgresql.conf
+      ansible.builtin.lineinfile:
+        path: "{{ pg_data }}/postgresql.conf"
+        regexp: "^\\s*{{ item }}\\s*="
+        line: "# \\g<0>  # отключено при major upgrade"
+        backrefs: true
+      loop: "{{ pg_conf_params_to_comment }}"
+      failed_when: false
+      when: (pg_backup + '/' + WORKDIR + '/postgresql.conf') is exists
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Закомментировать несовместимые параметры в postgresql.auto.conf
+      ansible.builtin.lineinfile:
+        path: "{{ pg_data }}/postgresql.auto.conf"
+        regexp: "^\\s*{{ item }}\\s*="
+        line: "# \\g<0>  # отключено при major upgrade"
+        backrefs: true
+      loop: "{{ pg_conf_params_to_comment }}"
+      failed_when: false
+      when: (pg_backup + '/' + WORKDIR + '/postgresql.auto.conf') is exists
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    # ================ 17. Рабочий каталог pg_upgrade =========================
+    - name: Создать рабочий каталог для pg_upgrade
+      ansible.builtin.file:
+        path: "/data/{{ WORKDIR }}"
+        state: directory
+        mode: '0750'
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+
+    # ================= 18. pg_upgrade --check и pg_upgrade ===================
+    - name: Запустить pg_upgrade --check
+      ansible.builtin.command:
+        cmd: >-
+          {{ pg_new_bindir }}/pg_upgrade
+          -b {{ pg_old_bindir }}
+          -B {{ pg_new_bindir }}
+          -d {{ pg_data }}_{{ pg_old_version }}
+          -D {{ pg_data }}
+          --link
+          --check
+        chdir: "/data/{{ WORKDIR }}"
+      register: pg_upgrade_check
+      become: true
+      become_user: "{{ pg_os_user }}"
+      changed_when: false
+
+    - name: Сохранить лог pg_upgrade --check
+      ansible.builtin.copy:
+        content: "{{ pg_upgrade_check.stdout }}\n{{ pg_upgrade_check.stderr }}"
+        dest: "{{ pg_backup }}/{{ WORKDIR }}/pg_upgrade.check.log"
+        mode: '0640'
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Запустить pg_upgrade
+      ansible.builtin.command:
+        cmd: >-
+          {{ pg_new_bindir }}/pg_upgrade
+          -b {{ pg_old_bindir }}
+          -B {{ pg_new_bindir }}
+          -d {{ pg_data }}_{{ pg_old_version }}
+          -D {{ pg_data }}
+          --link
+          -j {{ pg_parallel_jobs }}
+        chdir: "/data/{{ WORKDIR }}"
+      become: true
+      become_user: "{{ pg_os_user }}"
+      register: pg_upgrade_result
+
+  rescue:
+    - name: ОШИБКА major upgrade — начало отката
+      ansible.builtin.debug:
+        msg: >
+          Сбой на критическом участке (rc={{ pg_upgrade_result.rc | default('n/a') }}).
+          Выполняется полный откат. Логи: {{ pg_backup }}/{{ WORKDIR }}
+
+    - name: Остановить процессы новой версии, если они остались
+      ansible.builtin.command:
+        cmd: >-
+          {{ pg_new_bindir }}/pg_ctl
+          stop -D {{ pg_data }} -m immediate -w -t 60
+      failed_when: false
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Вернуть исходную раскладку каталогов
+      ansible.builtin.shell: |
+        set -uo pipefail
+        STAMP=$(date +%Y%m%dT%H%M%S)
+
+        # Сохранить неудачный новый кластер (если инициализирован)
+        if [ -f "{{ pg_data }}/PG_VERSION" ]; then
+          if [ ! -e "/data/pg_data_failed_${STAMP}" ]; then
+            mv "{{ pg_data }}" "/data/pg_data_failed_${STAMP}"
+          fi
+        fi
+
+        # Вернуть каталог данных старой версии
+        if [ -d "/data/old_pg_data_{{ pg_old_version }}" ] && [ ! -e "{{ pg_data }}" ]; then
+          mv "/data/old_pg_data_{{ pg_old_version }}" "{{ pg_data }}"
+        fi
+
+        # Восстановить раскладку WAL: старый WAL из data обратно во внешний каталог
+        if [ "{{ pg_wal_was_link | default(true) }}" = "True" ]; then
+          if [ -d "{{ pg_data }}/pg_wal" ] && [ ! -L "{{ pg_data }}/pg_wal" ]; then
+            rm -rf "{{ pg_wal }}"
+            mv "{{ pg_data }}/pg_wal" "{{ pg_wal }}"
+            ln -s "{{ pg_wal }}" "{{ pg_data }}/pg_wal"
+            chown -h {{ pg_os_user }}:{{ pg_os_user }} "{{ pg_data }}/pg_wal"
+          fi
+        fi
+
+        # Восстановить каталог логов
+        if [ -d "/log/old_pg_log_{{ pg_old_version }}" ] && [ ! -e "{{ pg_log }}" ]; then
+          rm -rf "{{ pg_log }}"
+          mv "/log/old_pg_log_{{ pg_old_version }}" "{{ pg_log }}"
+        fi
+      register: pg_rollback_result
+      become: true
+      become_user: root
+
+    - name: Убедиться, что откат выполнен полностью
+      ansible.builtin.assert:
+        that: pg_rollback_result.rc == 0
+        fail_msg: >
+          Откат завершился с ошибкой. Состояние кластера неопределённое —
+          требуется ручное восстановление из {{ pg_backup }}/{{ WORKDIR }}.
+          Подробности: {{ pg_rollback_result.stderr | default('') }}
+
+    - name: Запустить старую СУБД после отката
+      ansible.builtin.command:
+        cmd: >-
+          {{ pg_old_bindir }}/pg_ctl
+          start -D {{ pg_data }} -w -t {{ pg_start_stop_timeout }}
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Убедиться, что старая СУБД отвечает
+      ansible.builtin.command:
+        cmd: "{{ pg_old_bindir }}/pg_isready -p {{ pg_port }}"
+      register: pg_old_isready
+      retries: 10
+      delay: 3
+      until: pg_old_isready.rc == 0
+      changed_when: false
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Сообщить об откате
+      ansible.builtin.fail:
+        msg: >
+          Major upgrade не удался. Старый кластер восстановлен и запущен,
+          неудачный новый кластер сохранён в /data/pg_data_failed_*.
+          Проанализируйте логи в {{ pg_backup }}/{{ WORKDIR }}
+          и повторите попытку после устранения причин.

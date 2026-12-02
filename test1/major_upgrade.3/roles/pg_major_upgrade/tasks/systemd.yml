@@ -1,0 +1,55 @@
+---
+# =============================================================================
+# systemd.yml — секции 19–20: systemd-юнит для нового кластера (переживает
+# ребут) и ссылки pg-wrapper после апгрейда.
+# =============================================================================
+# ============ 19. Регистрация кластера в systemd (переживает ребут) ==========
+- name: Создать systemd-юнит для кластера
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/postgresql-{{ pg_new_version }}-custom.service"
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=PostgreSQL {{ pg_new_version }} (custom data dir {{ pg_data }})
+      After=network.target
+      [Service]
+      Type=forking
+      User={{ pg_os_user }}
+      Group={{ pg_os_user }}
+      ExecStart={{ pg_new_bindir }}/pg_ctl start -D {{ pg_data }} -w -t {{ pg_start_stop_timeout }} -l {{ pg_log }}/startup.log
+      ExecStop={{ pg_new_bindir }}/pg_ctl stop -D {{ pg_data }} -m fast -w -t {{ pg_start_stop_timeout }}
+      TimeoutSec={{ pg_start_stop_timeout | int * 2 }}
+      [Install]
+      WantedBy=multi-user.target
+  when: not (pg_use_pg_wrapper | bool)
+  become: true
+
+- name: Включить юнит кластера (без запуска — кластер уже поднят)
+  ansible.builtin.systemd:
+    name: "postgresql-{{ pg_new_version }}-custom.service"
+    enabled: true
+    daemon_reload: true
+  when: not (pg_use_pg_wrapper | bool)
+  become: true
+
+# ========= 20. Ссылки pg-wrapper и перечитать systemd (после upgrade) =======
+- name: Удалить символические ссылки pg-wrapper для старой версии
+  ansible.builtin.command:
+    cmd: "{{ item }}/bin/pg-wrapper links remove"
+  loop: "{{ ['/opt/pgpro/std-' + pg_old_version | string] if (pg_use_pg_wrapper | bool) else [] }}"
+  become: true
+  become_user: root
+  changed_when: true
+
+- name: Обновить символические ссылки pg-wrapper для новой версии
+  ansible.builtin.command:
+    cmd: "{{ item }}/bin/pg-wrapper links update"
+  loop: "{{ ['/opt/pgpro/std-' + pg_new_version | string] if (pg_use_pg_wrapper | bool) else [] }}"
+  become: true
+  become_user: root
+  changed_when: true
+
+- name: Перечитать systemd после смены ссылок
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true

@@ -1,0 +1,119 @@
+---
+# =============================================================================
+# backup.yml — секции 1–3: сохранение данных текущей версии, дамп глобальных
+# объектов, дамп схемы данных.
+# =============================================================================
+# ==================== 1. Сохранение данных текущей версии ===================
+# Конфиги, crontab, вывод psql, lsblk/fstab.
+- name: Найти конфигурационные файлы PostgreSQL в каталоге данных
+  ansible.builtin.find:
+    paths: "{{ pg_data }}"
+    patterns: "*.conf*"
+    file_type: file
+  register: pg_conf_files
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Скопировать конфигурационные файлы PostgreSQL
+  ansible.builtin.copy:
+    src: "{{ item.path }}"
+    dest: "{{ pg_backup }}/{{ WORKDIR }}/"
+    remote_src: true
+    mode: preserve
+  loop: "{{ pg_conf_files.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Скопировать .pgpass
+  ansible.builtin.copy:
+    src: "~{{ pg_os_user }}/.pgpass"
+    dest: "{{ pg_backup }}/{{ WORKDIR }}/.pgpass_{{ pg_os_user }}"
+    remote_src: true
+    mode: '0600'
+  failed_when: false
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Сохранить crontab
+  ansible.builtin.shell: |
+    crontab -l > {{ pg_backup }}/{{ WORKDIR }}/crontab.txt || true
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+
+- name: Собрать информацию о базах, ролях, табличных пространствах и расширениях
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export LC_ALL=C
+    PSQL="{{ pg_old_bindir }}/psql -p {{ pg_port }} -U postgres -Aqt"
+    $PSQL -c "\l+"  > {{ pg_backup }}/{{ WORKDIR }}/_db.txt
+    $PSQL -c "\du+" > {{ pg_backup }}/{{ WORKDIR }}/_roles.txt
+    $PSQL -c "\db+" > {{ pg_backup }}/{{ WORKDIR }}/_tbspc.txt
+    $PSQL -c "\dx"  > {{ pg_backup }}/{{ WORKDIR }}/_ext_postgres.txt
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+
+- name: Сохранить информацию о дисках и файловых системах
+  ansible.builtin.shell: |
+    set -euo pipefail
+    lsblk          > {{ pg_backup }}/{{ WORKDIR }}/lsblk.txt
+    df -h          > {{ pg_backup }}/{{ WORKDIR }}/df-h.txt
+    cat /etc/fstab > {{ pg_backup }}/{{ WORKDIR }}/fstab.txt
+  become: true
+  become_user: root
+  changed_when: false
+
+# ======================= 2. Дамп глобальных объектов ========================
+# Ошибки ловятся по коду возврата, а не grep'ом по логу.
+- name: Сделать дамп глобальных объектов
+  ansible.builtin.shell: |
+    set -o pipefail
+    export LC_ALL=C
+    {{ pg_old_bindir }}/pg_dumpall \
+      --quote-all-identifiers \
+      --globals-only \
+      --verbose \
+      --file {{ pg_backup }}/{{ WORKDIR }}/dumpall_globals_only.dmp \
+      2>&1 | tee {{ pg_backup }}/{{ WORKDIR }}/dumpall_globals_only.dmp.log
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+  register: pg_globals_dump
+
+- name: Остановиться, если дамп глобальных объектов завершился с ошибкой
+  ansible.builtin.fail:
+    msg: >
+      Дамп глобальных объектов завершился с кодом {{ pg_globals_dump.rc }}.
+      См. {{ pg_backup }}/{{ WORKDIR }}/dumpall_globals_only.dmp.log
+  when: pg_globals_dump.rc != 0
+
+# ========================== 3. Дамп схемы данных ============================
+- name: Сделать дамп схемы данных
+  ansible.builtin.shell: |
+    set -o pipefail
+    export LC_ALL=C
+    {{ pg_old_bindir }}/pg_dumpall \
+      --quote-all-identifiers \
+      --schema-only \
+      --verbose \
+      --file {{ pg_backup }}/{{ WORKDIR }}/dumpall_schema_only.dmp \
+      2>&1 | tee {{ pg_backup }}/{{ WORKDIR }}/dumpall_schema_only.dmp.log
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+  register: pg_schema_dump
+
+- name: Остановиться, если дамп схемы завершился с ошибкой
+  ansible.builtin.fail:
+    msg: >
+      Дамп схемы завершился с кодом {{ pg_schema_dump.rc }}.
+      См. {{ pg_backup }}/{{ WORKDIR }}/dumpall_schema_only.dmp.log
+  when: pg_schema_dump.rc != 0
+
+- name: Сохранить список файлов бэкапа
+  ansible.builtin.shell: |
+    ls -lah {{ pg_backup }}/{{ WORKDIR }} > {{ pg_backup }}/{{ WORKDIR }}/4.log
+  changed_when: false

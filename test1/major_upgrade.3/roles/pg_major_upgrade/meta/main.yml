@@ -1,0 +1,13 @@
+---
+galaxy_info:
+  role_name: pg_major_upgrade
+  author: pg-expecto
+  description: Major upgrade PostgreSQL (Debian/Ubuntu, pg_upgrade --link)
+  license: proprietary
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Debian
+      versions: [bookworm]
+    - name: Ubuntu
+      versions: [jammy, noble]
+dependencies: []

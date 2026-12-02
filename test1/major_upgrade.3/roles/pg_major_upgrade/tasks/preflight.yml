@@ -1,0 +1,96 @@
+---
+# =============================================================================
+# preflight.yml — секция 0: проверки перед апгрейдом.
+# Восстановление после незавершённого запуска, версия кластера, бэкап-каталог,
+# реплики, свободное место.
+# =============================================================================
+- name: Вычислить число параллельных задач
+  ansible.builtin.set_fact:
+    pg_parallel_jobs: "{{ [ansible_processor_vcpus | default(1) | int // 2, 1] | max }}"
+
+- name: Проверить наличие каталога старого кластера
+  ansible.builtin.stat:
+    path: "{{ pg_data }}/PG_VERSION"
+  register: pg_old_version_file
+
+- name: Обнаружить признак незавершённого предыдущего запуска
+  ansible.builtin.stat:
+    path: "/data/old_pg_data_{{ pg_old_version }}"
+  register: pg_interrupted_dir
+  when: not pg_old_version_file.stat.exists
+
+- name: Восстановить каталоги после незавершённого предыдущего запуска
+  ansible.builtin.command:
+    cmd: "mv {{ item.src }} {{ item.dest }}"
+  loop:
+    - { src: "/data/old_pg_data_{{ pg_old_version }}", dest: "{{ pg_data }}" }
+    - { src: "/wal/old_pg_wal_{{ pg_old_version }}", dest: "{{ pg_wal }}" }
+    - { src: "/log/old_pg_log_{{ pg_old_version }}", dest: "{{ pg_log }}" }
+  loop_control:
+    label: "{{ item.src }}"
+  when: pg_interrupted_dir.stat.exists | default(false)
+  become: true
+  become_user: root
+
+- name: Повторно проверить наличие каталога старого кластера
+  ansible.builtin.stat:
+    path: "{{ pg_data }}/PG_VERSION"
+  register: pg_old_version_file
+
+- name: Прочитать версию старого кластера
+  ansible.builtin.slurp:
+    src: "{{ pg_data }}/PG_VERSION"
+  register: pg_old_version_content
+  when: pg_old_version_file.stat.exists
+
+- name: Убедиться, что старый кластер существует и версия совпадает
+  ansible.builtin.assert:
+    that:
+      - pg_old_version_file.stat.exists
+      - (pg_old_version_content.content | default('') | b64decode | trim) == (pg_old_version | string)
+    fail_msg: >
+      Каталог {{ pg_data }} не содержит PG_VERSION с версией {{ pg_old_version }}.
+      Проверьте переменные pg_data/pg_old_version или восстановите кластер вручную.
+
+- name: Создать временные каталоги для бэкапа
+  ansible.builtin.file:
+    path: "{{ pg_backup }}/{{ WORKDIR }}"
+    state: directory
+    mode: '0750'
+    owner: "{{ pg_os_user }}"
+    group: "{{ pg_os_user }}"
+
+- name: Проверить наличие потоковых реплик
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_old_bindir }}/psql -p {{ pg_port }} -U postgres -Aqt
+      -c "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming';"
+  register: pg_replicas
+  changed_when: false
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Убедиться, что реплик нет (или это разрешено явно)
+  ansible.builtin.assert:
+    that: (pg_replicas.stdout | trim | int == 0) or (pg_allow_with_replicas | bool)
+    fail_msg: >
+      Обнаружены подключённые реплики ({{ pg_replicas.stdout | trim }}).
+      Апгрейд мастера при живом стриминге недопустим: реплики уйдут в расхождение.
+      При необходимости задайте pg_allow_with_replicas: true.
+
+- name: Проверить свободное место на дисках
+  ansible.builtin.shell: |
+    set -euo pipefail
+    data_kb=$(du -sk {{ pg_data }} | awk '{print $1}')
+    wal_kb=0
+    [ -e {{ pg_wal }} ] && wal_kb=$(du -sk {{ pg_wal }} | awk '{print $1}')
+    avail_data=$(df -k --output=avail {{ pg_data }} | tail -n 1 | tr -d ' ')
+    avail_backup=$(df -k --output=avail {{ pg_backup }} | tail -n 1 | tr -d ' ')
+    test "$avail_data" -gt $(( (data_kb + wal_kb) * 13 / 10 )) \
+      || { echo "Недостаточно места под новый кластер на {{ pg_data }}"; exit 1; }
+    test "$avail_backup" -gt $(( (data_kb + wal_kb) * 12 / 10 )) \
+      || { echo "Недостаточно места под бэкап на {{ pg_backup }}"; exit 1; }
+  when: not (pg_skip_space_check | bool)
+  changed_when: false
+  become: true
+  become_user: root

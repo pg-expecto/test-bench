@@ -1,0 +1,11 @@
+---
+# =============================================================================
+# summary.yml — секция 25: сводка результатов.
+# =============================================================================
+- name: Показать итог major upgrade
+  ansible.builtin.debug:
+    msg:
+      - "PostgreSQL {{ pg_old_version }} -> {{ pg_new_version }}: успешно."
+      - "Бэкапы и логи: {{ pg_backup }}/{{ WORKDIR }}"
+      - "systemd-юнит: postgresql-{{ pg_new_version }}-custom.service (включён)"
+      - "Неудачный новый кластер (если был откат): /data/pg_data_failed_*"

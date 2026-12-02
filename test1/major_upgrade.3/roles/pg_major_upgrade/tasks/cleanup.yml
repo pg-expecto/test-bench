@@ -1,0 +1,37 @@
+---
+# =============================================================================
+# cleanup.yml — секция 26: очистка. Выполняется ТОЛЬКО при явном --tags cleanup
+# (в диспетчере блок помечен tags: [never, cleanup]).
+# =============================================================================
+- name: Удалить старый каталог данных
+  ansible.builtin.file:
+    path: "/data/old_pg_data_{{ pg_old_version }}"
+    state: absent
+  tags: [cleanup]
+  become: true
+  become_user: root
+
+- name: Удалить старый каталог WAL
+  ansible.builtin.file:
+    path: "/wal/old_pg_wal_{{ pg_old_version }}"
+    state: absent
+  tags: [cleanup]
+  become: true
+  become_user: root
+
+- name: Удалить старый каталог логов
+  ansible.builtin.file:
+    path: "/log/old_pg_log_{{ pg_old_version }}"
+    state: absent
+  tags: [cleanup]
+  become: true
+  become_user: root
+
+- name: Удалить пакеты старой версии
+  ansible.builtin.apt:
+    name:
+      - "postgresql-{{ pg_old_version }}"
+      - "postgresql-client-{{ pg_old_version }}"
+    state: absent
+  tags: [cleanup]
+  become: true

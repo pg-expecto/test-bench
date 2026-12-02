@@ -1,0 +1,106 @@
+---
+# =============================================================================
+# restore_old.yml — секции 9–12: ссылки pg-wrapper и systemd, возврат старых
+# каталогов, запуск старой СУБД, обновление collation, остановка перед
+# pg_upgrade.
+# =============================================================================
+# ============ 9. Символические ссылки pg-wrapper и перечитать systemd =======
+- name: Удалить символические ссылки pg-wrapper для новой версии
+  ansible.builtin.command:
+    cmd: "{{ item }}/bin/pg-wrapper links remove"
+  loop: "{{ ['/opt/pgpro/std-' + pg_new_version | string] if (pg_use_pg_wrapper | bool) else [] }}"
+  become: true
+  become_user: root
+  changed_when: true
+
+- name: Обновить символические ссылки pg-wrapper для старой версии
+  ansible.builtin.command:
+    cmd: "{{ item }}/bin/pg-wrapper links update"
+  loop: "{{ ['/opt/pgpro/std-' + pg_old_version | string] if (pg_use_pg_wrapper | bool) else [] }}"
+  become: true
+  become_user: root
+  changed_when: true
+
+- name: Перечитать systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+
+# ============ 10. Восстановить старые каталоги и запустить старую СУБД ======
+- name: Удалить пустые каталоги, созданные новой версией (если есть)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ pg_log }}"
+    - "{{ pg_wal }}"
+    - "{{ pg_data }}"
+  when: not (pg_dir_stats.results[idx | int].stat.exists | default(false))
+  loop_control:
+    index_var: idx
+  become: true
+  become_user: root
+
+- name: Вернуть старые каталоги на место
+  ansible.builtin.command:
+    cmd: "mv {{ item.src }} {{ item.dest }}"
+  loop:
+    - { src: "/data/old_pg_data_{{ pg_old_version }}", dest: "{{ pg_data }}" }
+    - { src: "/wal/old_pg_wal_{{ pg_old_version }}", dest: "{{ pg_wal }}" }
+    - { src: "/log/old_pg_log_{{ pg_old_version }}", dest: "{{ pg_log }}" }
+  loop_control:
+    label: "{{ item.src }}"
+  args:
+    creates: "{{ item.dest }}"
+  become: true
+  become_user: root
+
+- name: Запустить старую СУБД
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_old_bindir }}/pg_ctl
+      start -D {{ pg_data }} -w -t {{ pg_start_stop_timeout }}
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+# ================= 11. Обновить collation во всех базах =====================
+- name: Обновить collation во всех базах данных
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export LC_ALL=C
+    PSQL="{{ pg_old_bindir }}/psql -p {{ pg_port }} -U postgres -Aqt"
+    LOG="{{ pg_backup }}/{{ WORKDIR }}/collation.log"
+    : > "$LOG"
+    echo "$(date '+%Y%m%dT%H%M%S') ALTER COLLATION : STARTED" >> "$LOG"
+
+    for DB in $($PSQL -c "SELECT datname FROM pg_database ORDER BY datname"); do
+      if [ "$DB" = "template0" ]; then
+        $PSQL -d postgres -c "ALTER DATABASE template0 ALLOW_CONNECTIONS true"     >> "$LOG" 2>&1
+        $PSQL -d postgres -c "ALTER DATABASE template0 REFRESH COLLATION VERSION"  >> "$LOG" 2>&1
+        $PSQL -d postgres -c "ALTER DATABASE template0 ALLOW_CONNECTIONS false"    >> "$LOG" 2>&1
+      else
+        $PSQL -d postgres -c "ALTER DATABASE \"$DB\" REFRESH COLLATION VERSION"    >> "$LOG" 2>&1
+      fi
+    done
+
+    echo "$(date '+%Y%m%dT%H%M%S') ALTER COLLATION : FINISHED" >> "$LOG"
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+  register: pg_collation_result
+
+- name: Остановиться при ошибках обновления collation
+  ansible.builtin.fail:
+    msg: >
+      Обнаружены ошибки при обновлении collation (rc={{ pg_collation_result.rc }}).
+      См. {{ pg_backup }}/{{ WORKDIR }}/collation.log
+  when: pg_collation_result.rc != 0
+
+# ============ 12. Остановить старую СУБД перед pg_upgrade ===================
+- name: Остановить старую СУБД (перед pg_upgrade)
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_old_bindir }}/pg_ctl
+      stop -D {{ pg_data }} -m fast -w -t {{ pg_start_stop_timeout }}
+  become: true
+  become_user: "{{ pg_os_user }}"

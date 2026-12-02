@@ -1,0 +1,46 @@
+---
+# =============================================================================
+# extensions.yml — секция 22: обновление расширений во всех базах.
+# Ошибки отдельных расширений не прерывают роль — фиксируются в логе.
+# =============================================================================
+- name: Обновить расширения во всех базах данных
+  ansible.builtin.shell: |
+    set -uo pipefail
+    export LC_ALL=C
+    PSQL="{{ pg_new_bindir }}/psql -p {{ pg_port }} -U postgres -Aqt"
+    LOG="{{ pg_backup }}/{{ WORKDIR }}/extensions.log"
+    : > "$LOG"
+    echo "$(date '+%Y%m%dT%H%M%S') UPDATE EXTENSIONS : STARTED" >> "$LOG"
+
+    for DB in $($PSQL -c "SELECT datname FROM pg_database WHERE datname NOT IN ('template0','template1') ORDER BY datname"); do
+      echo "Updating extensions in DATABASE $DB: STARTED" >> "$LOG"
+      for EXT in $($PSQL -d "$DB" -c "SELECT extname FROM pg_extension ORDER BY extname"); do
+        echo "Updating extension $EXT: STARTED" >> "$LOG"
+        $PSQL -d "$DB" -c "ALTER EXTENSION \"$EXT\" UPDATE;" >> "$LOG" 2>&1 \
+          || echo "ALTER EXTENSION $EXT in $DB: FAILED" >> "$LOG"
+        echo "Updating extension $EXT: FINISHED" >> "$LOG"
+      done
+      echo "Updating extensions in DATABASE $DB: FINISHED" >> "$LOG"
+    done
+
+    echo "$(date '+%Y%m%dT%H%M%S') UPDATE EXTENSIONS : FINISHED" >> "$LOG"
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+  register: pg_ext_result
+
+- name: Найти расширения, обновление которых не удалось
+  ansible.builtin.command:
+    cmd: grep -E "FAILED" {{ pg_backup }}/{{ WORKDIR }}/extensions.log
+  register: pg_ext_failed
+  failed_when: false
+  changed_when: false
+
+- name: Предупредить о неудачно обновлённых расширениях (не прерывать роль)
+  ansible.builtin.debug:
+    msg: >
+      Не удалось обновить некоторые расширения:
+      {{ pg_ext_failed.stdout | default('(нет)') }}
+      Проверьте {{ pg_backup }}/{{ WORKDIR }}/extensions.log.
+      Несовместимые объекты pg_upgrade удалил сам — переустановите их вручную.
+  when: pg_ext_failed.rc == 0 and (pg_ext_failed.stdout | default('') | length) > 0

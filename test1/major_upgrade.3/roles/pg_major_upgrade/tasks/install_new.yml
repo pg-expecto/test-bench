@@ -1,0 +1,86 @@
+---
+# =============================================================================
+# install_new.yml — секции 5–8: остановка старой СУБД, подготовка каталогов,
+# установка пакетов новой версии, удаление автокластера, проверка порта,
+# возврат пакетов старой версии.
+# =============================================================================
+# ================ 5. Остановка старой СУБД и подготовка каталогов ===========
+- name: Остановить старую СУБД
+  ansible.builtin.command:
+    cmd: >-
+      {{ pg_old_bindir }}/pg_ctl
+      stop -D {{ pg_data }} -m fast -w -t {{ pg_start_stop_timeout }}
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Проверить наличие внешних каталогов WAL и логов
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ pg_wal }}"
+    - "{{ pg_log }}"
+  register: pg_dir_stats
+
+- name: Переместить старые каталоги данных, WAL и логов во временные
+  ansible.builtin.command:
+    cmd: "mv {{ item.src }} {{ item.dest }}"
+  loop:
+    - { src: "{{ pg_data }}", dest: "/data/old_pg_data_{{ pg_old_version }}" }
+    - { src: "{{ pg_wal }}", dest: "/wal/old_pg_wal_{{ pg_old_version }}" }
+    - { src: "{{ pg_log }}", dest: "/log/old_pg_log_{{ pg_old_version }}" }
+  loop_control:
+    label: "{{ item.src }}"
+  args:
+    creates: "{{ item.dest }}"
+  become: true
+  become_user: root
+
+# ======================= 6. Установка новой версии ==========================
+- name: Установить пакеты PostgreSQL {{ pg_new_version }}
+  ansible.builtin.apt:
+    name: "postgresql-{{ pg_new_version }}"
+    state: present
+    update_cache: true
+  become: true
+
+- name: Установить утилиты для новой версии
+  ansible.builtin.apt:
+    name:
+      - "postgresql-client-{{ pg_new_version }}"
+      - "postgresql-contrib-{{ pg_new_version }}"
+    state: present
+  become: true
+
+# postgresql-common автоматически создаёт и запускает кластер 18/main на 5432.
+# Удаляем автокластер, иначе конфликт порта и лишний сервер после ребута.
+- name: Удалить автосозданный кластер новой версии (Debian)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if [ -f /etc/postgresql/{{ pg_new_version }}/{{ pg_debian_cluster }}/postgresql.conf ]; then
+      pg_dropcluster {{ pg_new_version }} {{ pg_debian_cluster }} --stop
+    fi
+  when: not (pg_use_pg_wrapper | bool)
+  changed_when: true
+  become: true
+  become_user: root
+
+# ======================= 7. Проверка свободного порта =======================
+- name: Убедиться, что порт {{ pg_port }} свободен
+  ansible.builtin.shell: |
+    if ss -ltn | grep -qE "[:.]{{ pg_port }}[[:space:]]"; then
+      echo "Порт {{ pg_port }} занят:" >&2
+      ss -ltnp | grep -E "[:.]{{ pg_port }}[[:space:]]" >&2
+      exit 1
+    fi
+  changed_when: false
+  become: true
+  become_user: root
+
+# ============ 8. Вернуть пакеты старой версии (если удалены) ================
+- name: Установить пакеты старой версии (для pg_upgrade)
+  ansible.builtin.apt:
+    name:
+      - "postgresql-{{ pg_old_version }}"
+      - "postgresql-client-{{ pg_old_version }}"
+    state: present
+  become: true

@@ -1,0 +1,36 @@
+---
+# =============================================================================
+# initdb_params.yml — секция 4: чекосуммы, локаль и encoding старого кластера.
+# =============================================================================
+- name: Проверить состояние старого кластера через pg_controldata
+  ansible.builtin.command:
+    cmd: "{{ pg_old_bindir }}/pg_controldata {{ pg_data }}"
+  register: pg_controldata
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+
+- name: Определить параметры initdb из состояния старого кластера
+  ansible.builtin.set_fact:
+    pg_old_has_checksums: "{{ 'Data page checksum version: 1' in pg_controldata.stdout }}"
+    pg_old_encoding: "{{ pg_controldata.stdout | regex_search('Database encoding:\\s*(\\S+)', '\\1') | default('') }}"
+    pg_old_locale: >-
+      {{ (pg_controldata.stdout | regex_search('LC_COLLATE:\\s*(\\S.*?)\\s*$', '\\1') | trim) | default('') }}
+
+- name: Убедиться, что локаль и encoding старого кластера распознаны
+  ansible.builtin.assert:
+    that:
+      - pg_old_encoding | length > 0
+      - pg_old_locale | length > 0
+    fail_msg: >
+      Не удалось извлечь encoding/LC_COLLATE из pg_controldata.
+      Задайте pg_initdb_encoding и pg_initdb_locale явно
+      (внимание: pg_upgrade требует их совпадения со старым кластером).
+
+- name: Сформировать параметры initdb (без взаимоисключающих флагов)
+  ansible.builtin.set_fact:
+    pg_checksum_opt: "{{ '--data-checksums' if pg_old_has_checksums else '--no-data-checksums' }}"
+    pg_initdb_encoding_effective: >-
+      {{ pg_initdb_encoding if (pg_initdb_encoding | default('') | length > 0) else pg_old_encoding }}
+    pg_initdb_locale_effective: >-
+      {{ pg_initdb_locale if (pg_initdb_locale | default('') | length > 0) else pg_old_locale }}

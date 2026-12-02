@@ -1,0 +1,55 @@
+---
+# =============================================================================
+# tasks/main.yml — диспетчер роли pg_major_upgrade.
+# Фазовые файлы соответствуют нумерации секций исходного tasks/main.yml:
+#   preflight.yml    — секции 0 (проверки)
+#   backup.yml       — секции 1–3 (сохранение данных, дампы)
+#   initdb_params.yml— секция 4 (чекосуммы, локаль, encoding)
+#   install_new.yml  — секции 5–8 (стоп, каталоги, пакеты новой версии, порт)
+#   restore_old.yml  — секции 9–12 (возврат каталогов, запуск старой, collation)
+#   upgrade.yml      — секции 13–18 (критический блок pg_upgrade с откатом)
+#   systemd.yml      — секции 19–20 (systemd-юнит, ссылки pg-wrapper)
+#   start_verify.yml — секция 21 (запуск и проверка новой СУБД)
+#   extensions.yml   — секция 22 (обновление расширений)
+#   maintenance.yml  — секции 23–24 (reindex, analyze)
+#   summary.yml      — секция 25 (сводка)
+#   cleanup.yml      — секция 26 (очистка, только по тегу cleanup)
+# =============================================================================
+- name: Preflight — проверки перед апгрейдом
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [always]
+
+- name: Бэкапы и дампы старого кластера
+  ansible.builtin.import_tasks: backup.yml
+  tags: [always]
+
+- name: Параметры initdb из старого кластера
+  ansible.builtin.import_tasks: initdb_params.yml
+
+- name: Остановка старой СУБД и установка новой версии
+  ansible.builtin.import_tasks: install_new.yml
+
+- name: Возврат старого кластера и обновление collation
+  ansible.builtin.import_tasks: restore_old.yml
+
+- name: Критический участок pg_upgrade с полным откатом
+  ansible.builtin.import_tasks: upgrade.yml
+
+- name: systemd-юнит и ссылки pg-wrapper
+  ansible.builtin.import_tasks: systemd.yml
+
+- name: Запуск и проверка новой СУБД
+  ansible.builtin.import_tasks: start_verify.yml
+
+- name: Обновление расширений
+  ansible.builtin.import_tasks: extensions.yml
+
+- name: Reindex и analyze (пост-апгрейд)
+  ansible.builtin.import_tasks: maintenance.yml
+
+- name: Сводка результатов
+  ansible.builtin.import_tasks: summary.yml
+
+- name: Очистка — только по тегу cleanup
+  ansible.builtin.import_tasks: cleanup.yml
+  tags: [never, cleanup]
