@@ -1,0 +1,725 @@
+#tasks/main.yml
+---
+# =============================================================================
+# 0. Предварительные проверки и подготовка переменных
+# =============================================================================
+- name: Получить количество CPU (nproc)
+  ansible.builtin.set_fact:
+    nproc: "{{ ansible_processor_vcpus | default(1) | int }}"
+    pg_parallel_jobs: "{{ [ansible_processor_vcpus | default(1) | int // 2, 1] | max }}"
+
+- name: Проверить, что старый кластер существует
+  ansible.builtin.stat:
+    path: "{{ pg_data }}/PG_VERSION"
+  register: pg_old_version_file
+
+- name: Прочитать версию старого кластера
+  ansible.builtin.slurp:
+    src: "{{ pg_data }}/PG_VERSION"
+  register: pg_old_version_content
+  when: pg_old_version_file.stat.exists
+
+- name: Убедиться, что версия в PG_VERSION совпадает с pg_old_version
+  ansible.builtin.assert:
+    that:
+      - pg_old_version_content.content | b64decode | trim == pg_old_version | string
+    fail_msg: >
+      Версия в {{ pg_data }}/PG_VERSION ({{ pg_old_version_content.content | b64decode | trim }})
+      не совпадает с pg_old_version ({{ pg_old_version }}).
+  when: pg_old_version_file.stat.exists
+
+- name: Создать временные каталоги для бэкапа
+  ansible.builtin.file:
+    path: "{{ pg_backup }}/{{ WORKDIR }}"
+    state: directory
+    mode: '0750'
+    owner: "{{ pg_os_user }}"
+    group: "{{ pg_os_user }}"
+
+# =============================================================================
+# 1. Сохранение данных текущей версии СУБД (конфиги, crontab, вывод psql, lsblk)
+# =============================================================================
+- name: Скопировать конфигурационные файлы PostgreSQL
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ pg_backup }}/{{ WORKDIR }}/"
+    remote_src: true
+    mode: preserve
+  loop: "{{ lookup('fileglob', pg_data + '/*.conf*', wantlist=True) }}"
+  failed_when: false
+  become: true
+  become_user: root
+
+- name: Скопировать .pgpass
+  ansible.builtin.copy:
+    src: "~{{ pg_os_user }}/.pgpass"
+    dest: "{{ pg_backup }}/{{ WORKDIR }}/.pgpass_{{ pg_os_user }}"
+    remote_src: true
+    mode: '0600'
+  failed_when: false
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Сохранить crontab
+  ansible.builtin.shell: |
+    crontab -l > {{ pg_backup }}/{{ WORKDIR }}/crontab.txt || true
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+
+- name: Собрать информацию о базах, ролях, табличных пространствах и расширениях
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export LC_ALL=C
+    PSQL="/usr/lib/postgresql/{{ pg_old_version }}/bin/psql -p {{ pg_port }} -U postgres -Aqt"
+    $PSQL -c "\l+"      > {{ pg_backup }}/{{ WORKDIR }}/_db.txt
+    $PSQL -c "\du+"     > {{ pg_backup }}/{{ WORKDIR }}/_roles.txt
+    $PSQL -c "\db+"     > {{ pg_backup }}/{{ WORKDIR }}/_tbspc.txt
+    $PSQL -c "\dx"      > {{ pg_backup }}/{{ WORKDIR }}/_ext_postgres.txt
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+
+- name: Сохранить информацию о дисках и файловых системах
+  ansible.builtin.shell: |
+    set -euo pipefail
+    lsblk        > {{ pg_backup }}/{{ WORKDIR }}/lsblk.txt
+    df -h        > {{ pg_backup }}/{{ WORKDIR }}/df-h.txt
+    cat /etc/fstab > {{ pg_backup }}/{{ WORKDIR }}/fstab.txt
+  become: true
+  become_user: root
+  changed_when: false
+
+# =============================================================================
+# 2. Дамп глобальных объектов (роли, табличные пространства)
+# =============================================================================
+- name: Сделать дамп глобальных объектов
+  ansible.builtin.shell: |
+    set -o pipefail
+    /usr/lib/postgresql/{{ pg_old_version }}/bin/pg_dumpall \
+      --quote-all-identifiers \
+      --globals-only \
+      --verbose \
+      --file {{ pg_backup }}/{{ WORKDIR }}/dumpall_globals_only.dmp \
+      >> {{ pg_backup }}/{{ WORKDIR }}/dumpall_globals_only.dmp.log 2>&1
+    grep -E "ERROR|ОШИБКА" {{ pg_backup }}/{{ WORKDIR }}/dumpall_globals_only.dmp.log | wc -l \
+      > {{ pg_backup }}/{{ WORKDIR }}/2.log || true
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+  failed_when: false
+
+- name: Проверить, что дамп глобальных объектов не содержит ошибок
+  ansible.builtin.shell: |
+    test "$(cat {{ pg_backup }}/{{ WORKDIR }}/2.log)" -eq 0
+  changed_when: false
+  failed_when: false
+  register: pg_globals_dump_check
+
+- name: Остановиться, если в дампе глобальных объектов есть ошибки
+  ansible.builtin.fail:
+    msg: "В дампе глобальных объектов обнаружены ошибки. См. {{ pg_backup }}/{{ WORKDIR }}/dumpall_globals_only.dmp.log"
+  when: pg_globals_dump_check.rc != 0
+
+# =============================================================================
+# 3. Дамп схемы данных
+# =============================================================================
+- name: Сделать дамп схемы данных
+  ansible.builtin.shell: |
+    set -o pipefail
+    /usr/lib/postgresql/{{ pg_old_version }}/bin/pg_dumpall \
+      --quote-all-identifiers \
+      --schema-only \
+      --verbose \
+      --file {{ pg_backup }}/{{ WORKDIR }}/dumpall_schema_only.dmp \
+      >> {{ pg_backup }}/{{ WORKDIR }}/dumpall_schema_only.dmp.log 2>&1
+    grep -E "ERROR|ОШИБКА" {{ pg_backup }}/{{ WORKDIR }}/dumpall_schema_only.dmp.log | wc -l \
+      > {{ pg_backup }}/{{ WORKDIR }}/3.log || true
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+  failed_when: false
+
+- name: Сохранить список файлов бэкапа
+  ansible.builtin.shell: |
+    ls -lah {{ pg_backup }}/{{ WORKDIR }} > {{ pg_backup }}/{{ WORKDIR }}/4.log
+  changed_when: false
+
+# =============================================================================
+# 4. Проверка контрольных сумм (важно для PG 18)
+# =============================================================================
+- name: Проверить, включены ли контрольные суммы в старом кластере
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_old_version }}/bin/pg_controldata {{ pg_data }}
+  register: pg_controldata
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+
+- name: Определить, нужен ли флаг --no-data-checksums для initdb
+  ansible.builtin.set_fact:
+    pg_old_has_checksums: "{{ 'Data page checksum version: 1' in pg_controldata.stdout }}"
+    pg_initdb_extra_opts: >-
+      {% if 'Data page checksum version: 1' not in pg_controldata.stdout %}--no-data-checksums{% endif %}
+
+# =============================================================================
+# 5. Остановка старой СУБД и подготовка каталогов
+# =============================================================================
+- name: Остановить старую СУБД
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_old_version }}/bin/pg_ctl
+      stop -D {{ pg_data }} -m fast -w -t {{ pg_start_stop_timeout }}
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: true
+
+- name: Переместить старые каталоги данных, WAL и логов во временные
+  ansible.builtin.command:
+    cmd: "mv {{ item.src }} {{ item.dest }}"
+  loop:
+    - { src: "{{ pg_data }}", dest: "/data/old_pg_data_{{ pg_old_version }}" }
+    - { src: "{{ pg_wal }}",  dest: "/wal/old_pg_wal_{{ pg_old_version }}" }
+    - { src: "{{ pg_log }}",  dest: "/log/old_pg_log_{{ pg_old_version }}" }
+  args:
+    creates: "{{ item.dest }}"
+  become: true
+  become_user: root
+
+# =============================================================================
+# 6. Установка новой версии СУБД
+# =============================================================================
+- name: Установить пакеты PostgreSQL {{ pg_new_version }}
+  ansible.builtin.apt:
+    name: "postgresql-{{ pg_new_version }}"
+    state: present
+    update_cache: true
+  become: true
+
+- name: Установить утилиты для новой версии
+  ansible.builtin.apt:
+    name:
+      - "postgresql-client-{{ pg_new_version }}"
+      - "postgresql-contrib-{{ pg_new_version }}"
+    state: present
+  become: true
+
+# =============================================================================
+# 7. Остановка новой версии (если запущена)
+# =============================================================================
+- name: Проверить, запущен ли кластер новой версии
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_new_version }}/bin/pg_ctl
+      status -D {{ pg_data }}
+  register: pg_new_status
+  failed_when: false
+  changed_when: false
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Остановить новую СУБД, если она запущена
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_new_version }}/bin/pg_ctl
+      stop -D {{ pg_data }} -m fast -w -t {{ pg_start_stop_timeout }}
+  when: pg_new_status.rc == 0
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: true
+
+# =============================================================================
+# 8. Вернуть пакеты старой версии (если они были удалены)
+# =============================================================================
+- name: Установить пакеты старой версии (для pg_upgrade)
+  ansible.builtin.apt:
+    name:
+      - "postgresql-{{ pg_old_version }}"
+      - "postgresql-client-{{ pg_old_version }}"
+    state: present
+  become: true
+
+# =============================================================================
+# 9. Исправить символические ссылки и перечитать systemd
+# =============================================================================
+- name: Удалить символические ссылки pg-wrapper для новой версии
+  ansible.builtin.command:
+    cmd: "{{ item }}/bin/pg-wrapper links remove"
+  loop: "{{ ['/opt/pgpro/std-' + pg_new_version|string] if pg_use_pg_wrapper else [] }}"
+  when: pg_use_pg_wrapper | bool
+  become: true
+  become_user: root
+  changed_when: true
+
+- name: Обновить символические ссылки pg-wrapper для старой версии
+  ansible.builtin.command:
+    cmd: "{{ item }}/bin/pg-wrapper links update"
+  loop: "{{ ['/opt/pgpro/std-' + pg_old_version|string] if pg_use_pg_wrapper else [] }}"
+  when: pg_use_pg_wrapper | bool
+  become: true
+  become_user: root
+  changed_when: true
+
+- name: Перечитать systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+
+# =============================================================================
+# 10. Восстановить старые каталоги и запустить старую СУБД
+# =============================================================================
+- name: Удалить пустые каталоги, созданные новой версией (если есть)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ pg_log }}"
+    - "{{ pg_wal }}"
+    - "{{ pg_data }}"
+  become: true
+  become_user: root
+
+- name: Вернуть старые каталоги на место
+  ansible.builtin.command:
+    cmd: "mv {{ item.src }} {{ item.dest }}"
+  loop:
+    - { src: "/data/old_pg_data_{{ pg_old_version }}", dest: "{{ pg_data }}" }
+    - { src: "/wal/old_pg_wal_{{ pg_old_version }}",  dest: "{{ pg_wal }}" }
+    - { src: "/log/old_pg_log_{{ pg_old_version }}",  dest: "{{ pg_log }}" }
+  args:
+    creates: "{{ item.dest }}"
+  become: true
+  become_user: root
+
+- name: Запустить старую СУБД
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_old_version }}/bin/pg_ctl
+      start -D {{ pg_data }} -w -t {{ pg_start_stop_timeout }}
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: true
+
+# =============================================================================
+# 12. Обновить правила сортировки (collation) во всех БД
+# =============================================================================
+- name: Обновить collation во всех базах данных
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export LC_ALL=C
+    PSQL="/usr/lib/postgresql/{{ pg_old_version }}/bin/psql -p {{ pg_port }} -U postgres -Aqt"
+    LOG="{{ pg_backup }}/{{ WORKDIR }}/collation.log"
+    : > "$LOG"
+    echo "$(date '+%Y%m%dT%H%M%S') ALTER COLLATION : STARTED" >> "$LOG"
+
+    for DB in $($PSQL -c "SELECT datname FROM pg_database WHERE datname NOT IN ('template0') ORDER BY datname"); do
+      if [ "$DB" = "template0" ]; then
+        $PSQL -d postgres -c "ALTER DATABASE template0 ALLOW_CONNECTIONS true"  >> "$LOG" 2>&1
+        $PSQL -d postgres -c "ALTER DATABASE template0 REFRESH COLLATION VERSION" >> "$LOG" 2>&1
+        $PSQL -d postgres -c "ALTER DATABASE template0 ALLOW_CONNECTIONS false" >> "$LOG" 2>&1
+      else
+        $PSQL -d postgres -c "ALTER DATABASE \"$DB\" REFRESH COLLATION VERSION" >> "$LOG" 2>&1
+      fi
+    done
+
+    echo "$(date '+%Y%m%dT%H%M%S') ALTER COLLATION : FINISHED" >> "$LOG"
+    grep -E "ERROR|ОШИБКА" "$LOG" | wc -l >> "$LOG" || true
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+  failed_when: false
+
+- name: Проверить, что обновление collation прошло без ошибок
+  ansible.builtin.shell: |
+    tail -n 1 {{ pg_backup }}/{{ WORKDIR }}/collation.log | grep -q '^0$'
+  changed_when: false
+  failed_when: false
+  register: pg_collation_check
+
+- name: Остановиться при ошибках обновления collation
+  ansible.builtin.fail:
+    msg: "Обнаружены ошибки при обновлении collation. См. {{ pg_backup }}/{{ WORKDIR }}/collation.log"
+  when: pg_collation_check.rc != 0
+
+# =============================================================================
+# 13. Остановить старую СУБД перед pg_upgrade
+# =============================================================================
+- name: Остановить старую СУБД (перед pg_upgrade)
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_old_version }}/bin/pg_ctl
+      stop -D {{ pg_data }} -m fast -w -t {{ pg_start_stop_timeout }}
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: true
+
+# =============================================================================
+# 14–16. Подготовка каталогов: WAL внутрь data, переименование data
+# =============================================================================
+- name: Удалить симлинк pg_wal в каталоге данных
+  ansible.builtin.file:
+    path: "{{ pg_data }}/pg_wal"
+    state: absent
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Переместить WAL-каталог внутрь каталога данных
+  ansible.builtin.command:
+    cmd: "mv {{ pg_wal }} {{ pg_data }}/pg_wal"
+  args:
+    creates: "{{ pg_data }}/pg_wal"
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Переименовать каталог данных старой версии
+  ansible.builtin.command:
+    cmd: "mv {{ pg_data }} {{ pg_data }}_{{ pg_old_version }}"
+  args:
+    creates: "{{ pg_data }}_{{ pg_old_version }}"
+  become: true
+  become_user: root
+
+# =============================================================================
+# 17. Восстановить .pgpass
+# =============================================================================
+- name: Восстановить .pgpass для пользователя {{ pg_os_user }}
+  ansible.builtin.copy:
+    src: "{{ pg_backup }}/{{ WORKDIR }}/.pgpass_{{ pg_os_user }}"
+    dest: "~{{ pg_os_user }}/.pgpass"
+    remote_src: true
+    mode: '0600'
+  when: pg_backup + '/' + WORKDIR + '/.pgpass_' + pg_os_user is exists
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+# =============================================================================
+# 18. Инициализировать новый кластер
+# =============================================================================
+- name: Инициализировать новый кластер PostgreSQL {{ pg_new_version }}
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_new_version }}/bin/initdb
+      --username=postgres
+      --data-checksums
+      --locale=ru_RU.utf8
+      --pgdata={{ pg_data }}
+      --waldir={{ pg_wal }}
+      {{ pg_initdb_extra_opts }}
+  become: true
+  become_user: "{{ pg_os_user }}"
+  args:
+    creates: "{{ pg_data }}/PG_VERSION"
+
+# =============================================================================
+# 19–20. Подготовить конфигурационные файлы и закомментировать несовместимые параметры
+# =============================================================================
+- name: Скопировать pg_hba.conf в новый кластер
+  ansible.builtin.copy:
+    src: "{{ pg_backup }}/{{ WORKDIR }}/pg_hba.conf"
+    dest: "{{ pg_data }}/pg_hba.conf"
+    remote_src: true
+    mode: '0600'
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Скопировать postgresql.auto.conf в новый кластер
+  ansible.builtin.copy:
+    src: "{{ pg_backup }}/{{ WORKDIR }}/postgresql.auto.conf"
+    dest: "{{ pg_data }}/postgresql.auto.conf"
+    remote_src: true
+    mode: '0600'
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Скопировать postgresql.conf в новый кластер
+  ansible.builtin.copy:
+    src: "{{ pg_backup }}/{{ WORKDIR }}/postgresql.conf"
+    dest: "{{ pg_data }}/postgresql.conf"
+    remote_src: true
+    mode: '0600'
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+# Примечание: закомментирование несовместимых параметров лучше выполнять
+# точечно через lineinfile, а не пытаться угадать все параметры.
+# Ниже — пример для типичных проблемных параметров.
+- name: Закомментировать несовместимые параметры в postgresql.conf
+  ansible.builtin.lineinfile:
+    path: "{{ pg_data }}/postgresql.conf"
+    regexp: "^{{ item }}\\s*="
+    line: "# \\g<0>  # закомментировано при major upgrade"
+    backrefs: true
+  loop:
+    - shared_preload_libraries
+    - archive_command
+    - restore_command
+  failed_when: false
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+# =============================================================================
+# 20. Выполнить pg_upgrade --check
+# =============================================================================
+- name: Создать рабочий каталог для pg_upgrade
+  ansible.builtin.file:
+    path: "/data/{{ WORKDIR }}"
+    state: directory
+    mode: '0750'
+    owner: "{{ pg_os_user }}"
+    group: "{{ pg_os_user }}"
+
+- name: Запустить pg_upgrade --check
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_new_version }}/bin/pg_upgrade
+      -b /usr/lib/postgresql/{{ pg_old_version }}/bin
+      -B /usr/lib/postgresql/{{ pg_new_version }}/bin
+      -d {{ pg_data }}_{{ pg_old_version }}
+      -D {{ pg_data }}
+      --link
+      --check
+    chdir: "/data/{{ WORKDIR }}"
+  register: pg_upgrade_check
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+  failed_when: pg_upgrade_check.rc != 0
+
+- name: Сохранить лог pg_upgrade --check
+  ansible.builtin.copy:
+    content: "{{ pg_upgrade_check.stdout }}\n{{ pg_upgrade_check.stderr }}"
+    dest: "{{ pg_backup }}/{{ WORKDIR }}/pg_upgrade.check.log"
+    mode: '0640'
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+# =============================================================================
+# 21. Выполнить pg_upgrade
+# =============================================================================
+- name: Выполнить pg_upgrade (с блоком rescue для отката)
+  block:
+    - name: Запустить pg_upgrade
+      ansible.builtin.command:
+        cmd: >-
+          /usr/lib/postgresql/{{ pg_new_version }}/bin/pg_upgrade
+          -b /usr/lib/postgresql/{{ pg_old_version }}/bin
+          -B /usr/lib/postgresql/{{ pg_new_version }}/bin
+          -d {{ pg_data }}_{{ pg_old_version }}
+          -D {{ pg_data }}
+          --link
+          -j {{ pg_parallel_jobs }}
+        chdir: "/data/{{ WORKDIR }}"
+      become: true
+      become_user: "{{ pg_os_user }}"
+      changed_when: true
+      register: pg_upgrade_result
+
+  rescue:
+    - name: ОШИБКА pg_upgrade — попытка вернуть старый кластер
+      ansible.builtin.debug:
+        msg: >
+          pg_upgrade завершился с ошибкой (rc={{ pg_upgrade_result.rc }}).
+          Выполняется попытка отката. Проверьте логи в {{ pg_backup }}/{{ WORKDIR }}.
+
+    - name: Остановить процессы новой версии, если они остались
+      ansible.builtin.command:
+        cmd: >-
+          /usr/lib/postgresql/{{ pg_new_version }}/bin/pg_ctl
+          stop -D {{ pg_data }} -m immediate -w -t 60
+      failed_when: false
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Вернуть каталог данных старой версии
+      ansible.builtin.command:
+        cmd: "mv {{ pg_data }}_{{ pg_old_version }} {{ pg_data }}"
+      args:
+        creates: "{{ pg_data }}"
+      become: true
+      become_user: root
+
+    - name: Запустить старую СУБД после отката
+      ansible.builtin.command:
+        cmd: >-
+          /usr/lib/postgresql/{{ pg_old_version }}/bin/pg_ctl
+          start -D {{ pg_data }} -w -t {{ pg_start_stop_timeout }}
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Сообщить об откате
+      ansible.builtin.fail:
+        msg: >
+          pg_upgrade не удался. Старый кластер восстановлен и запущен.
+          Необходимо проанализировать логи pg_upgrade в {{ pg_backup }}/{{ WORKDIR }}
+          и повторить попытку после устранения причин.
+
+# =============================================================================
+# 22. Исправить ссылки и перечитать systemd (после успешного pg_upgrade)
+# =============================================================================
+- name: Удалить символические ссылки pg-wrapper для старой версии
+  ansible.builtin.command:
+    cmd: "{{ item }}/bin/pg-wrapper links remove"
+  loop: "{{ ['/opt/pgpro/std-' + pg_old_version|string] if pg_use_pg_wrapper else [] }}"
+  when: pg_use_pg_wrapper | bool
+  become: true
+  become_user: root
+  changed_when: true
+
+- name: Обновить символические ссылки pg-wrapper для новой версии
+  ansible.builtin.command:
+    cmd: "{{ item }}/bin/pg-wrapper links update"
+  loop: "{{ ['/opt/pgpro/std-' + pg_new_version|string] if pg_use_pg_wrapper else [] }}"
+  when: pg_use_pg_wrapper | bool
+  become: true
+  become_user: root
+  changed_when: true
+
+- name: Перечитать systemd после смены ссылок
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+
+# =============================================================================
+# 23. Запустить новую СУБД и проверить логи
+# =============================================================================
+- name: Запустить новую СУБД
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_new_version }}/bin/pg_ctl
+      start -D {{ pg_data }} -w -t {{ pg_start_stop_timeout }} -l {{ pg_log }}/startup.log
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: true
+  register: pg_start_result
+
+- name: Сохранить результат запуска
+  ansible.builtin.copy:
+    content: "{{ pg_start_result.stdout }}\n{{ pg_start_result.stderr }}"
+    dest: "{{ pg_backup }}/{{ WORKDIR }}/pg_ctl.start.log"
+    mode: '0640'
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Проверить, что новая СУБД отвечает
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_new_version }}/bin/pg_isready -p {{ pg_port }}
+  register: pg_isready
+  retries: 10
+  delay: 3
+  until: pg_isready.rc == 0
+  changed_when: false
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+# =============================================================================
+# 24. Обновить расширения во всех базах
+# =============================================================================
+- name: Обновить расширения во всех базах данных
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export LC_ALL=C
+    PSQL="/usr/lib/postgresql/{{ pg_new_version }}/bin/psql -p {{ pg_port }} -U postgres -Aqt"
+    LOG="{{ pg_backup }}/{{ WORKDIR }}/extensions.log"
+    : > "$LOG"
+    echo "$(date '+%Y%m%dT%H%M%S') UPDATE EXTENSIONS : STARTED" >> "$LOG"
+
+    for DB in $($PSQL -c "SELECT datname FROM pg_database WHERE datname NOT IN ('template0','template1') ORDER BY datname"); do
+      echo "Updating extensions in DATABASE $DB: STARTED" >> "$LOG"
+      for EXT in $($PSQL -d "$DB" -c "SELECT extname FROM pg_extension ORDER BY extname"); do
+        echo "Updating extension $EXT: STARTED" >> "$LOG"
+        case "$EXT" in
+          pg_repack|pg_stat_statements)
+            $PSQL -d "$DB" -c "DROP EXTENSION \"$EXT\" CASCADE;" >> "$LOG" 2>&1 || true
+            ;;
+          *)
+            $PSQL -d "$DB" -c "ALTER EXTENSION \"$EXT\" UPDATE;" >> "$LOG" 2>&1 || true
+            ;;
+        esac
+        echo "Updating extension $EXT: FINISHED" >> "$LOG"
+      done
+      echo "Updating extensions in DATABASE $DB: FINISHED" >> "$LOG"
+    done
+
+    echo "$(date '+%Y%m%dT%H%M%S') UPDATE EXTENSIONS : FINISHED" >> "$LOG"
+    grep -E "ERROR|ОШИБКА" "$LOG" || true
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+  failed_when: false
+
+- name: Проверить лог обновления расширений на ошибки
+  ansible.builtin.shell: |
+    ! grep -qE "ERROR|ОШИБКА" {{ pg_backup }}/{{ WORKDIR }}/extensions.log
+  changed_when: false
+  failed_when: false
+  register: pg_ext_check
+
+- name: Предупредить об ошибках в расширениях (не прерывать роль)
+  ansible.builtin.debug:
+    msg: >
+      В логе обновления расширений найдены ошибки.
+      Проверьте {{ pg_backup }}/{{ WORKDIR }}/extensions.log.
+      Некоторые расширения (например, pg_repack, pg_stat_statements) были удалены
+      и должны быть переустановлены вручную после проверки.
+  when: pg_ext_check.rc != 0
+
+# =============================================================================
+# 25. Перестроить индексы
+# =============================================================================
+- name: Перестроить индексы (reindexdb)
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo "$(date '+%Y%m%dT%H%M%S') REINDEX STARTED"  >  {{ pg_backup }}/{{ WORKDIR }}/reindex.log
+    /usr/lib/postgresql/{{ pg_new_version }}/bin/reindexdb \
+      --all \
+      --jobs={{ pg_parallel_jobs }} \
+      --verbose \
+      >> {{ pg_backup }}/{{ WORKDIR }}/reindex.log 2>&1
+    echo "$(date '+%Y%m%dT%H%M%S') REINDEX FINISHED" >> {{ pg_backup }}/{{ WORKDIR }}/reindex.log
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: true
+  async: "{{ pg_upgrade_timeout }}"
+  poll: 10
+
+# =============================================================================
+# 26. Выполнить ANALYZE
+# =============================================================================
+- name: Выполнить ANALYZE (vacuumdb)
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_new_version }}/bin/vacuumdb
+      --all
+      --jobs={{ pg_parallel_jobs }}
+      --analyze-in-stages
+  become: true
+  become_user: "{{ pg_os_user }}"
+  changed_when: true
+  async: "{{ pg_upgrade_timeout }}"
+  poll: 10
+
+# =============================================================================
+# 27. (Опционально) Удалить пакеты старой версии и старый каталог данных
+# =============================================================================
+# Эти шаги вынесены в отдельные задачи с тегом cleanup,
+# чтобы их можно было пропустить при необходимости.
+- name: Удалить старый каталог данных (после успешной проверки)
+  ansible.builtin.file:
+    path: "{{ pg_data }}_{{ pg_old_version }}"
+    state: absent
+  become: true
+  become_user: root
+  tags: cleanup
+
+- name: Удалить пакеты старой версии PostgreSQL
+  ansible.builtin.apt:
+    name:
+      - "postgresql-{{ pg_old_version }}"
+      - "postgresql-client-{{ pg_old_version }}"
+      - "postgresql-contrib-{{ pg_old_version }}"
+    state: absent
+    purge: true
+  become: true
+  tags: cleanup
