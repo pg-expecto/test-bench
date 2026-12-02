@@ -73,7 +73,7 @@
     : > "$LOG"
     echo "$(date '+%Y%m%dT%H%M%S') ALTER COLLATION : STARTED" >> "$LOG"
 
-for DB in $($PSQL -c "SELECT datname FROM pg_database ORDER BY datname"); do
+  for DB in $($PSQL -c "SELECT datname FROM pg_database ORDER BY datname"); do
   COLLATE="$($PSQL -d postgres -Atc "SELECT datcollate FROM pg_database WHERE datname = '$DB'")"
   case "$COLLATE" in
     C|POSIX)
