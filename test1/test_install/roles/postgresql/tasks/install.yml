@@ -35,6 +35,17 @@
     mode: "0644"
   become: true
 
+# FIX: каталог /etc/postgresql-common/createconf.d на чистом хосте ещё не
+# существует (появится вместе с postgresql-common при установке пакетов ниже),
+# а модуль copy не создаёт родительские каталоги.
+- name: Создание каталога для запрета автосоздания кластера
+  ansible.builtin.file:
+    path: /etc/postgresql-common/createconf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: Запрет автосоздания кластера при установке пакета
   ansible.builtin.copy:
     dest: /etc/postgresql-common/createconf.d/main.conf
@@ -42,14 +53,9 @@
     mode: "0644"
   become: true
 
-- name: Установка пакета pg_wait_sampling из PGDG
-  ansible.builtin.apt:
-    name: "postgresql-{{ pg_version }}-pg-wait-sampling"
-    state: present
-    update_cache: true
-
-# FIX: pg_extra_packages (contrib, pg-wait-sampling, zip, sysstat, procps)
-# ставятся одним вызовом вместе с сервером — PGDG уже подключён выше.
+# FIX: pg_wait_sampling ставится вместе с остальными пакетами одним вызовом.
+# Отдельной задачи больше нет — пакет уже в pg_extra_packages, а дублирующий
+# вызов apt не имел become и падал бы с permission denied.
 - name: Установка пакетов PostgreSQL и доп. пакетов
   ansible.builtin.apt:
     name: "{{ pg_packages + pg_extra_packages }}"
