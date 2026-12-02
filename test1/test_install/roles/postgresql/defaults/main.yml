@@ -1,16 +1,20 @@
-# defaults/main.yml
 ---
 # Версия по умолчанию; фактическое значение приходит из vars_prompt / AWX survey
 pg_version: "17"
 
+# Библиотеки, загружаемые при старте сервера, и расширения для CREATE EXTENSION.
+# Порядок важен: pg_stat_statements должен стоять первым, иначе он перепишет
+# queryid у utility-запросов, которые перехватит pg_wait_sampling.
 pg_shared_preload_libraries: "pg_stat_statements, pg_wait_sampling"
 pg_extensions:
   - pg_stat_statements
   - pg_wait_sampling
 
-# Системные пакеты
+# Системные пакеты. Оба postgres-пакета привязаны к pg_version явно:
+# метапакет postgresql-contrib без версии может поставить contrib
+# не той мажорной версии при подключённом PGDG.
 pg_extra_packages:
-  - postgresql-contrib
+  - postgresql-contrib-{{ pg_version }}
   - postgresql-{{ pg_version }}-pg-wait-sampling
   - zip
   - sysstat      # даёт iostat
@@ -66,10 +70,12 @@ pg_base_conf_params:
   - { key: data_directory,   value: "{{ pg_data_dir }}" }
 
 # Параметры postgresql.conf для донастройки (значения без кавычек).
+# shared_preload_libraries задан единственный раз — ссылкой на переменную
+# выше; единственный источник истины, дублей в других файлах роли нет.
 # log_directory и logging_collector задаются ТОЛЬКО здесь — скрипт
 # tune_after_install.sh их не дублирует.
 pg_conf_params:
-  shared_preload_libraries: "pg_stat_statements, pg_wait_sampling"
+  shared_preload_libraries: "{{ pg_shared_preload_libraries }}"
   log_checkpoints: "on"
   log_autovacuum_min_duration: "0"
   log_temp_files: "0"
