@@ -16,13 +16,12 @@
   when: not pg_cluster_conf.stat.exists
   become: true
 
-- name: Установка shared_preload_libraries
-  community.postgresql.postgresql_set:
-    login_unix_socket: /var/run/postgresql
-    name: shared_preload_libraries
-    value: "{{ pg_shared_preload_libraries }}"
-  notify: restart postgresql
-
+# FIX: задача postgresql_set для shared_preload_libraries удалена.
+# Причины: (1) она стояла до запуска кластера и падала бы на чистом хосте —
+# ALTER SYSTEM требует работающего сервера; (2) без become/become_user
+# подключение через сокет шло от root и не проходило peer-аутентификацию;
+# (3) тот же параметр задаётся через pg_conf_params ниже — два механизма
+# для одного параметра гарантированно расходятся при правках.
 
 # FIX: объединённый loop — базовые параметры роли + pg_conf_params из
 # defaults/main.yml (там же preload-библиотеки и параметры логирования).
@@ -48,14 +47,16 @@
     enabled: true
   become: true
 
-  # configure.yml (в конец) или отдельный extensions.yml
+# Хендлер restart postgresql обязан выполниться ДО CREATE EXTENSION:
+# обе библиотеки из shared_preload_libraries подгружаются только при старте
+# сервера, без рестарта CREATE EXTENSION упадёт с "could not load library".
 - name: Применение хендлеров до создания расширений
   ansible.builtin.meta: flush_handlers
 
 - name: Создание расширений в базе postgres
   community.postgresql.postgresql_query:
+    login_unix_socket: /var/run/postgresql
     query: "CREATE EXTENSION IF NOT EXISTS {{ item }};"
   become: true
   become_user: postgres
   loop: "{{ pg_extensions }}"
-
