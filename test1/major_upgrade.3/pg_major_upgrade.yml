@@ -9,7 +9,7 @@
 #   test1/major_upgrade.3/pg_major_upgrade.yml
 # =============================================================================
 - name: Major upgrade PostgreSQL {{ pg_old_version }} -> {{ pg_new_version }}
-  hosts: pg_servers
+  hosts: psql_nodes
   become: true
   serial: 1
 
