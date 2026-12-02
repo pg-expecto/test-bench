@@ -1,3 +1,4 @@
+---
 # ─── Каталоги PostgreSQL: обычные папки на корневой ФС ───
 # /data, /wal, /log, /backup в тестовом стенде не являются отдельными
 # точками монтирования — это каталоги на файловой системе /.
@@ -9,6 +10,19 @@
     filter:
       - ansible_mounts
   when: ansible_mounts is not defined
+
+- name: Проверка корректности листовых каталогов
+  ansible.builtin.assert:
+    that:
+      - pg_data_dir is match('^/data/.+')
+      - pg_wal_dir is match('^/wal/.+')
+      - pg_log_dir is match('^/log/.+')
+      - pg_backup_dir is match('^/backup/.+')
+    fail_msg: >-
+      Листовые каталоги (pg_data_dir, pg_wal_dir, pg_log_dir, pg_backup_dir)
+      должны лежать внутри родительских /data, /wal, /log, /backup соответственно,
+      иначе конфликтуют с задачей создания родительских каталогов (root:root 0755).
+    quiet: true
 
 - name: Создание учетной записи владельца сервиса
   ansible.builtin.user:
