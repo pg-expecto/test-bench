@@ -33,12 +33,17 @@
         fail_msg: >
           Роль рассчитана на Debian/Ubuntu (apt, pg_dropcluster).
 
-    - name: Убедиться, что запуск не из-под root без become
+    - name: Убедиться, что есть права на переключение пользователя
       ansible.builtin.assert:
-        that: ansible_user_id != 'root' or ansible_become_user is defined
+        that: >
+          ansible_user_id != 'root'
+          or (become | default(false) | bool)
+          or ansible_become_user is defined
         fail_msg: >
           Роль переключается на пользователя {{ pg_os_user }} через become_user.
-          Запускайте плейбук с правами sudo (become: true).
+          Запускайте плейбук от обычного пользователя с sudo (become: true)
+          либо подключайтесь под root.
+
 
     - name: Зафиксировать время начала апгрейда
       ansible.builtin.set_fact:
