@@ -1,0 +1,58 @@
+---
+# =============================================================================
+# Playbook: Major upgrade PostgreSQL 17 -> 18 (роль pg_major_upgrade)
+# Запуск:
+#   ansible-playbook playbooks/pg_major_upgrade.yml --syntax-check
+#   ansible-playbook playbooks/pg_major_upgrade.yml --check --diff
+#   ansible-playbook playbooks/pg_major_upgrade.yml
+#   ansible-playbook playbooks/pg_major_upgrade.yml --tags cleanup
+# В AWX: Project = этот zip/repo, Job Template -> Playbook =
+#   test1/major_upgrade.2/playbooks/pg_major_upgrade.yml
+# =============================================================================
+- name: Major upgrade PostgreSQL {{ pg_old_version }} -> {{ pg_new_version }}
+  hosts: pg_servers
+  become: true
+  serial: 1
+
+  vars:
+    pg_old_version: 17
+    pg_new_version: 18
+    pg_data: /data/pg_data
+    pg_wal: /wal/pg_wal
+    pg_log: /log/pg_log
+    pg_backup: /backup/pg_backup
+    pg_use_pg_wrapper: false
+    pg_run_reindex: false
+
+  pre_tasks:
+    - name: Проверить доступность хоста и собрать факты
+      ansible.builtin.setup:
+
+    - name: Проверить, что целевой хост — Debian/Ubuntu
+      ansible.builtin.assert:
+        that: ansible_facts['os_family'] == 'Debian'
+        fail_msg: >
+          Роль рассчитана на Debian/Ubuntu (apt, pg_dropcluster).
+
+    - name: Убедиться, что запуск не из-под root без become
+      ansible.builtin.assert:
+        that: ansible_user_id != 'root' or ansible_become_user is defined
+        fail_msg: >
+          Роль переключается на пользователя {{ pg_os_user }} через become_user.
+          Запускайте плейбук с правами sudo (become: true).
+
+    - name: Зафиксировать время начала апгрейда
+      ansible.builtin.set_fact:
+        pg_upgrade_started_at: "{{ ansible_date_time.iso8601 }}"
+
+  roles:
+    - role: pg_major_upgrade
+      tags: [always]
+
+  post_tasks:
+    - name: Итоговая сводка
+      ansible.builtin.debug:
+        msg:
+          - "Апгрейд завершён. Начало: {{ pg_upgrade_started_at }}, окончание: {{ ansible_date_time.iso8601 }}."
+          - "Бэкапы и логи: {{ pg_backup }}/{{ WORKDIR }}"
+          - "Очистку старых данных запускайте отдельно: --tags cleanup."
