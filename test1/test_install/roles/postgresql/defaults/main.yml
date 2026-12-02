@@ -16,11 +16,13 @@ pg_packages:
   - "postgresql-client-{{ pg_version }}"
   - python3-psycopg2
 
-# Пути хранения (по требованиям задания)
+# Пути хранения (по требованиям задания).
+# Все листовые каталоги лежат ВНУТРИ родительских (/data, /wal, /log, /backup),
+# которые роль создаёт отдельно от root:root — не задавайте здесь самих родителей.
 pg_data_dir: /data/pg_data
 pg_wal_dir: /wal/pg_wal
 pg_log_dir: /log/pg_log
-pg_backup_dir: /backup
+pg_backup_dir: /backup/pg_backup
 pg_config_dir: "/etc/postgresql/{{ pg_version }}/main"
 
 # Учетная запись владельца сервиса
@@ -67,12 +69,9 @@ pg_conf_params:
   log_temp_files: "0"
   track_io_timing: "on"
   logging_collector: "on"
-  log_directory: "/log/pg_log"
+  log_directory: "{{ pg_log_dir }}"
   log_destination: "stderr"
   log_rotation_size: "0"
   log_rotation_age: "1d"
   log_line_prefix: "%m| %d| %a| %u| %h| %p| %e| "
   log_truncate_on_rotation: "on"
-
-# Путь к keyring-файлу ключа репозитория PGDG
-
