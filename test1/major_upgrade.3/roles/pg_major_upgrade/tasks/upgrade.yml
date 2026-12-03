@@ -360,6 +360,32 @@
           задайте соответствие в переменной pg_ext_package_map
           ({имя_библиотеки: имя_пакета}) и повторите запуск роли.
 
+    # ============ 16b. Возврат shared_preload_libraries в новый конфиг =======
+    # ДОБАВЛЕНО (дефект 12): параметр не является несовместимым — библиотеки
+    # доустанавливаются секцией 16a, а сам параметр обязателен: без него
+    # pg_wait_sampling и pg_stat_statements не загружаются в новом кластере.
+    - name: Прочитать shared_preload_libraries из сохранённого конфига
+      ansible.builtin.command:
+        cmd: >-
+          grep -E '^[[:space:]]*shared_preload_libraries[[:space:]]*='
+          {{ pg_backup }}/{{ WORKDIR }}/postgresql.conf
+      register: pg_spl_backup_line
+      failed_when: false
+      changed_when: false
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Вернуть shared_preload_libraries в конфиг нового кластера
+      ansible.builtin.lineinfile:
+        path: "{{ pg_data }}/postgresql.conf"
+        regexp: '^[#[:space:]]*shared_preload_libraries[[:space:]]*=.*$'
+        line: "{{ pg_spl_backup_line.stdout_lines[0] | default('') | trim }}"
+        state: present
+      when: pg_spl_backup_line.stdout_lines | length > 0
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+
     # ================ 17. Рабочий каталог pg_upgrade =========================
     # ИСПРАВЛЕНО (дефект 3): /data принадлежит root (drwxr-xr-x), поэтому
     # создание каталога от postgres упало бы с Permission denied. Каталог
