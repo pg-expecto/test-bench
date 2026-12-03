@@ -21,13 +21,43 @@
 #   6) Каталог данных {{ pg_data }} создаётся от root с владельцем postgres
 #      перед initdb: после переименования старого кластера путь не существует,
 #      а initdb от postgres не может создать его внутри /data (владелец root).
-#   7) Откат знает про /data/pg_data_{{ pg_old_version }} — имя, которое
+#   7) Откат знает про {{ pg_data }}_{{ pg_old_version }} — имя, которое
 #      создаёт задача «Переименовать каталог данных старой версии» внутри
 #      блока (старый old_pg_data_17 к моменту сбоя уже израсходован), а также
 #      про частично инициализированный новый кластер без PG_VERSION.
+#
+# Исправления после разбора сбоя job 600 (pg_upgrade: version 17 != 18):
+#   8) Перед критическим участком добавлена явная проверка на остатки
+#      незавершённого апгрейда ({{ pg_data }}_{{ pg_old_version }}); из задач
+#      mv/initdb удалены args: creates — они молча пропускали задачи, если
+#      целевой путь уже существовал, что маскировало остатки прошлого прогона
+#      (initdb пропустился, pg_upgrade сравнивал 17 с 17).
+#   9) Тест `is exists` в Ansible вычисляется на управляющем узле, поэтому
+#      условия when для конфигов всегда давали false. Наличие файлов бэкапа
+#      теперь проверяется модулем stat на целевом хосте; pg_ident.conf,
+#      сохраняемый backup.yml, восстановлен в список переносимых конфигов.
 # =============================================================================
 - name: Major upgrade — критический участок с откатом
   block:
+    # ИСПРАВЛЕНО (дефект 8): остаток незавершённого апгрейда (job 587 оставил
+    # /data/pg_data_17) раньше молча пропускал mv и initdb через creates:,
+    # из-за чего pg_upgrade --check сравнивал кластер 17 сам с собой.
+    - name: Проверить отсутствие остатков незавершённого апгрейда
+      ansible.builtin.stat:
+        path: "{{ pg_data }}_{{ pg_old_version }}"
+      register: renamed_leftover
+
+    - name: Остановиться при остатках незавершённого апгрейда
+      ansible.builtin.assert:
+        that: not renamed_leftover.stat.exists
+        fail_msg: >
+          Существует {{ pg_data }}_{{ pg_old_version }} — след незавершённого
+          апгрейда или некорректного восстановления. Дальнейшие шаги
+          (переименование, initdb) выполнялись бы в неверном состоянии.
+          Сверьте каталог через pg_controldata с действующим кластером
+          и уберите его (архивируйте в {{ pg_backup }});
+          после этого повторите запуск роли.
+
     # ================== 13. Подготовка WAL к переносу ========================
     - name: Проверить тип pg_wal в каталоге данных
       ansible.builtin.stat:
@@ -55,25 +85,11 @@
 
     # ИСПРАВЛЕНО (дефект 1): задача выполняется от root. Целевой каталог
     # /data/pg_data принадлежит postgres, но исходный /wal принадлежит root,
-    # поэтому mv от postgres падал с Permission denied.
-    - name: Убедиться, что нет остатков незавершённого апгрейда (pg_data_{{ pg_old_version }})
-      ansible.builtin.stat:
-        path: "{{ pg_data }}_{{ pg_old_version }}"
-      register: renamed_leftover
-
-    - name: Остановиться при остатках прошлого запуска
-      ansible.builtin.assert:
-        that: not renamed_leftover.stat.exists
-        fail_msg: >
-          Существует {{ pg_data }}_{{ pg_old_version }} — след незавершённого
-          апгрейда. Переименование и initdb были бы пропущены молча (создаёт
-          риск сравнения 17→17 в pg_upgrade). Уберите каталог и повторите.
-
+    # поэтому mv от postgres падал с Permission denied. args: creates удалён
+    # (дефект 8) — при наличии остатка задача отрабатывает громко.
     - name: Переместить WAL-каталог внутрь каталога данных
       ansible.builtin.command:
         cmd: "mv {{ pg_wal }} {{ pg_data }}/pg_wal"
-      args:
-        creates: "{{ pg_data }}/pg_wal"
       become: true
       become_user: root
 
@@ -95,8 +111,6 @@
     - name: Переименовать каталог данных старой версии
       ansible.builtin.command:
         cmd: "mv {{ pg_data }} {{ pg_data }}_{{ pg_old_version }}"
-      args:
-        creates: "{{ pg_data }}_{{ pg_old_version }}"
       become: true
       become_user: root
 
@@ -117,16 +131,56 @@
       become_user: root
 
     # ============ 14. Перенос учётных данных и initdb нового кластера ========
+    # ИСПРАВЛЕНО после job 600 (дефект 9): тест `is exists` вычисляется на
+    # управляющем узле, поэтому все условия when всегда давали false.
+    # Наличие файлов проверяется модулем stat на целевом хосте.
+    - name: Проверить наличие сохранённого .pgpass в бэкапе
+      ansible.builtin.stat:
+        path: "{{ pg_backup }}/{{ WORKDIR }}/.pgpass_{{ pg_os_user }}"
+      register: backup_pgpass
+      become: true
+      become_user: "{{ pg_os_user }}"
+
     - name: Восстановить .pgpass для пользователя {{ pg_os_user }}
       ansible.builtin.copy:
         src: "{{ pg_backup }}/{{ WORKDIR }}/.pgpass_{{ pg_os_user }}"
         dest: "~{{ pg_os_user }}/.pgpass"
         remote_src: true
         mode: '0600'
-      when: (pg_backup + '/' + WORKDIR + '/.pgpass_' + pg_os_user) is exists
+      when: backup_pgpass.stat.exists
       become: true
       become_user: "{{ pg_os_user }}"
 
+    - name: Проверить наличие сохранённого pg_hba.conf в бэкапе
+      ansible.builtin.stat:
+        path: "{{ pg_backup }}/{{ WORKDIR }}/pg_hba.conf"
+      register: backup_pg_hba
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Проверить наличие сохранённого pg_ident.conf в бэкапе
+      ansible.builtin.stat:
+        path: "{{ pg_backup }}/{{ WORKDIR }}/pg_ident.conf"
+      register: backup_pg_ident
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Проверить наличие сохранённого postgresql.conf в бэкапе
+      ansible.builtin.stat:
+        path: "{{ pg_backup }}/{{ WORKDIR }}/postgresql.conf"
+      register: backup_postgresql_conf
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Проверить наличие сохранённого postgresql.auto.conf в бэкапе
+      ansible.builtin.stat:
+        path: "{{ pg_backup }}/{{ WORKDIR }}/postgresql.auto.conf"
+      register: backup_postgresql_auto_conf
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    # ИСПРАВЛЕНО (дефект 8): args: creates удалён — при существующем PG_VERSION
+    # (остаток прошлого прогона) initdb молча пропускался.
     - name: Инициализировать новый кластер PostgreSQL {{ pg_new_version }}
       ansible.builtin.command:
         cmd: >-
@@ -140,8 +194,6 @@
           {{ pg_initdb_extra_opts }}
       become: true
       become_user: "{{ pg_os_user }}"
-      args:
-        creates: "{{ pg_data }}/PG_VERSION"
 
     # ================= 15. Перенос конфигурации в новый кластер ==============
     - name: Скопировать pg_hba.conf в новый кластер
@@ -150,7 +202,20 @@
         dest: "{{ pg_data }}/pg_hba.conf"
         remote_src: true
         mode: '0600'
-      when: (pg_backup + '/' + WORKDIR + '/pg_hba.conf') is exists
+      when: backup_pg_hba.stat.exists
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    # ДОБАВЛЕНО после job 600: backup.yml сохраняет pg_ident.conf, а роль
+    # раньше его не восстанавливала — новый кластер оставался с дефолтным
+    # пустым файлом.
+    - name: Скопировать pg_ident.conf в новый кластер
+      ansible.builtin.copy:
+        src: "{{ pg_backup }}/{{ WORKDIR }}/pg_ident.conf"
+        dest: "{{ pg_data }}/pg_ident.conf"
+        remote_src: true
+        mode: '0600'
+      when: backup_pg_ident.stat.exists
       become: true
       become_user: "{{ pg_os_user }}"
 
@@ -160,7 +225,7 @@
         dest: "{{ pg_data }}/postgresql.conf"
         remote_src: true
         mode: '0600'
-      when: (pg_backup + '/' + WORKDIR + '/postgresql.conf') is exists
+      when: backup_postgresql_conf.stat.exists
       become: true
       become_user: "{{ pg_os_user }}"
 
@@ -170,7 +235,7 @@
         dest: "{{ pg_data }}/postgresql.auto.conf"
         remote_src: true
         mode: '0600'
-      when: (pg_backup + '/' + WORKDIR + '/postgresql.auto.conf') is exists
+      when: backup_postgresql_auto_conf.stat.exists
       become: true
       become_user: "{{ pg_os_user }}"
 
@@ -183,7 +248,7 @@
         backrefs: true
       loop: "{{ pg_conf_params_to_comment }}"
       failed_when: false
-      when: (pg_backup + '/' + WORKDIR + '/postgresql.conf') is exists
+      when: backup_postgresql_conf.stat.exists
       become: true
       become_user: "{{ pg_os_user }}"
 
@@ -195,7 +260,7 @@
         backrefs: true
       loop: "{{ pg_conf_params_to_comment }}"
       failed_when: false
-      when: (pg_backup + '/' + WORKDIR + '/postgresql.auto.conf') is exists
+      when: backup_postgresql_auto_conf.stat.exists
       become: true
       become_user: "{{ pg_os_user }}"
 
