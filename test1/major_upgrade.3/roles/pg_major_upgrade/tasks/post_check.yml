@@ -1,0 +1,101 @@
+---
+# =============================================================================
+# post_check.yml — секция 19: пост-проверка кластера после успешного major
+# upgrade. ДОБАВЛЕНО после job 653 (дефект 17): критический участок
+# (upgrade.yml) может пройти успешно, а кластер остаться с проблемами,
+# которые проявляются только постфактум (дефект 12: пустой
+# shared_preload_libraries; дефект 15: остатки pg_data_17; дефект 14:
+# постмастер вне systemd). Роль обязана сама прогонять пост-проверку и
+# показывать её результат в логе job AWX, а не надеяться на ручной запуск.
+#
+# Состав:
+#   1) Скрипт копируется на хост из files/ роли (roles/pg_major_upgrade/files/
+#      post_upgrade_check.sh) — изменения в скрипте попадают в роль как
+#      обычное изменение кода.
+#   2) Ожидание ответа новой СУБД: секция 19 должна выполняться ПОСЛЕ задач
+#      запуска новой СУБД (включите файл после них в tasks/main.yml).
+#   3) Запуск скрипта со значениями переменных роли (PGDATA, PGWAL, PGLOG,
+#      BACKUP, NEW_BINDIR и т.д.) — дефолты скрипта переопределяются
+#      окружением задачи, жёстких путей в задаче нет.
+#   4) Результат сохраняется в /tmp/post_upgrade_check.txt.
+#   5) Полный вывод печатается в лог job (виден в AWX), сводка ИТОГО/СТАТУС
+#      дублируется отдельным сообщением.
+#   6) Если скрипт вернул rc != 0 (есть FAIL), job останавливается с
+#      подробным сообщением. Поведение переключается переменной
+#      pg_post_check_fatal (по умолчанию true — громкий отказ, как и
+#      повсюду в этой роли).
+#
+# Если сам скрипт не смог выполниться (не найден, не запустился) — это
+# отдельный сбой задачи: job падает штатно, апгрейд при этом уже завершён.
+# =============================================================================
+- name: Пост-проверка кластера после major upgrade
+  block:
+    - name: Установить скрипт пост-проверки на целевой хост
+      ansible.builtin.copy:
+        src: post_upgrade_check.sh
+        dest: /tmp/post_upgrade_check.sh
+        mode: '0750'
+      become: true
+
+    - name: Убедиться, что новая СУБД отвечает
+      ansible.builtin.command:
+        cmd: "{{ pg_new_bindir }}/pg_isready -p {{ pg_port }}"
+      register: pg_new_isready_post
+      retries: 10
+      delay: 3
+      until: pg_new_isready_post.rc == 0
+      changed_when: false
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Выполнить пост-проверку
+      ansible.builtin.command:
+        cmd: bash /tmp/post_upgrade_check.sh
+      environment:
+        PG_PORT: "{{ pg_port }}"
+        UNIT: "{{ pg_new_unit | default('postgresql-' ~ pg_new_version ~ '-custom.service') }}"
+        PGDATA: "{{ pg_data }}"
+        PGWAL: "{{ pg_wal }}"
+        PGLOG: "{{ pg_log }}"
+        BACKUP: "{{ pg_backup }}/{{ WORKDIR }}"
+        NEW_BINDIR: "{{ pg_new_bindir }}"
+        OLD_VERSION: "{{ pg_old_version }}"
+      register: pg_post_check
+      failed_when: false
+      changed_when: true
+      become: true
+
+    - name: Сохранить результат пост-проверки в /tmp/post_upgrade_check.txt
+      ansible.builtin.copy:
+        content: "{{ pg_post_check.stdout }}\n{{ pg_post_check.stderr }}"
+        dest: /tmp/post_upgrade_check.txt
+        mode: '0644'
+      become: true
+
+    - name: Показать полный отчёт пост-проверки в логе job (AWX)
+      ansible.builtin.debug:
+        msg: "{{ pg_post_check.stdout_lines + pg_post_check.stderr_lines }}"
+
+    - name: Извлечь сводку пост-проверки
+      ansible.builtin.set_fact:
+        pg_post_check_summary: >-
+          {{ pg_post_check.stdout_lines
+             | select('search', 'ИТОГО:') | list
+             | first | default('сводка не найдена') }}
+
+    - name: Показать сводку пост-проверки
+      ansible.builtin.debug:
+        msg: >-
+          ПОСТ-ПРОВЕРКА: {{ pg_post_check_summary | trim }}.
+          Полный отчёт: /tmp/post_upgrade_check.txt
+
+    - name: Остановить job, если пост-проверка выявила критичные проблемы
+      ansible.builtin.fail:
+        msg: >
+          ПОСТ-ПРОВЕРКА ВЫЯВИЛА ПРОБЛЕМЫ ({{ pg_post_check_summary | trim }}).
+          Апгрейд завершён, но кластер требует разбора: см. FAIL-строки
+          в /tmp/post_upgrade_check.txt. Чтобы пост-проверка не останавливала
+          job, задайте переменную pg_post_check_fatal=false.
+      when:
+        - pg_post_check_fatal | default(true) | bool
+        - pg_post_check.rc != 0
