@@ -36,6 +36,12 @@
 #      условия when для конфигов всегда давали false. Наличие файлов бэкапа
 #      теперь проверяется модулем stat на целевом хосте; pg_ident.conf,
 #      сохраняемый backup.yml, восстановлен в список переносимых конфигов.
+#
+# Исправления после разбора сбоя job 613 (pg_upgrade: missing library):
+#  10) Добавлена секция 16a: доустановка сторонних расширений старой версии
+#      в новую — сравнение составов libdir, установка недостающих пакетов
+#      (схема postgresql-<версия>-<имя>, для исключений — pg_ext_package_map)
+#      и проверка наличия .so до запуска pg_upgrade --check.
 # =============================================================================
 - name: Major upgrade — критический участок с откатом
   block:
@@ -263,6 +269,86 @@
       when: backup_postgresql_auto_conf.stat.exists
       become: true
       become_user: "{{ pg_os_user }}"
+
+    # =========== 16a. Доустановка сторонних расширений старой версии =========
+    # ДОБАВЛЕНО после job 613: pg_upgrade --check упал на
+    # "$libdir/pg_wait_sampling" — сторонние расширения ставятся по мажорным
+    # версиям отдельно, и библиотеки из 17/lib не видны установке 18.
+    # Секция сравнивает состав библиотек старого и нового libdir, находит
+    # сторонние (третьи по отношению к пакетам PostgreSQL), доустанавливает
+    # их пакетами и проверяет результат до запуска pg_upgrade --check.
+    # Ядро и contrib (pg_stat_statements, plpgsql и т.п.) входят в основной
+    # пакет, поэтому в diff не попадают. Для библиотек, чьё имя пакета не
+    # совпадает со схемой postgresql-<версия>-<имя>, соответствие задаётся
+    # переменной pg_ext_package_map; pg_ext_lib_skip — список исключений.
+    - name: Получить список библиотек старой версии PostgreSQL
+      ansible.builtin.find:
+        paths: "{{ pg_old_bindir }}/../lib"
+        patterns: '*.so'
+      register: pg_old_libs
+      become: true
+
+    - name: Получить список библиотек новой версии PostgreSQL
+      ansible.builtin.find:
+        paths: "{{ pg_new_bindir }}/../lib"
+        patterns: '*.so'
+      register: pg_new_libs
+      become: true
+
+    - name: Вычислить библиотеки старой версии, отсутствующие в новой
+      ansible.builtin.set_fact:
+        pg_missing_libs: >-
+          {{ (pg_old_libs.files | map(attribute='path') | map('basename')
+              | map('regex_replace', '\\.so$', '')
+              | difference(pg_new_libs.files | map(attribute='path') | map('basename')
+                  | map('regex_replace', '\\.so$', ''))
+              | difference(pg_ext_lib_skip | default([]))
+              | list) | sort }}
+
+    - name: Показать библиотеки, требующие установки для новой версии
+      ansible.builtin.debug:
+        msg: >-
+          {%- if pg_missing_libs | length > 0 -%}
+          Библиотеки отсутствуют в PostgreSQL {{ pg_new_version }}: {{ pg_missing_libs | join(', ') }}
+          {%- else -%}
+          Все библиотеки старой версии доступны в новой — доустановка не требуется
+          {%- endif -%}
+
+    - name: Обновить кеш apt перед установкой расширений
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+      when: pg_missing_libs | length > 0
+      become: true
+
+    - name: Установить пакеты недостающих расширений для PostgreSQL {{ pg_new_version }}
+      vars:
+        pkg_name: >-
+          {{ (pg_ext_package_map | default({}))[item] | default('postgresql-'
+          ~ pg_new_version ~ '-' ~ (item | replace('_', '-'))) }}
+      ansible.builtin.apt:
+        name: "{{ pkg_name }}"
+        state: present
+      loop: "{{ pg_missing_libs }}"
+      become: true
+
+    - name: Проверить установку библиотек в новой версии
+      ansible.builtin.stat:
+        path: "{{ pg_new_bindir }}/../lib/{{ item }}.so"
+      loop: "{{ pg_missing_libs }}"
+      register: pg_new_lib_checks
+      become: true
+
+    - name: Убедиться, что все сторонние библиотеки установлены
+      ansible.builtin.assert:
+        that: >-
+          pg_new_lib_checks.results | selectattr('stat', 'defined')
+          | selectattr('stat.exists', 'equalto', false) | list | length == 0
+        fail_msg: >-
+          Пакет установлен, но библиотека не появилась в {{ pg_new_bindir }}/../lib.
+          Если имя пакета не совпадает со схемой postgresql-{{ pg_new_version }}-<имя>,
+          задайте соответствие в переменной pg_ext_package_map
+          ({имя_библиотеки: имя_пакета}) и повторите запуск роли.
 
     # ================ 17. Рабочий каталог pg_upgrade =========================
     # ИСПРАВЛЕНО (дефект 3): /data принадлежит root (drwxr-xr-x), поэтому
