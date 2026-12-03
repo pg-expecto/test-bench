@@ -44,6 +44,9 @@
 - name: Обновление расширений
   ansible.builtin.import_tasks: extensions.yml
 
+- name: Пост-проверка кластера после major upgrade
+  ansible.builtin.include_tasks: post_check.yml
+
 - name: Reindex и analyze (пост-апгрейд)
   ansible.builtin.import_tasks: maintenance.yml
 
