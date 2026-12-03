@@ -53,3 +53,14 @@
   ansible.builtin.systemd:
     daemon_reload: true
   become: true
+
+# ИСПРАВЛЕНО (дефект 15): постмастер запускается под управлением systemd.
+# Раньше задача стартовала кластер через pg_ctl: постмастер жил вне
+# systemd, юнит оставался inactive (job 666, FAIL пост-проверки).
+- name: Запустить новую СУБД
+  ansible.builtin.systemd:
+    name: postgresql-18-custom.service
+    state: started
+    enabled: true
+  become: true
+
