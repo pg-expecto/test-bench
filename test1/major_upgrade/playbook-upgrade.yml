@@ -1,7 +1,0 @@
----
-- name: Major PostgreSQL upgrade
-  hosts: psql_nodes
-  become: true
-  serial: 1
-  roles:
-    - postgresql-upgrade
