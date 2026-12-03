@@ -69,7 +69,7 @@
       ansible.builtin.copy:
         content: "{{ pg_post_check.stdout }}\n{{ pg_post_check.stderr }}"
         dest: /tmp/post_upgrade_check.txt
-        mode: '0644'
+        mode: '0777'
       become: true
 
     - name: Показать полный отчёт пост-проверки в логе job (AWX)
