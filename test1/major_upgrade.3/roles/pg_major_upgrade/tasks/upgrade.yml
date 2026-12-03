@@ -4,6 +4,18 @@
 # Подготовка WAL, initdb нового кластера, перенос конфигов, pg_upgrade --check
 # и сам pg_upgrade; при любой ошибке — rescue с восстановлением старого
 # кластера.
+#
+# Исправления после разбора сбоя job 574 (psql2, mv: Permission denied):
+#   1) Перемещение WAL внутрь каталога данных выполняется от root: /wal
+#      принадлежит root, а rename() требует права записи в исходный каталог.
+#   2) Перед initdb создаётся пустой {{ pg_wal }} с владельцем postgres —
+#      иначе initdb не сможет разместить там WAL нового кластера.
+#   3) Рабочий каталог pg_upgrade создаётся от root (владелец — postgres):
+#      /data принадлежит root, и postgres не мог создать каталог в нём.
+#   4) Откат различает старый и новый кластер по содержимому PG_VERSION и
+#      восстанавливает симлинк WAL в обеих ветках (сбой возможен и до mv).
+#   5) Скрипт отката под set -euo pipefail, проверка отката требует маркер
+#      ROLLBACK_OK в stdout, а не только код возврата.
 # =============================================================================
 - name: Major upgrade — критический участок с откатом
   block:
@@ -32,13 +44,31 @@
       become: true
       become_user: "{{ pg_os_user }}"
 
+    # ИСПРАВЛЕНО (дефект 1): задача выполняется от root. Целевой каталог
+    # /data/pg_data принадлежит postgres, но исходный /wal принадлежит root,
+    # поэтому mv от postgres падал с Permission denied.
     - name: Переместить WAL-каталог внутрь каталога данных
       ansible.builtin.command:
         cmd: "mv {{ pg_wal }} {{ pg_data }}/pg_wal"
       args:
         creates: "{{ pg_data }}/pg_wal"
       become: true
-      become_user: "{{ pg_os_user }}"
+      become_user: root
+
+    # ИСПРАВЛЕНО (дефект 2): после переноса старого WAL внутрь каталога данных
+    # место {{ pg_wal }} свободно, но /wal принадлежит root. initdb нового
+    # кластера (--waldir={{ pg_wal }}) выполняется от postgres и должен уметь
+    # создать/заполнить каталог WAL, поэтому создаём его заранее от root
+    # с владельцем postgres.
+    - name: Подготовить пустой каталог WAL для initdb нового кластера
+      ansible.builtin.file:
+        path: "{{ pg_wal }}"
+        state: directory
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: '0700'
+      become: true
+      become_user: root
 
     - name: Переименовать каталог данных старой версии
       ansible.builtin.command:
@@ -132,6 +162,10 @@
       become_user: "{{ pg_os_user }}"
 
     # ================ 17. Рабочий каталог pg_upgrade =========================
+    # ИСПРАВЛЕНО (дефект 3): /data принадлежит root (drwxr-xr-x), поэтому
+    # создание каталога от postgres упало бы с Permission denied. Каталог
+    # создаёт root, владелец — postgres, права 0750 достаточны для pg_upgrade,
+    # который выполняется от postgres.
     - name: Создать рабочий каталог для pg_upgrade
       ansible.builtin.file:
         path: "/data/{{ WORKDIR }}"
@@ -139,6 +173,8 @@
         mode: '0750'
         owner: "{{ pg_os_user }}"
         group: "{{ pg_os_user }}"
+      become: true
+      become_user: root
 
     # ================= 18. pg_upgrade --check и pg_upgrade ===================
     - name: Запустить pg_upgrade --check
@@ -196,49 +232,111 @@
       become: true
       become_user: "{{ pg_os_user }}"
 
+    # ИСПРАВЛЕНО (дефект 4): предыдущая версия скрипта считала, что в
+    # {{ pg_data }} всегда лежит новый кластер, и отправляла его в карантин.
+    # При сбое ДО переименования каталогов в pg_data находился старый кластер
+    # (job 574: он уехал в /data/pg_data_failed_*), после чего вернуть old_pg_data_17
+    # было нечего. Теперь старый и новый кластеры различаются по содержимому
+    # PG_VERSION, симлинк WAL восстанавливается в обеих ветках, скрипт работает
+    # под set -euo pipefail и в конце печатает ROLLBACK_OK только после
+    # фактической проверки результата.
     - name: Вернуть исходную раскладку каталогов
       ansible.builtin.shell: |
-        set -uo pipefail
+        set -euo pipefail
         STAMP=$(date +%Y%m%dT%H%M%S)
 
-        # Сохранить неудачный новый кластер (если инициализирован)
-        if [ -f "{{ pg_data }}/PG_VERSION" ]; then
-          if [ ! -e "/data/pg_data_failed_${STAMP}" ]; then
-            mv "{{ pg_data }}" "/data/pg_data_failed_${STAMP}"
+        OLD_DATA="/data/old_pg_data_{{ pg_old_version }}"
+        OLD_WAL="/wal/old_pg_wal_{{ pg_old_version }}"
+        OLD_LOG="/log/old_pg_log_{{ pg_old_version }}"
+        PG_DATA="{{ pg_data }}"
+        PG_WAL="{{ pg_wal }}"
+        OLD_VERSION="{{ pg_old_version }}"
+
+        rollback_failed() {
+          echo "ROLLBACK_FAILED: $1" >&2
+          exit 1
+        }
+
+        return_old_data() {
+          if [ -d "$OLD_DATA" ]; then
+            mv "$OLD_DATA" "$PG_DATA"
+          else
+            rollback_failed "каталог данных версии ${OLD_VERSION} не найден ни в ${PG_DATA}, ни в ${OLD_DATA}"
           fi
+        }
+
+        restore_wal_layout() {
+          # Если WAL встроен в каталог данных (реальный каталог, не симлинк) —
+          # вернуть его во внешний каталог. Это покрывает и сценарий
+          # "mv выполнен, потом сбой", и сценарий "сбой до mv".
+          if [ -d "$PG_DATA/pg_wal" ] && [ ! -L "$PG_DATA/pg_wal" ]; then
+            rm -rf "$PG_WAL"
+            mv "$PG_DATA/pg_wal" "$PG_WAL"
+          fi
+          if [ ! -L "$PG_DATA/pg_wal" ]; then
+            ln -s "$PG_WAL" "$PG_DATA/pg_wal"
+          fi
+          chown -h {{ pg_os_user }}:{{ pg_os_user }} "$PG_DATA/pg_wal"
+        }
+
+        # --- Шаг 1. Разобраться с содержимым {{ pg_data }} --------------------
+        if [ -f "$PG_DATA/PG_VERSION" ]; then
+          VER=$(cat "$PG_DATA/PG_VERSION")
+          if [ "$VER" != "$OLD_VERSION" ]; then
+            # В pg_data — новый (или частично созданный) кластер: в карантин,
+            # затем вернуть старый кластер на место.
+            if [ ! -e "/data/pg_data_failed_${STAMP}" ]; then
+              mv "$PG_DATA" "/data/pg_data_failed_${STAMP}"
+            fi
+            return_old_data
+          fi
+          # Иначе в pg_data уже лежит старый кластер — оставляем его на месте.
+        else
+          # pg_data отсутствует или не содержит PG_VERSION — вернуть старый.
+          return_old_data
         fi
 
-        # Вернуть каталог данных старой версии
-        if [ -d "/data/old_pg_data_{{ pg_old_version }}" ] && [ ! -e "{{ pg_data }}" ]; then
-          mv "/data/old_pg_data_{{ pg_old_version }}" "{{ pg_data }}"
-        fi
-
-        # Восстановить раскладку WAL: старый WAL из data обратно во внешний каталог
+        # --- Шаг 2. Восстановить раскладку WAL --------------------------------
         if [ "{{ pg_wal_was_link | default(true) }}" = "True" ]; then
-          if [ -d "{{ pg_data }}/pg_wal" ] && [ ! -L "{{ pg_data }}/pg_wal" ]; then
-            rm -rf "{{ pg_wal }}"
-            mv "{{ pg_data }}/pg_wal" "{{ pg_wal }}"
-            ln -s "{{ pg_wal }}" "{{ pg_data }}/pg_wal"
-            chown -h {{ pg_os_user }}:{{ pg_os_user }} "{{ pg_data }}/pg_wal"
-          fi
+          restore_wal_layout
         fi
 
-        # Восстановить каталог логов
-        if [ -d "/log/old_pg_log_{{ pg_old_version }}" ] && [ ! -e "{{ pg_log }}" ]; then
+        # --- Шаг 3. Восстановить каталог логов --------------------------------
+        if [ -d "$OLD_LOG" ] && [ ! -e "{{ pg_log }}" ]; then
           rm -rf "{{ pg_log }}"
-          mv "/log/old_pg_log_{{ pg_old_version }}" "{{ pg_log }}"
+          mv "$OLD_LOG" "{{ pg_log }}"
         fi
+
+        # --- Шаг 4. Контроль результата ---------------------------------------
+        [ -f "$PG_DATA/PG_VERSION" ] || rollback_failed "$PG_DATA/PG_VERSION отсутствует после отката"
+        if [ "$(cat "$PG_DATA/PG_VERSION")" != "$OLD_VERSION" ]; then
+          rollback_failed "в $PG_DATA/PG_VERSION версия не ${OLD_VERSION}"
+        fi
+        if [ "{{ pg_wal_was_link | default(true) }}" = "True" ] && [ ! -L "$PG_DATA/pg_wal" ]; then
+          rollback_failed "симлинк $PG_DATA/pg_wal не восстановлен"
+        fi
+
+        echo "ROLLBACK_OK"
       register: pg_rollback_result
       become: true
       become_user: root
 
+    # ИСПРАВЛЕНО (дефект 5): проверяется не только код возврата, но и маркер
+    # ROLLBACK_OK в stdout. Ранее скрипт без set -e завершался с rc=0, даже
+    # если ни одна ветка восстановления не сработала, и ассершн ложно рапортовал
+    # об успешном откате.
     - name: Убедиться, что откат выполнен полностью
       ansible.builtin.assert:
-        that: pg_rollback_result.rc == 0
+        that:
+          - pg_rollback_result.rc == 0
+          - pg_rollback_result.stdout is search('ROLLBACK_OK')
         fail_msg: >
-          Откат завершился с ошибкой. Состояние кластера неопределённое —
-          требуется ручное восстановление из {{ pg_backup }}/{{ WORKDIR }}.
-          Подробности: {{ pg_rollback_result.stderr | default('') }}
+          Откат завершился с ошибкой или не подтвердил восстановление
+          (rc={{ pg_rollback_result.rc | default('n/a') }}). Состояние кластера
+          неопределённое — требуется ручное восстановление из
+          {{ pg_backup }}/{{ WORKDIR }}. Подробности:
+          {{ pg_rollback_result.stdout | default('') }} /
+          {{ pg_rollback_result.stderr | default('') }}
 
     - name: Запустить старую СУБД после отката
       ansible.builtin.command:
