@@ -16,6 +16,15 @@
 #      восстанавливает симлинк WAL в обеих ветках (сбой возможен и до mv).
 #   5) Скрипт отката под set -euo pipefail, проверка отката требует маркер
 #      ROLLBACK_OK в stdout, а не только код возврата.
+#
+# Исправления после разбора сбоя job 587 (psql2, initdb: Permission denied):
+#   6) Каталог данных {{ pg_data }} создаётся от root с владельцем postgres
+#      перед initdb: после переименования старого кластера путь не существует,
+#      а initdb от postgres не может создать его внутри /data (владелец root).
+#   7) Откат знает про /data/pg_data_{{ pg_old_version }} — имя, которое
+#      создаёт задача «Переименовать каталог данных старой версии» внутри
+#      блока (старый old_pg_data_17 к моменту сбоя уже израсходован), а также
+#      про частично инициализированный новый кластер без PG_VERSION.
 # =============================================================================
 - name: Major upgrade — критический участок с откатом
   block:
@@ -78,11 +87,12 @@
       become: true
       become_user: root
 
-    # ИСПРАВЛЕНО после job 587: /data принадлежит root (drwxr-xr-x), а initdb
-    # выполняется от postgres и должен создать {{ pg_data }} заново (после
-    # переименования старого кластера пути не существует). Без права записи
-    # в /data initdb падает с Permission denied — создаём каталог заранее
-    # от root с владельцем postgres.
+    # ИСПРАВЛЕНО после job 587 (дефект 6): /data принадлежит root
+    # (drwxr-xr-x), а initdb выполняется от postgres и должен создать
+    # {{ pg_data }} заново (после переименования старого кластера путь
+    # не существует). Без права записи в /data initdb падает с
+    # Permission denied — создаём каталог заранее от root с владельцем
+    # postgres.
     - name: Подготовить каталог данных для initdb нового кластера
       ansible.builtin.file:
         path: "{{ pg_data }}"
@@ -92,7 +102,6 @@
         mode: '0700'
       become: true
       become_user: root
-
 
     # ============ 14. Перенос учётных данных и initdb нового кластера ========
     - name: Восстановить .pgpass для пользователя {{ pg_os_user }}
@@ -248,14 +257,14 @@
       become: true
       become_user: "{{ pg_os_user }}"
 
-    # ИСПРАВЛЕНО (дефект 4): предыдущая версия скрипта считала, что в
-    # {{ pg_data }} всегда лежит новый кластер, и отправляла его в карантин.
-    # При сбое ДО переименования каталогов в pg_data находился старый кластер
-    # (job 574: он уехал в /data/pg_data_failed_*), после чего вернуть old_pg_data_17
-    # было нечего. Теперь старый и новый кластеры различаются по содержимому
-    # PG_VERSION, симлинк WAL восстанавливается в обеих ветках, скрипт работает
-    # под set -euo pipefail и в конце печатает ROLLBACK_OK только после
-    # фактической проверки результата.
+    # ИСПРАВЛЕНО (дефекты 4 и 7): старый кластер различается по содержимому
+    # PG_VERSION. При сбое он может лежать в {{ pg_data }} (сбой до
+    # переименования), в {{ pg_data }}_{{ pg_old_version }} (сбой после
+    # переименования, как в job 587) или в /data/old_pg_data_{{ pg_old_version }}.
+    # Частично инициализированный новый кластер без PG_VERSION (сбой внутри
+    # initdb) карантинится отдельной веткой. Симлинк WAL восстанавливается
+    # в обеих ветках, скрипт работает под set -euo pipefail и печатает
+    # ROLLBACK_OK только после фактической проверки результата.
     - name: Вернуть исходную раскладку каталогов
       ansible.builtin.shell: |
         set -euo pipefail
@@ -264,8 +273,7 @@
         OLD_DATA="/data/old_pg_data_{{ pg_old_version }}"
         OLD_WAL="/wal/old_pg_wal_{{ pg_old_version }}"
         OLD_LOG="/log/old_pg_log_{{ pg_old_version }}"
-        OLD_LOG="/log/old_pg_log_{{ pg_old_version }}"
-        RENAMED_DATA="{{ pg_data }}_{{ pg_old_version }}"   # ← добавить
+        RENAMED_DATA="{{ pg_data }}_{{ pg_old_version }}"
         PG_DATA="{{ pg_data }}"
         PG_WAL="{{ pg_wal }}"
         OLD_VERSION="{{ pg_old_version }}"
@@ -285,7 +293,6 @@
           fi
         }
 
-
         restore_wal_layout() {
           # Если WAL встроен в каталог данных (реальный каталог, не симлинк) —
           # вернуть его во внешний каталог. Это покрывает и сценарий
@@ -300,27 +307,26 @@
           chown -h {{ pg_os_user }}:{{ pg_os_user }} "$PG_DATA/pg_wal"
         }
 
-       # --- Шаг 1. Разобраться с содержимым {{ pg_data }} --------------------
-      if [ -f "$PG_DATA/PG_VERSION" ]; then
-        VER=$(cat "$PG_DATA/PG_VERSION")
-        if [ "$VER" != "$OLD_VERSION" ]; then
-          # В pg_data — новый (или частично созданный) кластер: в карантин,
-          # затем вернуть старый кластер на место.
-        if [ ! -e "/data/pg_data_failed_${STAMP}" ]; then
+        # --- Шаг 1. Разобраться с содержимым {{ pg_data }} --------------------
+        if [ -f "$PG_DATA/PG_VERSION" ]; then
+          VER=$(cat "$PG_DATA/PG_VERSION")
+          if [ "$VER" != "$OLD_VERSION" ]; then
+            # В pg_data — новый (или частично созданный) кластер: в карантин,
+            # затем вернуть старый кластер на место.
+            if [ ! -e "/data/pg_data_failed_${STAMP}" ]; then
+              mv "$PG_DATA" "/data/pg_data_failed_${STAMP}"
+            fi
+            return_old_data
+          fi
+          # Иначе в pg_data уже лежит старый кластер — оставляем его на месте.
+        elif [ -d "$PG_DATA" ]; then
+          # Частично инициализированный новый кластер без PG_VERSION (сбой
+          # внутри initdb) — в карантин, затем вернуть старый кластер.
           mv "$PG_DATA" "/data/pg_data_failed_${STAMP}"
+          return_old_data
+        else
+          return_old_data
         fi
-        return_old_data
-       fi
-      # Иначе в pg_data уже лежит старый кластер — оставляем его на месте.
-      elif [ -d "$PG_DATA" ]; then
-        # Частично инициализированный новый кластер без PG_VERSION (сбой
-        # внутри initdb) — в карантин, затем вернуть старый кластер.
-        mv "$PG_DATA" "/data/pg_data_failed_${STAMP}"
-        return_old_data
-      else
-        return_old_data
-      fi
-
 
         # --- Шаг 2. Восстановить раскладку WAL --------------------------------
         if [ "{{ pg_wal_was_link | default(true) }}" = "True" ]; then
