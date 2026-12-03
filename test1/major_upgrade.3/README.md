@@ -1,134 +1,277 @@
-# major_upgrade.3 — Major upgrade PostgreSQL 17 -> 18 (Ansible)
+# pg_major_upgrade — роль Ansible для мажорного обновления PostgreSQL 17 → 18
 
-Тестовый стенд: обновление мажорной версии PostgreSQL на месте
-(`pg_upgrade --link`) с полным бэкапом, проверками и откатом при сбое.
-Структура выровнена по образцу `test1/test_install`: плейбук — точка входа
-в корне теста, роль — в `roles/` рядом с плейбуком, задачи роли разбиты
-на фазовые файлы с диспетчером.
+Роль выполняет **обновление мажорной версии PostgreSQL на месте** с помощью `pg_upgrade --link` и обеспечивает полный цикл подготовки, проверок, резервного копирования и автоматического отката при сбое на критическом участке. Роль рассчитана на Debian/Ubuntu и может быть адаптирована для Postgres Pro (pg-wrapper).
 
-## Структура проекта
+> **Важно:** роль не является универсальным средством «обновить всё одной кнопкой». Она реализует конкретный, тщательно проработанный сценарий для тестового стенда и содержит жёсткие проверки, предотвращающие запуск в небезопасном состоянии (наличие реплик, остатков предыдущего апгрейда, несовпадение версий и т.п.).
+
+---
+
+## 1. Структура проекта
 
 ```
 major_upgrade.3/
-├── pg_major_upgrade.yml             # точка входа: play для hosts pg_servers
+├── pg_major_upgrade.yml          # точка входа: play для группы pg_servers
 ├── inventory/
-│   └── hosts.ini                    # инвентарь стенда (группа pg_servers)
+│   └── hosts.ini                 # инвентарь (группа pg_servers)
 ├── README.md
 └── roles/
     └── pg_major_upgrade/
         ├── meta/
-        │   └── main.yml             # dependencies: []
+        │   └── main.yml          # dependencies: []
         ├── defaults/
-        │   └── main.yml             # все переменные роли (см. ниже)
+        │   └── main.yml          # все переменные роли
         └── tasks/
-            ├── main.yml             # диспетчер: включает блоки по порядку
-            ├── preflight.yml        # проверки: версия, реплики, место
-            ├── backup.yml           # конфиги, crontab, дампы globals/schema
-            ├── initdb_params.yml    # чекосуммы, локаль, encoding из pg_controldata
-            ├── install_new.yml      # стоп старой, пакеты 18, дроп автокластера
-            ├── restore_old.yml      # возврат каталогов, запуск старой, collation
-            ├── upgrade.yml          # критический блок pg_upgrade с откатом (rescue)
-            ├── systemd.yml          # systemd-юнит и ссылки pg-wrapper
-            ├── start_verify.yml     # запуск новой СУБД, pg_isready
-            ├── extensions.yml       # ALTER EXTENSION UPDATE во всех базах
-            ├── maintenance.yml      # reindexdb (опционально), vacuumdb analyze
-            ├── summary.yml          # сводка результатов
-            └── cleanup.yml          # удаление старого кластера и пакетов
+            ├── main.yml          # диспетчер: последовательный вызов фазовых файлов
+            ├── preflight.yml     # проверки перед апгрейдом
+            ├── backup.yml        # резервное копирование и дампы
+            ├── initdb_params.yml # определение параметров initdb из старого кластера
+            ├── install_new.yml   # остановка старой СУБД, установка пакетов новой версии
+            ├── restore_old.yml   # возврат старых каталогов, запуск старой СУБД, collation
+            ├── upgrade.yml       # критический участок pg_upgrade с откатом (rescue)
+            ├── systemd.yml       # systemd-юнит и ссылки pg-wrapper
+            ├── start_verify.yml  # запуск новой СУБД и pg_isready
+            ├── extensions.yml    # ALTER EXTENSION UPDATE во всех базах
+            ├── maintenance.yml   # reindexdb (опционально), vacuumdb analyze
+            ├── summary.yml       # сводка результатов
+            └── cleanup.yml       # удаление старого кластера и пакетов (только по тегу cleanup)
 ```
 
-### Соответствие файлов и секций исходного tasks/main.yml (major_upgrade.2)
+Роль ищется по первому пути поиска — каталогу `roles/` рядом с плейбуком, поэтому при запуске из каталога `major_upgrade.3` ошибка `the role 'pg_major_upgrade' was not found` не возникает.
 
-| Файл              | Секции исходного main.yml | Содержимое |
-|-------------------|---------------------------|------------|
-| preflight.yml     | 0                         | Проверки, восстановление после сбоя |
-| backup.yml        | 1–3                       | Сохранение данных, дампы globals/schema |
-| initdb_params.yml | 4                         | Чекосуммы, локаль, encoding |
-| install_new.yml   | 5–8                       | Стоп, каталоги, пакеты 18, порт, пакеты 17 |
-| restore_old.yml   | 9–12                      | pg-wrapper, возврат каталогов, collation |
-| upgrade.yml       | 13–18                     | initdb, конфиги, pg_upgrade + откат |
-| systemd.yml       | 19–20                     | systemd-юнит, ссылки pg-wrapper |
-| start_verify.yml  | 21                        | Запуск и проверка новой СУБД |
-| extensions.yml    | 22                        | Обновление расширений |
-| maintenance.yml   | 23–24                     | reindex, analyze-in-stages |
-| summary.yml       | 25                        | Сводка |
-| cleanup.yml       | 26                        | Очистка (только тег cleanup) |
+---
 
-Содержимое задач перенесено без изменений; заголовочные комментарии секций
-сохранены. Роль ищется по первому пути поиска — каталогу `roles/` рядом
-с плейбуком (относительно которого Ansible ищет роли в первую очередь),
-поэтому ошибка `the role 'pg_major_upgrade' was not found` из Job 481 здесь
-не возникает.
+## 2. Переменные роли (`defaults/main.yml`)
 
-## Локальный запуск
+Все переменные определены в `roles/pg_major_upgrade/defaults/main.yml` и могут быть переопределены через `--extra-vars` или в инвентаре.
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `pg_old_version` | `17` | Старая мажорная версия PostgreSQL |
+| `pg_new_version` | `18` | Новая мажорная версия PostgreSQL |
+| `WORKDIR` | `major_upgrade` | Имя рабочего подкаталога внутри `pg_backup` |
+| `pg_data` | `/data/pg_data` | Каталог данных кластера |
+| `pg_wal` | `/wal/pg_wal` | Каталог WAL (должен быть симлинком из `pg_data/pg_wal`) |
+| `pg_log` | `/log/pg_log` | Каталог логов |
+| `pg_backup` | `/backup/pg_backup` | Каталог для резервных копий и логов |
+| `pg_old_bindir` | `/usr/lib/postgresql/{{ pg_old_version }}/bin` | Бинарники старой версии |
+| `pg_new_bindir` | `/usr/lib/postgresql/{{ pg_new_version }}/bin` | Бинарники новой версии |
+| `pg_use_pg_wrapper` | `false` | `true` для Postgres Pro (использовать pg-wrapper) |
+| `pg_debian_cluster` | `main` | Имя автокластера Debian, который удаляется после установки новой версии |
+| `pg_port` | `5432` | Порт PostgreSQL |
+| `pg_os_user` | `postgres` | Системный пользователь СУБД |
+| `pg_initdb_encoding` | `""` | Кодировка нового кластера (пусто — взять из старого) |
+| `pg_initdb_locale` | `""` | Локаль нового кластера (пусто — взять из старого) |
+| `pg_initdb_extra_opts` | `""` | Дополнительные флаги `initdb` |
+| `pg_start_stop_timeout` | `300` | Таймаут запуска/остановки СУБД (сек) |
+| `pg_upgrade_timeout` | `3600` | Таймаут выполнения `pg_upgrade` (сек) |
+| `pg_run_reindex` | `false` | Выполнять ли `reindexdb --all` после апгрейда (долго) |
+| `pg_allow_with_replicas` | `false` | Разрешить апгрейд при наличии потоковых реплик (не рекомендуется) |
+| `pg_skip_space_check` | `false` | Отключить проверку свободного места (не рекомендуется) |
+| `pg_conf_params_to_comment` | список | Параметры `postgresql.conf`, которые комментируются при переносе конфигурации в новый кластер |
+
+Полный список параметров для комментирования: `shared_preload_libraries`, `archive_command`, `restore_command`, `primary_conninfo`, `primary_slot_name`, `recovery_target*` и другие параметры, связанные с репликацией и восстановлением.
+
+---
+
+## 3. Алгоритм работы
+
+Диспетчер `tasks/main.yml` последовательно импортирует фазовые файлы. Каждый файл соответствует логическому этапу, а порядок вызовов жёстко фиксирован.
+
+### 3.1. Preflight — проверки перед апгрейдом (`preflight.yml`)
+
+- Вычисляется число параллельных задач (`pg_parallel_jobs`) как половина от числа vCPU, но не менее 1.
+- Проверяется наличие каталога старого кластера (`{{ pg_data }}/PG_VERSION`).
+- **Восстановление после незавершённого запуска:** если обнаружен каталог `/data/old_pg_data_{{ pg_old_version }}`, роль пытается вернуть старые каталоги на место (данные, WAL, логи) до начала любых действий.
+- Проверяется, что версия в `PG_VERSION` совпадает с `pg_old_version`.
+- Создаются временные каталоги для бэкапа.
+- Проверяется наличие потоковых реплик. Если реплики есть и `pg_allow_with_replicas` не установлена в `true`, роль останавливается с ошибкой.
+- Проверяется свободное место (если не отключено через `pg_skip_space_check`).
+
+### 3.2. Backup — резервное копирование (`backup.yml`)
+
+- Находятся и копируются все `*.conf*` из каталога данных в `{{ pg_backup }}/{{ WORKDIR }}/`.
+- Копируется `.pgpass` пользователя `postgres`.
+- Сохраняется `crontab`.
+- Собирается информация о базах, ролях, табличных пространствах и расширениях (`\l+`, `\du+`, `\db+`, `\dx`).
+- Сохраняется информация о дисках и файловых системах (`lsblk`, `df -h`, `/etc/fstab`).
+- Выполняется `pg_dumpall --globals-only` для глобальных объектов.
+- Позже (в этом же файле) выполняется дамп схемы данных ( `pg_dump` для каждой базы или `pg_dumpall` без `--globals-only`). Ошибки дампа останавливают роль.
+
+### 3.3. Initdb params — параметры нового кластера (`initdb_params.yml`)
+
+- Через `pg_controldata` определяется, были ли в старом кластере контрольные суммы (`Data page checksum version: 1`).
+- Через `psql` к `template1` извлекаются `encoding`, `datcollate` и `datlocprovider`.
+- Формируются эффективные параметры `initdb`: `pg_checksum_opt` (`--data-checksums` или `--no-data-checksums`), `pg_initdb_encoding_effective`, `pg_initdb_locale_effective`. Если пользователь явно задал `pg_initdb_encoding` или `pg_initdb_locale`, используются они; иначе — значения из старого кластера.
+
+### 3.4. Install new — остановка старой и установка новой версии (`install_new.yml`)
+
+- Старая СУБД останавливается через `pg_ctl stop -m fast`.
+- Старые каталоги данных, WAL и логов **переименовываются** во временные:
+  - `{{ pg_data }}` → `/data/old_pg_data_{{ pg_old_version }}`
+  - `{{ pg_wal }}` → `/wal/old_pg_wal_{{ pg_old_version }}`
+  - `{{ pg_log }}` → `/log/old_pg_log_{{ pg_old_version }}`
+- Устанавливаются пакеты новой версии (`postgresql-{{ pg_new_version }}`, `postgresql-client-...`, `postgresql-contrib-...`).
+- Удаляется автокластер, созданный Debian (`pg_dropcluster {{ pg_new_version }} {{ pg_debian_cluster }} --stop`), чтобы избежать конфликта порта.
+- Проверяется, что порт `{{ pg_port }}` свободен.
+- При необходимости доустанавливаются пакеты старой версии (они нужны для `pg_upgrade`).
+
+### 3.5. Restore old — возврат старого кластера и collation (`restore_old.yml`)
+
+Этот этап выполняется **до** критического участка `pg_upgrade` и необходим для того, чтобы `pg_upgrade` мог корректно работать со старым кластером, а также для обновления collation в старом кластере (если требуется).
+
+- Удаляются символические ссылки pg-wrapper для новой версии (если `pg_use_pg_wrapper`).
+- Обновляются ссылки pg-wrapper для старой версии.
+- Выполняется `systemd daemon-reload`.
+- Старые каталоги возвращаются на место:
+  - `/data/old_pg_data_{{ pg_old_version }}` → `{{ pg_data }}`
+  - `/wal/old_pg_wal_{{ pg_old_version }}` → `{{ pg_wal }}`
+  - `/log/old_pg_log_{{ pg_old_version }}` → `{{ pg_log }}`
+- Старая СУБД запускается.
+- Выполняется обновление collation во всех базах (скрипт с логированием в `{{ pg_backup }}/{{ WORKDIR }}/collation.log`). Скрипт перебирает все базы, кроме `template0`, и выполняет `ALTER COLLATION ... REFRESH VERSION` или аналогичные действия.
+- После обновления collation старая СУБД останавливается (это происходит в конце `restore_old.yml` или в начале `upgrade.yml` — в зависимости от логики, заложенной в роль).
+
+### 3.6. Upgrade — критический участок с откатом (`upgrade.yml`)
+
+Это самый сложный и важный файл. Он содержит блок `block` с секцией `rescue`, которая выполняется при любой ошибке и восстанавливает старый кластер.
+
+**Подготовка:**
+
+- Проверяется отсутствие остатков незавершённого апгрейда (`{{ pg_data }}_{{ pg_old_version }}`). Если остаток есть, роль останавливается.
+- Проверяется, что `{{ pg_data }}/pg_wal` является симлинком. Если WAL встроен в каталог данных, роль требует привести раскладку к внешнему WAL.
+- Симлинк `pg_wal` удаляется.
+- WAL-каталог перемещается внутрь каталога данных (`mv {{ pg_wal }} {{ pg_data }}/pg_wal`) от имени `root`.
+- Создаётся пустой `{{ pg_wal }}` с владельцем `postgres` (для `initdb`).
+- Переименовывается каталог данных старой версии: `{{ pg_data }}` → `{{ pg_data }}_{{ pg_old_version }}` (например, `/data/pg_data_17`).
+- Создаётся новый каталог `{{ pg_data }}` с владельцем `postgres`.
+- Выполняется `initdb` нового кластера с параметрами, вычисленными в `initdb_params.yml`.
+- Конфигурационные файлы старого кластера копируются в новый каталог, при этом параметры из `pg_conf_params_to_comment` комментируются.
+- Выполняется предварительная проверка `pg_upgrade --check`.
+- **Секция 16a:** доустановка сторонних расширений старой версии в новую (сравнение составов `libdir`, установка недостающих пакетов по схеме `postgresql-<версия>-<имя>`).
+- Запускается `pg_upgrade --link`.
+
+**Откат (`rescue`):**
+
+- Если любая задача в блоке завершается ошибкой, выполняется скрипт отката.
+- Скрипт определяет, какой кластер является старым, а какой — новым, по содержимому `PG_VERSION`.
+- Восстанавливается симлинк WAL (в обеих ветках).
+- Удаляются частично созданные новые каталоги.
+- Старый каталог данных возвращается на место (`{{ pg_data }}_{{ pg_old_version }}` → `{{ pg_data }}`).
+- Старая СУБД запускается.
+- Скрипт отката работает под `set -euo pipefail` и требует наличия маркера `ROLLBACK_OK` в stdout, а не только кода возврата.
+- Если откат успешен, роль завершается с ошибкой, но стенд остаётся в рабочем состоянии со старой версией.
+
+### 3.7. Systemd — systemd-юнит и pg-wrapper (`systemd.yml`)
+
+- Создаётся systemd-юнит `/etc/systemd/system/postgresql-{{ pg_new_version }}-custom.service`, который запускает и останавливает новый кластер через `pg_ctl` с указанием `pg_data`, `pg_log` и таймаутов.
+- Юнит включается (`enabled: true`), но не запускается, так как кластер уже запущен на предыдущем этапе.
+- Удаляются ссылки pg-wrapper для старой версии и обновляются для новой (если `pg_use_pg_wrapper`).
+- Выполняется `systemd daemon-reload`.
+
+### 3.8. Start & Verify — запуск и проверка новой СУБД (`start_verify.yml`)
+
+- Новая СУБД запускается через `pg_ctl start`.
+- Результат запуска сохраняется в `{{ pg_backup }}/{{ WORKDIR }}/pg_ctl.start.log`.
+- Выполняется `pg_isready` с 10 попытками и задержкой 3 секунды. Если СУБД не отвечает, роль завершается с ошибкой.
+
+### 3.9. Extensions — обновление расширений (`extensions.yml`)
+
+- Во всех базах, кроме `template0` и `template1`, перебираются все расширения и выполняется `ALTER EXTENSION ... UPDATE`.
+- Ошибки отдельных расширений **не прерывают роль**, а фиксируются в `{{ pg_backup }}/{{ WORKDIR }}/extensions.log`.
+- После завершения роль выводит предупреждение со списком расширений, которые не удалось обновить.
+
+### 3.10. Maintenance — обслуживание после апгрейда (`maintenance.yml`)
+
+- Если `pg_run_reindex: true`, выполняется `reindexdb --all` с числом параллельных задач `pg_parallel_jobs`. Ошибка `reindexdb` останавливает роль.
+- Всегда выполняется `vacuumdb --all --analyze-in-stages` для обновления статистики планировщика. Ошибка `vacuumdb` останавливает роль.
+
+### 3.11. Summary — сводка результатов (`summary.yml`)
+
+Выводится сообщение об успешном завершении апгрейда, путь к бэкапам и логам, имя systemd-юнита, а также упоминание о возможном каталоге неудачного нового кластера (`/data/pg_data_failed_*`), если откат имел место.
+
+### 3.12. Cleanup — очистка (`cleanup.yml`)
+
+Выполняется **только** при явном указании тега `cleanup` (в диспетчере блок помечен `tags: [never, cleanup]`). Удаляются:
+
+- `/data/old_pg_data_{{ pg_old_version }}`
+- `/wal/old_pg_wal_{{ pg_old_version }}`
+- `/log/old_pg_log_{{ pg_old_version }}`
+- Пакеты старой версии (`postgresql-{{ pg_old_version }}`, `postgresql-client-{{ pg_old_version }}`).
+
+---
+
+## 4. Логика отката (rescue)
+
+Откат является ключевой особенностью роли. Он срабатывает при **любой** ошибке в блоке `upgrade.yml` и восстанавливает старый кластер. Основные принципы:
+
+1. **Идемпотентность восстановления:** откат различает старый и новый кластер по содержимому `PG_VERSION` и корректно обрабатывает различные состояния (сбой до перемещения WAL, после перемещения, после `initdb`, после `pg_upgrade --check`).
+2. **Сохранение симлинка WAL:** откат восстанавливает симлинк `pg_wal` в каталоге данных, даже если сбой произошёл до его удаления.
+3. **Проверка успешности отката:** скрипт отката должен вывести маркер `ROLLBACK_OK`; одного лишь кода возврата недостаточно.
+4. **Старая СУБД запускается** после возврата каталогов, и стенд остаётся рабочим.
+
+Если откат успешен, роль завершается с ошибкой, но администратор получает работающий стенд на старой версии и может проанализировать логи.
+
+---
+
+## 5. Теги
+
+| Тег | Действие |
+|---|---|
+| `always` | `preflight.yml`, `backup.yml` — выполняются всегда, даже при указании других тегов. |
+| `never` | `cleanup.yml` — блок никогда не выполняется, если не указан тег `cleanup` явно. |
+| `cleanup` | Удаление старого кластера и пакетов. |
+
+---
+
+## 6. Требования и ограничения
+
+- **ОС:** Debian/Ubuntu (используются `apt`, `pg_dropcluster`).
+- **PostgreSQL:** старая версия должна быть установлена и работать; новая версия устанавливается ролью.
+- **WAL:** каталог WAL должен быть вынесен за пределы каталога данных и подключён через симлинк `{{ pg_data }}/pg_wal`. Если WAL встроен, роль остановится с требованием привести раскладку к внешнему WAL.
+- **Реплики:** при наличии потоковых реплик роль по умолчанию отказывается выполнять апгрейд. Разрешить можно через `pg_allow_with_replicas: true`, но это **не рекомендуется**.
+- **Свободное место:** проверяется по умолчанию; отключение через `pg_skip_space_check: true` не рекомендуется.
+- **Бэкапы:** остаются на том же хосте в `{{ pg_backup }}/{{ WORKDIR }}`. Для продуктивных сценариев необходимо выносить их на отдельное хранилище.
+- **Postgres Pro:** для использования pg-wrapper установите `pg_use_pg_wrapper: true` и переопределите `pg_old_bindir` / `pg_new_bindir` на `/opt/pgpro/std-XX/bin`.
+- **`handlers/` и `templates/`** в роли отсутствуют: задачи не используют `notify` и `template`. Каталоги могут быть добавлены по мере необходимости.
+
+---
+
+## 7. Примеры запуска
+
+### Локальный запуск
 
 ```bash
 cd major_upgrade.3
 ansible-playbook pg_major_upgrade.yml --syntax-check
-ansible-playbook pg_major_upgrade.yml --check --diff
-ansible-playbook pg_major_upgrade.yml
-ansible-playbook pg_major_upgrade.yml --tags cleanup
+ansible-playbook pg_major_upgrade.yml --check --diff   # dry-run
+ansible-playbook pg_major_upgrade.yml                  # боевой запуск
+ansible-playbook pg_major_upgrade.yml --tags cleanup   # очистка после успешной проверки
 ```
 
-`ansible.cfg` в тесте нет: при запуске из корня каталога стандартных путей
-поиска Ansible достаточно. Если нужна кастомизация — добавьте `ansible.cfg`
-в корень каталога (AWX его по-прежнему не читает).
+`ansible.cfg` в тесте отсутствует; при запуске из корня каталога стандартных путей поиска Ansible достаточно. Если нужна кастомизация, добавьте `ansible.cfg` в корень каталога (AWX его по-прежнему не читает).
 
-## Запуск в AWX
+### Запуск в AWX
 
 1. Обновите проект (Sync из GitHub или загрузка zip).
 2. Job Template:
-   - Playbook: `test1/major_upgrade.3/pg_major_upgrade.yml` (путь от корня
-     проекта — отличается от .2, там был `playbooks/...`);
-   - Inventory: группа `pg_servers`
-     (`inventory/hosts.ini` можно загрузить отдельным Source — Uploaded file);
-   - Credentials: SSH-ключ целевого хоста + become (sudo).
-3. Extra Variables (при необходимости): `pg_data`, `pg_wal`, `pg_log`,
-   `pg_backup`, `pg_use_pg_wrapper`, `pg_run_reindex`.
-4. Перед боевым запуском — dry-run: Launch -> Enable/Disable Check
-   (`--check --diff`).
+   - **Playbook:** `test1/major_upgrade.3/pg_major_upgrade.yml` (путь от корня проекта).
+   - **Inventory:** группа `pg_servers` (файл `inventory/hosts.ini` можно загрузить отдельным Source — Uploaded file).
+   - **Credentials:** SSH-ключ целевого хоста + become (sudo).
+3. **Extra Variables** (при необходимости): `pg_data`, `pg_wal`, `pg_log`, `pg_backup`, `pg_use_pg_wrapper`, `pg_run_reindex`.
+4. Перед боевым запуском выполните dry-run: **Launch → Enable/Disable Check** (`--check --diff`).
 
-## Push в GitHub (pg-expecto/test-bench, каталог test1)
+---
 
-```bash
-unzip -o major_upgrade.3.zip -d /tmp/mu3
-cp -r /tmp/mu3/major_upgrade.3 /path/to/test-bench/test1/
-cd /path/to/test-bench
-git add test1/major_upgrade.3
-git commit -m "test1: add major_upgrade.3 (layout aligned with test_install)"
-git push origin main
-```
+## 8. Важные замечания
 
-После push структура доступна по ссылкам:
-- `test1/major_upgrade.3/pg_major_upgrade.yml`
-- `test1/major_upgrade.3/roles/pg_major_upgrade/defaults/main.yml`
-- `test1/major_upgrade.3/roles/pg_major_upgrade/tasks/main.yml`
+- **Критический участок `pg_upgrade`** защищён механизмом `rescue`, но откат не является мгновенным и требует времени. Планируйте окно обслуживания с запасом.
+- **`pg_upgrade --link`** использует жёсткие ссылки, поэтому старый и новый кластеры должны находиться на одной файловой системе. Роль не проверяет это явно, но подразумевает.
+- **Дампы схемы и глобальных объектов** создаются до остановки старой СУБД и могут быть использованы для восстановления в случае катастрофического сбоя, если откат не удался.
+- **Скрипт обновления collation** в `restore_old.yml` может быть длительным на больших базах; он логирует прогресс в `collation.log`.
+- **`reindexdb --all`** по умолчанию выключен, так как может занимать часы. Включайте его только при необходимости (например, при смене версии collation/локали).
+- **Роль не создаёт `handlers/` и `templates/`**, поэтому все действия выполняются через задачи; это упрощает аудит, но может быть менее удобным при необходимости перезапуска сервисов по уведомлению.
 
-## Переменные роли (defaults/main.yml)
+---
 
-| Переменная | По умолчанию | Назначение |
-|------------|--------------|------------|
-| `pg_old_version` / `pg_new_version` | 17 / 18 | Версии СУБД |
-| `WORKDIR` | major_upgrade | Имя рабочего каталога в `pg_backup` |
-| `pg_data` / `pg_wal` / `pg_log` / `pg_backup` | /data/pg_data, /wal/pg_wal, /log/pg_log, /backup/pg_backup | Рабочие каталоги |
-| `pg_old_bindir` / `pg_new_bindir` | /usr/lib/postgresql/N/bin | Бинарники; для Postgres Pro — /opt/pgpro/std-XX/bin |
-| `pg_use_pg_wrapper` | false | Postgres Pro (pg-wrapper) |
-| `pg_debian_cluster` | main | Автокластер postgresql-common, удаляется ролью |
-| `pg_port` / `pg_os_user` | 5432 / postgres | Параметры кластера |
-| `pg_initdb_encoding` / `pg_initdb_locale` | "" | Пусто — берутся из старого кластера |
-| `pg_initdb_extra_opts` | "" | Доп. флаги initdb |
-| `pg_start_stop_timeout` / `pg_upgrade_timeout` | 300 / 3600 | Таймауты |
-| `pg_run_reindex` | false | reindexdb --all (долгий) |
-| `pg_allow_with_replicas` | false | Апгрейд при живых репликах |
-| `pg_skip_space_check` | false | Отключить проверку места |
-| `pg_conf_params_to_comment` | см. defaults | Параметры, отключаемые при переносе конфигов |
+## 9. Лицензия и источник
 
-## Важные замечания
-
-- Роль рассчитана на Debian/Ubuntu (apt, pg_dropcluster). Для Postgres Pro
-  задайте `pg_use_pg_wrapper: true` и соответствующие `*_bindir`.
-- Очистка старого кластера и пакетов выполняется только по тегу `cleanup`,
-  после проверки сервиса на новой версии.
-- Бэкапы остаются на том же хосте (`/backup/pg_backup`); для прод-сценариев
-  выносите их на отдельное хранилище.
-- `handlers/` и `templates/` не созданы: в задачах нет notify и template —
-  каталоги добавятся по мере надобности.
+Роль является частью репозитория [pg-expecto/test-bench](https://github.com/pg-expecto/test-bench) и распространяется на условиях, указанных в корневом файле `LICENSE` репозитория. При использовании в продуктивных средах рекомендуется провести дополнительное тестирование и адаптацию под конкретную инфраструктуру.
