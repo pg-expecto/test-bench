@@ -1,10 +1,25 @@
 ---
-- name: Проверка существования кластера
+# Признак инициализированного кластера — файл PG_VERSION в каталоге данных.
+# Проверка по postgresql.conf ненадёжна: конфиг может существовать (автосоздание
+# при установке пакета, прошлый прогон), пока каталог данных пуст. Именно эта
+# рассинхронизация вызывала падение рестарта с ошибкой
+# "pg_ctl: directory "/data/pg_data" is not a database cluster directory".
+
+- name: Проверка наличия конфигурации кластера
   ansible.builtin.stat:
     path: "{{ pg_config_dir }}/postgresql.conf"
   register: pg_cluster_conf
   become: true
 
+- name: Проверка инициализации каталога данных
+  ansible.builtin.stat:
+    path: "{{ pg_data_dir }}/PG_VERSION"
+  register: pg_data_initialized
+  become: true
+
+# Кластер не зарегистрирован и данных нет — создаём штатно через pg_createcluster.
+# creates по PG_VERSION вместо postgresql.conf: задача не должна пропускаться,
+# пока каталог данных не инициализирован.
 - name: Создание кластера в кастомном каталоге данных
   ansible.builtin.command:
     cmd: >-
@@ -12,19 +27,51 @@
       --user {{ pg_service_user }}
       --datadir {{ pg_data_dir }}
       -- --waldir={{ pg_wal_dir }}
-    creates: "{{ pg_config_dir }}/postgresql.conf"
-  when: not pg_cluster_conf.stat.exists
+    creates: "{{ pg_data_dir }}/PG_VERSION"
+  when:
+    - not pg_cluster_conf.stat.exists
+    - not pg_data_initialized.stat.exists
   become: true
 
-# FIX: задача postgresql_set для shared_preload_libraries удалена.
-# Причины: (1) она стояла до запуска кластера и падала бы на чистом хосте —
-# ALTER SYSTEM требует работающего сервера; (2) без become/become_user
-# подключение через сокет шло от root и не проходило peer-аутентификацию;
-# (3) тот же параметр задаётся через pg_conf_params ниже — два механизма
-# для одного параметра гарантированно расходятся при правках.
+# Конфигурация есть (кластер уже зарегистрирован), а каталог данных пуст.
+# pg_createcluster здесь не подходит — кластер уже зарегистрирован, повторный
+# вызов упадёт с ошибкой "cluster configuration already exists". Инициализируем
+# каталог initdb напрямую: регистрация в pg_lsclusters и конфигурационные файлы
+# в /etc/postgresql остаются прежними, их перезаписывать не нужно.
+- name: Инициализация каталога данных при существующем конфиге (initdb)
+  ansible.builtin.command:
+    cmd: >-
+      /usr/lib/postgresql/{{ pg_version }}/bin/initdb
+      -D {{ pg_data_dir }}
+      --waldir={{ pg_wal_dir }}
+      --encoding=UTF8
+      --locale=en_US.UTF-8
+      --auth-local=peer
+      --auth-host=scram-sha-256
+    creates: "{{ pg_data_dir }}/PG_VERSION"
+  when:
+    - pg_cluster_conf.stat.exists
+    - not pg_data_initialized.stat.exists
+  become: true
+  become_user: "{{ pg_service_user }}"
 
-# FIX: объединённый loop — базовые параметры роли + pg_conf_params из
-# defaults/main.yml (там же preload-библиотеки и параметры логирования).
+# Обратная рассинхронизация: данные есть, конфигурации нет. Молча пересоздавать
+# кластер поверх существующих данных нельзя — останавливаем плейбук с внятной
+# ошибкой вместо тихого разрушения данных.
+- name: Проверка неоднозначного состояния (данные есть, конфига нет)
+  ansible.builtin.fail:
+    msg: >-
+      В {{ pg_data_dir }} найден PG_VERSION, но конфигурация
+      {{ pg_config_dir }}/postgresql.conf отсутствует. Регистрация кластера
+      потеряна — выполните pg_createcluster вручную (с --datadir {{ pg_data_dir }})
+      или разберитесь с окружением вручную; автоматическое пересоздание
+      кластера поверх существующих данных заблокировано.
+  when:
+    - not pg_cluster_conf.stat.exists
+    - pg_data_initialized.stat.exists
+
+# FIX: backup: false вместо backup: true — прежний вариант плодил по 15 копий
+# postgresql.conf за каждый прогон (по одной на каждый пункт loop'а).
 # Значения в defaults хранятся БЕЗ кавычек — их добавляет эта задача,
 # поэтому дублирования кавычек не возникает.
 - name: Настройка параметров postgresql.conf
@@ -33,7 +80,7 @@
     regexp: '^#?\s*{{ item.key }}\s*='
     line: "{{ item.key }} = '{{ item.value }}'"
     state: present
-    backup: true
+    backup: false
   loop: "{{ pg_base_conf_params + (pg_conf_params | dict2items) }}"
   loop_control:
     label: "{{ item.key }}"
