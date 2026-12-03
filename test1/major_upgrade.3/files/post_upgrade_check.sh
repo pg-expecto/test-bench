@@ -23,12 +23,23 @@
 # по именам, без версий расширений (версии выводятся отдельно, чтобы
 # обновление схемы не порождало ложных FAIL).
 #
-# Дефект 12 (post-639): добавлена проверка shared_preload_libraries —
-# параметр обязан содержать pg_wait_sampling, иначе pg_wait_sampling
-# не инициализирует shared memory и сборщик pg_expecto падает с
-# "shared memory wasn't initialized yet".
+# Дефект 12 (post-639): проверка shared_preload_libraries — параметр обязан
+# содержать pg_wait_sampling, иначе pg_wait_sampling не инициализирует
+# shared memory и сборщик pg_expecto падает с "shared memory wasn't
+# initialized yet".
+#
+# Дефекты скрипта, исправленные в этой версии (post-653):
+#   - diff_names/added_names объявлялись файловыми ($1/$2), а вызывались
+#     с одной строкой и herestring: под set -u это давало "$2: unbound
+#     variable" и sort по строке-имени файла; секция 6 печатала ложные OK.
+#     Теперь обе стороны сравнения передаются аргументами-строками.
+#   - секция 5 дедуплицируется по точке монтирования (все каталоги на одной
+#     ФС больше не дают четыре одинаковые строки).
+#   - секция 1 различает "юнит не существует" и "юнит не активен" и в обоих
+#     случаях даёт подсказку для диагностики.
+#   - секция 1: INFO о времени старта постмастера с напоминанием сверить его
+#     с моментом завершения job (постмастер должен подняться задачей роли).
 # =============================================================================
-
 set -u   # намеренно без set -e: скрипт должен отработать все секции
 
 # ---------------------------- Конфигурация ----------------------------------
@@ -63,20 +74,27 @@ fi
 # Извлечение первого столбца из вывода psql -Aqt (формат col|col|col).
 first_col() { awk -F'|' 'NF>0 && $1!="" {print $1}'; }
 
-# Сравнение составов: missing = есть в эталоне, нет в текущем.
-diff_names() {
-  comm -23 <(sort -u "$1") <(sort -u "$2")
-}
-added_names() {
-  comm -13 <(sort -u "$1") <(sort -u "$2")
-}
+# ИСПРАВЛЕНО: обе стороны сравнения — аргументы-строки, а не файлы.
+# Прежняя версия объявляла функции файловыми ($1/$2) и вызывалась с одной
+# строкой и herestring — под set -u это падало, а sort сортировал строку
+# имени файла; секция 6 выдавала ложные OK, не сверив ничего.
+diff_names()  { comm -23 <(sort -u <<<"$1") <(sort -u <<<"$2"); }
+added_names() { comm -13 <(sort -u <<<"$1") <(sort -u <<<"$2"); }
 
 # ============================ 1. Сервис и доступность ========================
 _sec "1. Сервис и доступность"
 
-systemctl is-active --quiet "$UNIT" 2>/dev/null \
-  && _ok "юнит $UNIT активен" \
-  || _fail "юнит $UNIT не активен (systemctl status $UNIT)"
+# ИСПРАВЛЕНО: различаем «юнит не существует» и «юнит существует, но не активен».
+# Второй случай после дефекта 15 означает, что постмастер запущен вне systemd.
+if systemctl cat "$UNIT" >/dev/null 2>&1; then
+  if systemctl is-active --quiet "$UNIT" 2>/dev/null; then
+    _ok "юнит $UNIT активен"
+  else
+    _fail "юнит $UNIT существует, но не активен (проверьте, чем реально запущен postmaster: ps -o pid,user,args -C postgres)"
+  fi
+else
+  _fail "юнит $UNIT не существует (systemctl list-units --type=service | grep -i postgres)"
+fi
 
 if "$NEW_BINDIR/pg_isready" -p "$PG_PORT" -q 2>/dev/null; then
   _ok "pg_isready: сервер принимает подключения на порту $PG_PORT"
@@ -93,7 +111,7 @@ esac
 
 START_TIME="$(run_psql 'select pg_postmaster_start_time()' 2>/dev/null || true)"
 if [ -n "$START_TIME" ]; then
-  _info "сервер запущен: $START_TIME"
+  _info "сервер запущен: $START_TIME (сверьте с моментом завершения job: постмастер должен подняться задачей роли, а не вручную)"
 else
   _warn "не удалось получить время старта postmaster"
 fi
@@ -154,11 +172,11 @@ fi
 _sec "4. Остатки прошлых запусков (карантины, переименования)"
 
 LEFTOVERS=0
-check_leftover() {   # $1 — путь-паттерн
+check_leftover() {   # $1 — путь или шаблон
   local m
   for m in $1; do
     if [ -e "$m" ]; then
-      _warn "остаток: $m ($(du -sh "$m" 2>/dev/null | cut -f1))"
+      _warn "остаток: $m ($(du -sh "$m" 2>/dev/null | cut -f1)); перед удалением проверьте содержимое PG_VERSION"
       LEFTOVERS=$((LEFTOVERS+1))
     fi
   done
@@ -173,6 +191,8 @@ check_leftover "/log/old_pg_log_*"
 # ============================ 5. Свободное место =============================
 _sec "5. Свободное место на дисках"
 
+# ИСПРАВЛЕНО: дедупликация по точке монтирования — несколько каталогов на
+# одной ФС дают одну строку вместо повторов.
 check_df() {   # $1 — точка монтирования/каталог
   local dir="$1" line pct mp
   [ -d "$dir" ] || { _warn "каталог $dir отсутствует — свободное место не проверено"; return; }
@@ -189,10 +209,21 @@ check_df() {   # $1 — точка монтирования/каталог
     _ok "заполненность $mp: ${pct}%"
   fi
 }
-check_df "$PGDATA"
-check_df "$PGWAL"
-check_df "$PGLOG"
-check_df "$(dirname "$BACKUP")"
+SEEN_MOUNTS=""
+check_df_once() {   # $1 — каталог; пропускает точку монтирования, уже проверенную
+  local dir="$1" mp
+  [ -d "$dir" ] || return
+  mp="$(df -P "$dir" 2>/dev/null | awk 'NR==2{print $6}')"
+  case " $SEEN_MOUNTS " in
+    *" $mp "*) return ;;
+  esac
+  SEEN_MOUNTS="$SEEN_MOUNTS $mp"
+  check_df "$dir"
+}
+check_df_once "$PGDATA"
+check_df_once "$PGWAL"
+check_df_once "$PGLOG"
+check_df_once "$(dirname "$BACKUP")"
 
 # ======================= 6. Сверка с состоянием «до» =========================
 _sec "6. Сверка баз/ролей/расширений с дампами из бэкапа"
@@ -204,9 +235,10 @@ else
   CUR_DBS="$(run_psql 'select datname from pg_database' 2>/dev/null | first_col | sort -u)"
   BAK_DBS="$(awk -F'|' 'NF>0 && $1!="" && $1!="Name" {print $1}' "$BACKUP/_db.txt" 2>/dev/null | sort -u)"
   if [ -n "$BAK_DBS" ]; then
-    MISS="$(diff_names "$BAK_DBS" <<<"$CUR_DBS" || true)"
-    ADD="$(added_names "$BAK_DBS" <<<"$CUR_DBS" || true)"
-    if [ -z "$MISS" ]; then _ok "все базы из бэкапа присутствуют ($(echo "$BAK_DBS" | wc -l) шт.)"
+    MISS="$(diff_names "$BAK_DBS" "$CUR_DBS")"
+    ADD="$(added_names "$BAK_DBS" "$CUR_DBS")"
+    if [ -z "$MISS" ]; then
+      _ok "все базы из бэкапа присутствуют ($(echo "$BAK_DBS" | wc -l) шт.)"
     else
       for db in $MISS; do _fail "база $db из бэкапа отсутствует"; done
     fi
@@ -219,9 +251,10 @@ else
   CUR_ROLES="$(run_psql 'select rolname from pg_roles' 2>/dev/null | first_col | sort -u)"
   BAK_ROLES="$(awk -F'|' 'NF>0 && $1!="" && $1!="Role" && $1!="Rolname" {print $1}' "$BACKUP/_roles.txt" 2>/dev/null | sort -u)"
   if [ -n "$BAK_ROLES" ]; then
-    MISS="$(diff_names "$BAK_ROLES" <<<"$CUR_ROLES" || true)"
-    ADD="$(added_names "$BAK_ROLES" <<<"$CUR_ROLES" || true)"
-    if [ -z "$MISS" ]; then _ok "все роли из бэкапа присутствуют ($(echo "$BAK_ROLES" | wc -l) шт.)"
+    MISS="$(diff_names "$BAK_ROLES" "$CUR_ROLES")"
+    ADD="$(added_names "$BAK_ROLES" "$CUR_ROLES")"
+    if [ -z "$MISS" ]; then
+      _ok "все роли из бэкапа присутствуют ($(echo "$BAK_ROLES" | wc -l) шт.)"
     else
       for r in $MISS; do _fail "роль $r из бэкапа отсутствует"; done
     fi
@@ -234,9 +267,10 @@ else
   CUR_EXT="$(run_psql 'select extname from pg_extension' 2>/dev/null | first_col | sort -u)"
   BAK_EXT="$(awk -F'|' 'NF>0 && $1!="" && $1!="Name" {print $1}' "$BACKUP/_ext_postgres.txt" 2>/dev/null | sort -u)"
   if [ -n "$BAK_EXT" ]; then
-    MISS="$(diff_names "$BAK_EXT" <<<"$CUR_EXT" || true)"
-    ADD="$(added_names "$BAK_EXT" <<<"$CUR_EXT" || true)"
-    if [ -z "$MISS" ]; then _ok "все расширения из бэкапа установлены ($(echo "$BAK_EXT" | wc -l) шт.)"
+    MISS="$(diff_names "$BAK_EXT" "$CUR_EXT")"
+    ADD="$(added_names "$BAK_EXT" "$CUR_EXT")"
+    if [ -z "$MISS" ]; then
+      _ok "все расширения из бэкапа установлены ($(echo "$BAK_EXT" | wc -l) шт.)"
     else
       for e in $MISS; do _fail "расширение $e из бэкапа отсутствует"; done
     fi
@@ -273,17 +307,19 @@ else
   _fail "shared_preload_libraries = '$SPL' — pg_wait_sampling отсутствует в списке"
 fi
 
-for p in listen_addresses archive_mode lc_collate; do
+for p in listen_addresses archive_mode; do
   V="$(run_psql "show $p" 2>/dev/null || true)"
   [ -n "$V" ] && _info "$p = $V"
 done
 
 ENC="$(run_psql "show server_encoding" 2>/dev/null || true)"
-if [ "$ENC" = "UTF8" ]; then _ok "server_encoding = UTF8"
-else _warn "server_encoding = '${ENC:-?}' (сверьте с бэкапом: в кластере до апгрейда было UTF8)"
+if [ "$ENC" = "UTF8" ]; then
+  _ok "server_encoding = UTF8"
+else
+  _warn "server_encoding = '${ENC:-?}' (сверьте с бэкапом: в кластере до апгрейда было UTF8)"
 fi
 
-# ========================== 8. Библиотеки PG18 ===============================
+# ========================== 8. Библиотеки новой версии =======================
 _sec "8. Библиотеки новой версии и артефакты pg_upgrade"
 
 LIBDIR="$NEW_BINDIR/../lib"
