@@ -56,6 +56,19 @@
     # ИСПРАВЛЕНО (дефект 1): задача выполняется от root. Целевой каталог
     # /data/pg_data принадлежит postgres, но исходный /wal принадлежит root,
     # поэтому mv от postgres падал с Permission denied.
+    - name: Убедиться, что нет остатков незавершённого апгрейда (pg_data_{{ pg_old_version }})
+      ansible.builtin.stat:
+        path: "{{ pg_data }}_{{ pg_old_version }}"
+      register: renamed_leftover
+
+    - name: Остановиться при остатках прошлого запуска
+      ansible.builtin.assert:
+        that: not renamed_leftover.stat.exists
+        fail_msg: >
+          Существует {{ pg_data }}_{{ pg_old_version }} — след незавершённого
+          апгрейда. Переименование и initdb были бы пропущены молча (создаёт
+          риск сравнения 17→17 в pg_upgrade). Уберите каталог и повторите.
+
     - name: Переместить WAL-каталог внутрь каталога данных
       ansible.builtin.command:
         cmd: "mv {{ pg_wal }} {{ pg_data }}/pg_wal"
