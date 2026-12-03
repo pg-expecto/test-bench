@@ -48,6 +48,38 @@
 #      одинарных кавычках '\\.so$' сохраняет два бэкслеша, и regex_replace
 #      искал литеральный backslash перед суффиксом. Заменено на фильтр
 #      replace('.so', ''), не зависящий от регэксп-экранирования.
+#
+# Исправления после разбора job 653 (пост-проверка и pg_expecto):
+#  12) Секция 16 закомментировала shared_preload_libraries как «несовместимый»
+#      параметр — из-за этого pg_wait_sampling и pg_stat_statements не
+#      загрузились в новом кластере ("shared memory wasn't initialized yet").
+#      Добавлена секция 16b: значение параметра возвращается в новый конфиг
+#      после установки библиотек секцией 16a. Корневая причина устраняется
+#      отдельно: shared_preload_libraries нужно убрать из списка
+#      pg_conf_params_to_comment в defaults роли.
+#  13) Секция 16b промолчала (skipping): в job 653 живой строки параметра не
+#      было ни в одном из переносимых файлов — он жил в конфиге пакетной
+#      раскладки Debian /etc/postgresql/17/main/postgresql.conf (строка 773).
+#      Секция 16b v2: значение ищется в двух источниках (бэкап каталога
+#      данных, затем конфиг пакетной раскладки), а если не найдено нигде,
+#      но библиотеки установлены секцией 16a — роль печатает громкое
+#      предупреждение с инструкцией вместо молчаливого skipping.
+#  14) ЗАДАЧИ ВНЕ ЭТОГО ФАЙЛА: «Удалить старый каталог данных/WAL/логов»
+#      таргетили временные пути old_*, израсходованные секциями 1–12;
+#      фактический путь — {{ pg_data }}_{{ pg_old_version }} (и аналоги
+#      для WAL и логов). После успешного апгрейда в /data остался
+#      /data/pg_data_17 (50M).
+#  15) ЗАДАЧИ ВНЕ ЭТОГО ФАЙЛА: новая СУБД должна запускаться через
+#      ansible.builtin.systemd (юнит postgresql-18-custom.service),
+#      а не pg_ctl — иначе postmaster живёт вне управления systemd
+#      (в job 653 юнит не активен при работающем сервере).
+#  16) КОРНЕВАЯ ПРИЧИНА ДЕФЕКТА 13 — в backup.yml: кластер 17 работал по
+#      пакетной раскладке Debian, его действующий конфиг лежал в
+#      /etc/postgresql/17/main/ (с data_directory = '/data/pg_data'), а роль
+#      переносит только четыре файла из каталога данных. В backup.yml нужно
+#      сохранять фактические пути конфигов (SHOW config_file/hba_file/
+#      ident_file) и сам каталог пакетной раскладки; секция 16b этого файла
+#      закрывает критический случай shared_preload_libraries.
 # =============================================================================
 - name: Major upgrade — критический участок с откатом
   block:
@@ -252,6 +284,9 @@
       become_user: "{{ pg_os_user }}"
 
     # ============= 16. Отключение несовместимых параметров ===================
+    # ВНИМАНИЕ (дефект 12): список pg_conf_params_to_comment не должен
+    # содержать shared_preload_libraries — этот параметр не является
+    # несовместимым и обязан перенестись в новый кластер (см. секцию 16b).
     - name: Закомментировать несовместимые параметры в postgresql.conf
       ansible.builtin.lineinfile:
         path: "{{ pg_data }}/postgresql.conf"
@@ -361,9 +396,17 @@
           ({имя_библиотеки: имя_пакета}) и повторите запуск роли.
 
     # ============ 16b. Возврат shared_preload_libraries в новый конфиг =======
-    # ДОБАВЛЕНО (дефект 12): параметр не является несовместимым — библиотеки
-    # доустанавливаются секцией 16a, а сам параметр обязателен: без него
-    # pg_wait_sampling и pg_stat_statements не загружаются в новом кластере.
+    # ДОБАВЛЕНО (дефект 12), ДОПОЛНЕНО (дефект 13): параметр не является
+    # несовместимым — библиотеки доустанавливаются секцией 16a, а сам параметр
+    # обязателен для их загрузки (shared_preload_libraries). Значение ищется
+    # в двух источниках по порядку:
+    #   1) сохранённый до апгрейда postgresql.conf из каталога данных;
+    #   2) /etc/postgresql/<старая версия>/main/postgresql.conf — конфиг
+    #      пакетной раскладки Debian (в job 653 параметр жил именно там).
+    # Если живая строка не найдена нигде, а сторонние библиотеки установлены —
+    # роль печатает громкое предупреждение с инструкцией вместо молчаливого
+    # skipping (в job 653 задача уходила в skipping, и отсутствие параметра
+    # обнаружилось только пост-проверкой по ошибке pg_expecto).
     - name: Прочитать shared_preload_libraries из сохранённого конфига
       ansible.builtin.command:
         cmd: >-
@@ -375,16 +418,51 @@
       become: true
       become_user: "{{ pg_os_user }}"
 
+    - name: Прочитать shared_preload_libraries из конфига пакетной раскладки
+      ansible.builtin.command:
+        cmd: >-
+          grep -E '^[[:space:]]*shared_preload_libraries[[:space:]]*='
+          /etc/postgresql/{{ pg_old_version }}/main/postgresql.conf
+      register: pg_spl_etc_line
+      failed_when: false
+      changed_when: false
+      become: true
+
+    - name: Выбрать значение shared_preload_libraries из доступных источников
+      ansible.builtin.set_fact:
+        pg_spl_line: >-
+          {%- if pg_spl_backup_line.stdout_lines | default([]) | length > 0 -%}
+          {{ pg_spl_backup_line.stdout_lines[0] | trim }}
+          {%- elif pg_spl_etc_line.stdout_lines | default([]) | length > 0 -%}
+          {{ pg_spl_etc_line.stdout_lines[0] | trim }}
+          {%- endif -%}
+
     - name: Вернуть shared_preload_libraries в конфиг нового кластера
       ansible.builtin.lineinfile:
         path: "{{ pg_data }}/postgresql.conf"
         regexp: '^[#[:space:]]*shared_preload_libraries[[:space:]]*=.*$'
-        line: "{{ pg_spl_backup_line.stdout_lines[0] | default('') | trim }}"
+        line: "{{ pg_spl_line }}"
         state: present
-      when: pg_spl_backup_line.stdout_lines | length > 0
+      when: pg_spl_line | length > 0
       become: true
       become_user: "{{ pg_os_user }}"
 
+    - name: Предупредить, если shared_preload_libraries не найден ни в одном источнике
+      ansible.builtin.debug:
+        msg: >-
+          Живая строка shared_preload_libraries не найдена ни в
+          {{ pg_backup }}/{{ WORKDIR }}/postgresql.conf, ни в
+          /etc/postgresql/{{ pg_old_version }}/main/postgresql.conf, хотя
+          секция 16a установила библиотеки: {{ pg_missing_libs | join(', ') }}.
+          Без этого параметра расширения не загрузятся в новом кластере
+          (ошибка "shared memory wasn't initialized yet" при обращении к ним).
+          Восстановите значение вручную в {{ pg_data }}/postgresql.conf
+          (например, shared_preload_libraries = '{{ pg_missing_libs | join(", ") }}')
+          и перезапустите СУБД.
+      when:
+        - pg_missing_libs | length > 0
+        - pg_spl_line | length == 0
+      become: true
 
     # ================ 17. Рабочий каталог pg_upgrade =========================
     # ИСПРАВЛЕНО (дефект 3): /data принадлежит root (drwxr-xr-x), поэтому
