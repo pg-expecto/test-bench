@@ -68,56 +68,89 @@
   ansible.builtin.shell: |
     set -euo pipefail
     export LC_ALL=C
-    PSQL="{{ pg_old_bindir }}/psql -p {{ pg_port }} -U postgres -Aqt"
-    LOG="{{ pg_backup }}/{{ WORKDIR }}/collation.log"
-    : > "$LOG"
-    echo "$(date '+%Y%m%dT%H%M%S') ALTER COLLATION : STARTED" >> "$LOG"
 
-    for DB in $($PSQL -c "SELECT datname FROM pg_database ORDER BY datname"); do
-      INFO="$($PSQL -d postgres -Atc "SELECT coalesce(datcollate,'(null)') || '|' || datlocprovider::text || '|' || coalesce(datcollversion::text,'(null)') FROM pg_database WHERE datname = '$DB'")"
-      if [ -z "$INFO" ]; then
-        echo "WARN: no collation info returned for '$DB' - skipping" >> "$LOG"
+    PSQL="{{ pg_old_bindir }}/psql -X -p {{ pg_port }} -U postgres -Aqt"
+    LOG_DIR="{{ pg_backup }}/{{ WORKDIR }}"
+    LOG="${LOG_DIR}/collation.log"
+
+    install -d -m 0750 -- "$LOG_DIR"
+    : > "$LOG"
+    log() { printf '%s %s\n' "$(date '+%Y%m%dT%H%M%S')" "$*" >> "$LOG"; }
+
+    log "ALTER COLLATION : STARTED"
+
+    # 1. Список БД с явной проверкой кода возврата psql
+    if ! DBS="$($PSQL -c 'SELECT datname FROM pg_database ORDER BY datname')"; then
+      log "FAILED: cannot list databases via psql"
+      exit 1
+    fi
+    if [ -z "$DBS" ]; then
+      log "FAILED: empty database list"
+      exit 1
+    fi
+
+    # 2. Итерация с сохранением пробелов/спецсимволов в именах БД
+    while IFS= read -r DB; do
+      [ -z "$DB" ] && continue
+
+      # 3. datcollversion есть с PG10; datlocprovider (ICU) — только с PG15,
+      #    поэтому его не запрашиваем, чтобы не падать на PG13 (Debian 11).
+      #    :'dbname' — строковый литерал, безопасен к кавычкам в имени.
+      ROW="$($PSQL -d postgres -v dbname="$DB" -Atc \
+        "SELECT datcollate || '|' || coalesce(datcollversion::text, '(null)')
+           FROM pg_database WHERE datname = :'dbname'")" || {
+        log "WARN: cannot query database '$DB' - skipping"
+        continue
+      }
+      if [ -z "$ROW" ]; then
+        log "WARN: no collation info for '$DB' - skipping"
         continue
       fi
-      COLLATE="$(printf '%s' "$INFO" | cut -d'|' -f1)"
-      echo "$DB: collate='$COLLATE' info='$INFO'" >> "$LOG"
+
+      COLLATE="${ROW%%|*}"
+      log "$DB: collate='$COLLATE' info='$ROW'"
 
       if [ "$DB" = "template0" ]; then
-        echo "SKIP $DB: system template without collation version - REFRESH not needed" >> "$LOG"
+        log "SKIP $DB: system template without collation version - REFRESH not needed"
         continue
       fi
 
       case "$COLLATE" in
         C|POSIX)
-          echo "SKIP $DB: locale '$COLLATE' has no collation version - REFRESH not needed" >> "$LOG"
+          log "SKIP $DB: locale '$COLLATE' has no collation version - REFRESH not needed"
           ;;
         *)
-          if OUT="$($PSQL -d postgres -c "ALTER DATABASE \"$DB\" REFRESH COLLATION VERSION" 2>&1)"; then
-            printf '%s\n' "$OUT" >> "$LOG"
+          # 4. :"dbname" — идентификатор, безопасно к кавычкам в имени БД
+          if OUT="$($PSQL -d postgres -v dbname="$DB" \
+                     -c 'ALTER DATABASE :"dbname" REFRESH COLLATION VERSION' 2>&1)"; then
+            [ -n "$OUT" ] && log "$OUT"
           else
             RC=$?
-            printf '%s\n' "$OUT" >> "$LOG"
+            [ -n "$OUT" ] && log "$OUT"
             if printf '%s' "$OUT" | grep -q "invalid collation version change"; then
-              echo "SKIP $DB: no collation version to refresh (treated as OK)" >> "$LOG"
+              log "SKIP $DB: no collation version to refresh (treated as OK)"
             else
               echo "FAILED: ALTER DATABASE \"$DB\" REFRESH COLLATION VERSION (rc=$RC)" >&2
-              tail -n 10 "$LOG" >&2
+              tail -n 20 "$LOG" >&2
               exit 1
             fi
           fi
           ;;
       esac
-    done
+    done <<< "$DBS"
 
-    echo "$(date '+%Y%m%dT%H%M%S') ALTER COLLATION : FINISHED" >> "$LOG"
+    log "ALTER COLLATION : FINISHED"
+  args:
+    executable: /bin/bash          # критично: на Debian /bin/sh = dash, без pipefail
   become: true
   become_user: "{{ pg_os_user }}"
   changed_when: false
+  failed_when: false               # чтобы второй таск с осмысленным msg реально сработал
   register: pg_collation_result
 
 - name: Остановиться при ошибках обновления collation
   ansible.builtin.fail:
-    msg: >
+    msg: >-
       Обнаружены ошибки при обновлении collation (rc={{ pg_collation_result.rc }}).
       См. {{ pg_backup }}/{{ WORKDIR }}/collation.log
   when: pg_collation_result.rc != 0
