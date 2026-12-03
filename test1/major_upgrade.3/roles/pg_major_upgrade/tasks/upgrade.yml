@@ -78,6 +78,22 @@
       become: true
       become_user: root
 
+    # ИСПРАВЛЕНО после job 587: /data принадлежит root (drwxr-xr-x), а initdb
+    # выполняется от postgres и должен создать {{ pg_data }} заново (после
+    # переименования старого кластера пути не существует). Без права записи
+    # в /data initdb падает с Permission denied — создаём каталог заранее
+    # от root с владельцем postgres.
+    - name: Подготовить каталог данных для initdb нового кластера
+      ansible.builtin.file:
+        path: "{{ pg_data }}"
+        state: directory
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: '0700'
+      become: true
+      become_user: root
+
+
     # ============ 14. Перенос учётных данных и initdb нового кластера ========
     - name: Восстановить .pgpass для пользователя {{ pg_os_user }}
       ansible.builtin.copy:
@@ -248,6 +264,8 @@
         OLD_DATA="/data/old_pg_data_{{ pg_old_version }}"
         OLD_WAL="/wal/old_pg_wal_{{ pg_old_version }}"
         OLD_LOG="/log/old_pg_log_{{ pg_old_version }}"
+        OLD_LOG="/log/old_pg_log_{{ pg_old_version }}"
+        RENAMED_DATA="{{ pg_data }}_{{ pg_old_version }}"   # ← добавить
         PG_DATA="{{ pg_data }}"
         PG_WAL="{{ pg_wal }}"
         OLD_VERSION="{{ pg_old_version }}"
@@ -260,10 +278,13 @@
         return_old_data() {
           if [ -d "$OLD_DATA" ]; then
             mv "$OLD_DATA" "$PG_DATA"
+          elif [ -d "$RENAMED_DATA" ]; then
+            mv "$RENAMED_DATA" "$PG_DATA"
           else
-            rollback_failed "каталог данных версии ${OLD_VERSION} не найден ни в ${PG_DATA}, ни в ${OLD_DATA}"
+            rollback_failed "каталог данных версии ${OLD_VERSION} не найден ни в ${PG_DATA}, ни в ${OLD_DATA}, ни в ${RENAMED_DATA}"
           fi
         }
+
 
         restore_wal_layout() {
           # Если WAL встроен в каталог данных (реальный каталог, не симлинк) —
@@ -279,22 +300,27 @@
           chown -h {{ pg_os_user }}:{{ pg_os_user }} "$PG_DATA/pg_wal"
         }
 
-        # --- Шаг 1. Разобраться с содержимым {{ pg_data }} --------------------
-        if [ -f "$PG_DATA/PG_VERSION" ]; then
-          VER=$(cat "$PG_DATA/PG_VERSION")
-          if [ "$VER" != "$OLD_VERSION" ]; then
-            # В pg_data — новый (или частично созданный) кластер: в карантин,
-            # затем вернуть старый кластер на место.
-            if [ ! -e "/data/pg_data_failed_${STAMP}" ]; then
-              mv "$PG_DATA" "/data/pg_data_failed_${STAMP}"
-            fi
-            return_old_data
-          fi
-          # Иначе в pg_data уже лежит старый кластер — оставляем его на месте.
-        else
-          # pg_data отсутствует или не содержит PG_VERSION — вернуть старый.
-          return_old_data
+       # --- Шаг 1. Разобраться с содержимым {{ pg_data }} --------------------
+      if [ -f "$PG_DATA/PG_VERSION" ]; then
+        VER=$(cat "$PG_DATA/PG_VERSION")
+        if [ "$VER" != "$OLD_VERSION" ]; then
+          # В pg_data — новый (или частично созданный) кластер: в карантин,
+          # затем вернуть старый кластер на место.
+        if [ ! -e "/data/pg_data_failed_${STAMP}" ]; then
+          mv "$PG_DATA" "/data/pg_data_failed_${STAMP}"
         fi
+        return_old_data
+       fi
+      # Иначе в pg_data уже лежит старый кластер — оставляем его на месте.
+      elif [ -d "$PG_DATA" ]; then
+        # Частично инициализированный новый кластер без PG_VERSION (сбой
+        # внутри initdb) — в карантин, затем вернуть старый кластер.
+        mv "$PG_DATA" "/data/pg_data_failed_${STAMP}"
+        return_old_data
+      else
+        return_old_data
+      fi
+
 
         # --- Шаг 2. Восстановить раскладку WAL --------------------------------
         if [ "{{ pg_wal_was_link | default(true) }}" = "True" ]; then
