@@ -42,6 +42,12 @@
 #      в новую — сравнение составов libdir, установка недостающих пакетов
 #      (схема postgresql-<версия>-<имя>, для исключений — pg_ext_package_map)
 #      и проверка наличия .so до запуска pg_upgrade --check.
+#
+# Исправления после разбора сбоя job 626 (apt: postgresql-18-pg-wait-sampling.so):
+#  11) В секции 16a суффикс .so не убирался из имени библиотеки: в YAML
+#      одинарных кавычках '\\.so$' сохраняет два бэкслеша, и regex_replace
+#      искал литеральный backslash перед суффиксом. Заменено на фильтр
+#      replace('.so', ''), не зависящий от регэксп-экранирования.
 # =============================================================================
 - name: Major upgrade — критический участок с откатом
   block:
@@ -275,12 +281,16 @@
     # "$libdir/pg_wait_sampling" — сторонние расширения ставятся по мажорным
     # версиям отдельно, и библиотеки из 17/lib не видны установке 18.
     # Секция сравнивает состав библиотек старого и нового libdir, находит
-    # сторонние (третьи по отношению к пакетам PostgreSQL), доустанавливает
-    # их пакетами и проверяет результат до запуска pg_upgrade --check.
-    # Ядро и contrib (pg_stat_statements, plpgsql и т.п.) входят в основной
-    # пакет, поэтому в diff не попадают. Для библиотек, чьё имя пакета не
-    # совпадает со схемой postgresql-<версия>-<имя>, соответствие задаётся
-    # переменной pg_ext_package_map; pg_ext_lib_skip — список исключений.
+    # сторонние, доустанавливает их пакетами и проверяет результат до запуска
+    # pg_upgrade --check. Ядро и contrib (pg_stat_statements, plpgsql и т.п.)
+    # входят в основной пакет, поэтому в diff не попадают. Для библиотек,
+    # чьё имя пакета не совпадает со схемой postgresql-<версия>-<имя>,
+    # соответствие задаётся переменной pg_ext_package_map;
+    # pg_ext_lib_skip — список исключений.
+    #
+    # ИСПРАВЛЕНО после job 626 (дефект 11): суффикс .so снимается фильтром
+    # replace, а не regex_replace — в одинарных YAML-кавычках '\\.so$'
+    # сохраняет два бэкслеша, и регэксп не совпадал с суффиксом.
     - name: Получить список библиотек старой версии PostgreSQL
       ansible.builtin.find:
         paths: "{{ pg_old_bindir }}/../lib"
@@ -299,9 +309,9 @@
       ansible.builtin.set_fact:
         pg_missing_libs: >-
           {{ (pg_old_libs.files | map(attribute='path') | map('basename')
-              | map('regex_replace', '\\.so$', '')
+              | map('replace', '.so', '')
               | difference(pg_new_libs.files | map(attribute='path') | map('basename')
-                  | map('regex_replace', '\\.so$', ''))
+                  | map('replace', '.so', ''))
               | difference(pg_ext_lib_skip | default([]))
               | list) | sort }}
 
