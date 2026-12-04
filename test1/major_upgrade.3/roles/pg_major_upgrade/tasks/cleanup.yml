@@ -38,39 +38,36 @@
 
 # --- Снятие устаревшей регистрации кластера старой версии (post-730) ---
 # Пакеты старой версии удалены, но conffiles apt сохраняют
-# /etc/postgresql/<OLD>/main: pg_lsclusters продолжает показывать кластер,
-# у которого нет бинарников. pg_wrapper (pgbench и др.) резолвит версию по
-# этой регистрации и падает с "Error: PostgreSQL version 17 is not
-# installed". Регистрация — только конфиг-каталог Debian-обёртки; данные
-# старого кластера лежат в /data/pg_data_<OLD> и не затрагиваются.
+# /etc/postgresql/<OLD>/main: pg_lsclusters продолжает показывать кластер
+# без бинарников, и pg_wrapper (pgbench и др.) резолвит версию по этой
+# регистрации, падая с "Error: PostgreSQL version 17 is not installed".
+# ВАЖНО: используем именно удаление конфиг-каталога, а НЕ pg_dropcluster —
+# тот удаляет каталоги данных/WAL/TS из регистрации (data_directory в
+# /etc/postgresql/<OLD>/main/postgresql.conf может указывать на
+# /data/pg_data — живой кластер новой версии). Данные старого кластера
+# лежат в /data/pg_data_<OLD> и здесь не затрагиваются.
 - name: Проверить наличие устаревшей регистрации кластера {{ pg_old_version }} (Debian)
   ansible.builtin.stat:
-    path: "/etc/postgresql/{{ pg_old_version }}"
+    path: "/etc/postgresql/{{ pg_old_version }}/main"
   register: pg_old_debian_reg
-
-- name: Снять устаревшую регистрацию кластера {{ pg_old_version }} (pg_dropcluster)
-  ansible.builtin.command:
-    cmd: "pg_dropcluster {{ pg_old_version }} main"
-  register: pg_dropcluster_result
-  when: pg_old_debian_reg.stat.exists
+  tags: [cleanup]
   become: true
-  changed_when: true
-  failed_when: false
-  ignore_errors: true
+  become_user: root
 
-- name: Убрать конфиг-каталог старой версии, если pg_dropcluster недоступен
+- name: Снять устаревшую регистрацию кластера {{ pg_old_version }} (удалить конфиг-каталог)
   ansible.builtin.file:
     path: "/etc/postgresql/{{ pg_old_version }}"
     state: absent
-  when:
-    - pg_old_debian_reg.stat.exists
-    - pg_dropcluster_result.rc is defined
-    - pg_dropcluster_result.rc != 0
+  when: pg_old_debian_reg.stat.exists
+  tags: [cleanup]
+  become: true
+  become_user: root
 
 - name: Убедиться, что регистрации старой версии больше нет
-  ansible.builtin.command:
-    cmd: pg_lsclusters
+  ansible.builtin.command: pg_lsclusters
   register: pg_lsclusters_after
   when: pg_old_debian_reg.stat.exists
   changed_when: false
-  failed_when: "'{{ pg_old_version }} main' in pg_lsclusters_after.stdout"
+  tags: [cleanup]
+  failed_when: pg_lsclusters_after.stdout is search('^' ~ pg_old_version ~ ' main\s', multiline=true)
+
