@@ -39,6 +39,17 @@
 #     случаях даёт подсказку для диагностики.
 #   - секция 1: INFO о времени старта постмастера с напоминанием сверить его
 #     с моментом завершения job (постмастер должен подняться задачей роли).
+#
+# Дефект, исправленный в этой версии (post-713):
+#   - секция 6: списки из бэкапа снимались выводом \l, а ACL-колонка
+#     (array_to_string(datacl, E'\n')) рвёт строку результата переводами
+#     строк: хвост вида "postgres=CTc/postgres" попадал в сравнение как имя
+#     базы и давал ложный FAIL "база postgres=CTc/postgres из бэкапа
+#     отсутствует". Теперь все три списка (_db.txt, _roles.txt,
+#     _ext_postgres.txt) перед сравнением нормализуются функцией clean_bak:
+#     отбрасываются заголовки и ACL-хвосты (символ "=" в первом столбце —
+#     записи ACL всегда вида "роль=права/грантор", а в именах баз, ролей
+#     и расширений он не встречается).
 # =============================================================================
 set -u   # намеренно без set -e: скрипт должен отработать все секции
 
@@ -73,6 +84,19 @@ fi
 
 # Извлечение первого столбца из вывода psql -Aqt (формат col|col|col).
 first_col() { awk -F'|' 'NF>0 && $1!="" {print $1}'; }
+
+# ИСПРАВЛЕНО (post-713): нормализация списков из бэкапных файлов.
+# Вывод \l содержит ACL с переводами строк ("=Tc/postgres" и следом
+# "postgres=CTc/postgres"), которые ломают построчный разбор: хвост строки
+# выглядит как имя базы. clean_bak печатает только валидный первый столбец:
+# непустой, не заголовок, без ACL-записей. Заодно снимает паддинг, если
+# бэкапный файл когда-нибудь снимут в aligned-формате.
+clean_bak() {
+  awk -F'|' 'NF>0 {
+    gsub(/^[ \t]+/,"",$1); gsub(/[ \t]+$/,"",$1);
+    if ($1!="" && $1!="Name" && $1!="Role" && $1!="Rolname" && $1 !~ /=/) print $1
+  }' "$1"
+}
 
 # ИСПРАВЛЕНО: обе стороны сравнения — аргументы-строки, а не файлы.
 # Прежняя версия объявляла функции файловыми ($1/$2) и вызывалась с одной
@@ -231,9 +255,9 @@ _sec "6. Сверка баз/ролей/расширений с дампами �
 if [ ! -d "$BACKUP" ]; then
   _fail "каталог бэкапа $BACKUP недоступен — сверка с «до» невозможна"
 else
-  # --- Базы (первый столбец \l+) ---
+  # --- Базы (первый столбец; бэкап снят из \l, нормализуем clean_bak) ---
   CUR_DBS="$(run_psql 'select datname from pg_database' 2>/dev/null | first_col | sort -u)"
-  BAK_DBS="$(awk -F'|' 'NF>0 && $1!="" && $1!="Name" {print $1}' "$BACKUP/_db.txt" 2>/dev/null | sort -u)"
+  BAK_DBS="$(clean_bak "$BACKUP/_db.txt" 2>/dev/null | sort -u)"
   if [ -n "$BAK_DBS" ]; then
     MISS="$(diff_names "$BAK_DBS" "$CUR_DBS")"
     ADD="$(added_names "$BAK_DBS" "$CUR_DBS")"
@@ -247,9 +271,9 @@ else
     _warn "$BACKUP/_db.txt пуст или недоступен — сверка баз не выполнена"
   fi
 
-  # --- Роли (первый столбец \du+) ---
+  # --- Роли (первый столбец \du+; нормализуем clean_bak) ---
   CUR_ROLES="$(run_psql 'select rolname from pg_roles' 2>/dev/null | first_col | sort -u)"
-  BAK_ROLES="$(awk -F'|' 'NF>0 && $1!="" && $1!="Role" && $1!="Rolname" {print $1}' "$BACKUP/_roles.txt" 2>/dev/null | sort -u)"
+  BAK_ROLES="$(clean_bak "$BACKUP/_roles.txt" 2>/dev/null | sort -u)"
   if [ -n "$BAK_ROLES" ]; then
     MISS="$(diff_names "$BAK_ROLES" "$CUR_ROLES")"
     ADD="$(added_names "$BAK_ROLES" "$CUR_ROLES")"
@@ -263,9 +287,10 @@ else
     _warn "$BACKUP/_roles.txt пуст или недоступен — сверка ролей не выполнена"
   fi
 
-  # --- Расширения (первый столбец \dx: Name|Version|Schema|Description) ---
+  # --- Расширения (первый столбец \dx: Name|Version|Schema|Description;
+  #     нормализуем clean_bak единообразно) ---
   CUR_EXT="$(run_psql 'select extname from pg_extension' 2>/dev/null | first_col | sort -u)"
-  BAK_EXT="$(awk -F'|' 'NF>0 && $1!="" && $1!="Name" {print $1}' "$BACKUP/_ext_postgres.txt" 2>/dev/null | sort -u)"
+  BAK_EXT="$(clean_bak "$BACKUP/_ext_postgres.txt" 2>/dev/null | sort -u)"
   if [ -n "$BAK_EXT" ]; then
     MISS="$(diff_names "$BAK_EXT" "$CUR_EXT")"
     ADD="$(added_names "$BAK_EXT" "$CUR_EXT")"
