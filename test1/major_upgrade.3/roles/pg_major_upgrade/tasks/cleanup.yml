@@ -2,6 +2,30 @@
 # =============================================================================
 # cleanup.yml — секция 26: очистка. Выполняется ТОЛЬКО при явном --tags cleanup
 # (в диспетчере блок помечен tags: [never, cleanup]).
+#
+# Изменения после разбора job 730 (post-730):
+#   1) Снятие устаревшей Debian-регистрации старой версии: после удаления
+#      пакетов conffiles apt сохраняют /etc/postgresql/<OLD>/<CLUSTER>,
+#      pg_lsclusters продолжает показывать кластер без бинарников, и
+#      pg_wrapper (pgbench и др.) резолвит версию по этой регистрации,
+#      падая с "Error: PostgreSQL version 17 is not installed".
+#      Регистрация снимается удалением конфиг-каталога — pg_dropcluster
+#      здесь НЕ используется: он удаляет каталоги данных/WAL/TS из
+#      регистрации (data_directory в осиротевшем конфиге может указывать
+#      на {{ pg_data }} — живой кластер новой версии; см. дефект 16 в
+#      upgrade.yml: в job 653 конфиг 17/main содержал
+#      data_directory = '/data/pg_data').
+#   2) Ретаргетинг очистки остатка данных (дефект 14 из upgrade.yml):
+#      задачи «Удалить старый каталог данных/WAL/логов» выше таргетят
+#      временные пути old_*, израсходованные секциями 1–12 успешного
+#      прогона; фактический остаток после успешного апгрейда —
+#      {{ pg_data }}_{{ pg_old_version }} (и аналоги для WAL/логов —
+#      в job 713/730 остался /data/pg_data_17). Остаток удаляется только
+#      после проверки содержимого PG_VERSION: совпадение версии
+#      гарантирует, что под именем лежит старый кластер, а не живой
+#      новый. ВНИМАНИЕ: {{ pg_data }}_{{ pg_old_version }} — последний
+#      путь отката (pg_upgrade --link не оставляет независимой копии):
+#      cleanup запускать только после функциональной проверки приложения.
 # =============================================================================
 - name: Удалить старый каталог данных
   ansible.builtin.file:
@@ -38,18 +62,22 @@
 
 # --- Снятие устаревшей регистрации кластера старой версии (post-730) ---
 # Пакеты старой версии удалены, но conffiles apt сохраняют
-# /etc/postgresql/<OLD>/main: pg_lsclusters продолжает показывать кластер
-# без бинарников, и pg_wrapper (pgbench и др.) резолвит версию по этой
-# регистрации, падая с "Error: PostgreSQL version 17 is not installed".
-# ВАЖНО: используем именно удаление конфиг-каталога, а НЕ pg_dropcluster —
-# тот удаляет каталоги данных/WAL/TS из регистрации (data_directory в
-# /etc/postgresql/<OLD>/main/postgresql.conf может указывать на
-# /data/pg_data — живой кластер новой версии). Данные старого кластера
-# лежат в /data/pg_data_<OLD> и здесь не затрагиваются.
+# /etc/postgresql/<OLD>/<CLUSTER>: pg_lsclusters продолжает показывать
+# кластер без бинарников, и pg_wrapper (pgbench и др.) резолвит версию по
+# этой регистрации, падая с "Error: PostgreSQL version 17 is not
+# installed". Снимаем регистрацию удалением конфиг-каталога — по той же
+# схеме, что и удаление автокластера в install_new.yml, но без
+# pg_dropcluster: тот удаляет каталоги данных/WAL/TS из регистрации
+# (data_directory в осиротевшем конфиге может указывать на {{ pg_data }} —
+# живой кластер новой версии; см. дефект 16 в upgrade.yml). Данные
+# старого кластера лежат в {{ pg_data }}_{{ pg_old_version }} и здесь
+# не затрагиваются. При pg_use_pg_wrapper=true роль управляет wrapper'ом
+# через симлинки (см. install_new.yml), и очистка регистрации не требуется.
 - name: Проверить наличие устаревшей регистрации кластера {{ pg_old_version }} (Debian)
   ansible.builtin.stat:
-    path: "/etc/postgresql/{{ pg_old_version }}/main"
+    path: "/etc/postgresql/{{ pg_old_version }}/{{ pg_debian_cluster }}/postgresql.conf"
   register: pg_old_debian_reg
+  when: not (pg_use_pg_wrapper | bool)
   tags: [cleanup]
   become: true
   become_user: root
@@ -58,7 +86,9 @@
   ansible.builtin.file:
     path: "/etc/postgresql/{{ pg_old_version }}"
     state: absent
-  when: pg_old_debian_reg.stat.exists
+  when:
+    - not (pg_use_pg_wrapper | bool)
+    - pg_old_debian_reg.stat.exists
   tags: [cleanup]
   become: true
   become_user: root
@@ -66,8 +96,65 @@
 - name: Убедиться, что регистрации старой версии больше нет
   ansible.builtin.command: pg_lsclusters
   register: pg_lsclusters_after
-  when: pg_old_debian_reg.stat.exists
+  when:
+    - not (pg_use_pg_wrapper | bool)
+    - pg_old_debian_reg.stat.exists
   changed_when: false
   tags: [cleanup]
-  failed_when: pg_lsclusters_after.stdout is search('^' ~ pg_old_version ~ ' main\s', multiline=true)
+  become: true
+  become_user: root
+  failed_when: pg_lsclusters_after.stdout is search('^' ~ pg_old_version ~ ' ' ~ pg_debian_cluster ~ '\s', multiline=true)
 
+# --- Удаление остатка каталога данных старой версии (post-713/730, дефект 14) ---
+# Путь фактического остатка после успешного апгрейда —
+# {{ pg_data }}_{{ pg_old_version }} (создаётся задачей «Переименовать каталог
+# данных старой версии» в upgrade.yml). Задачи «Удалить старый каталог
+# данных/WAL/логов» выше таргетят old_* и на успешном прогоне являются
+# no-op. Удаляем остаток только после проверки PG_VERSION: совпадение
+# версии гарантирует, что под именем pg_data_{{ pg_old_version }} лежит
+# именно старый кластер, а не живой новый. pg_dropcluster здесь не
+# используется (см. блок снятия регистрации выше). Данные — последний
+# путь отката при pg_upgrade --link: удалять только после функциональной
+# проверки приложения поверх новой версии.
+- name: Проверить наличие остатка каталога данных старой версии
+  ansible.builtin.stat:
+    path: "{{ pg_data }}_{{ pg_old_version }}"
+  register: pg_renamed_leftover
+  tags: [cleanup]
+  become: true
+  become_user: root
+
+- name: Прочитать PG_VERSION остатка каталога данных
+  ansible.builtin.command:
+    cmd: "cat {{ pg_data }}_{{ pg_old_version }}/PG_VERSION"
+  register: pg_leftover_pgversion
+  when: pg_renamed_leftover.stat.exists
+  changed_when: false
+  failed_when: false
+  tags: [cleanup]
+  become: true
+  become_user: root
+
+- name: Убедиться, что остаток — кластер старой версии (не живой новый)
+  ansible.builtin.assert:
+    that: pg_leftover_pgversion.stdout is search('^' ~ pg_old_version ~ '\s*$')
+    fail_msg: >
+      В {{ pg_data }}_{{ pg_old_version }}/PG_VERSION записано
+      '{{ pg_leftover_pgversion.stdout | default("файл отсутствует") }}',
+      а не {{ pg_old_version }}. Удаление отменено — сверьте каталог вручную
+      (pg_controldata, состав баз) и удалите или заархивируйте его в
+      {{ pg_backup }} после функциональной проверки приложения.
+  when: pg_renamed_leftover.stat.exists
+  tags: [cleanup]
+  changed_when: false
+
+- name: Удалить каталог данных старой версии после проверки версии
+  ansible.builtin.file:
+    path: "{{ pg_data }}_{{ pg_old_version }}"
+    state: absent
+  when:
+    - pg_renamed_leftover.stat.exists
+    - pg_leftover_pgversion.stdout is search('^' ~ pg_old_version ~ '\s*$')
+  tags: [cleanup]
+  become: true
+  become_user: root
