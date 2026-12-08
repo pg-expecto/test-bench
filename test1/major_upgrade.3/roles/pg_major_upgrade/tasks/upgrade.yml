@@ -80,6 +80,23 @@
 #      сохранять фактические пути конфигов (SHOW config_file/hba_file/
 #      ident_file) и сам каталог пакетной раскладки; секция 16b этого файла
 #      закрывает критический случай shared_preload_libraries.
+#
+# Доработка по запросу (протоколирование критического участка):
+#  17) Секция 16: задачи комментирования регистрируют результат, и полный
+#      список отключаемых параметров и функций (планируемые к отключению +
+#      фактический статус по каждому конфигу) сохраняется в
+#      /tmp/disable_by_upgrade.txt (0777). Файл пишется и тогда, когда
+#      переносимые конфиги отсутствуют в бэкапе.
+#  18) Протокол pg_upgrade --check дополнительно сохраняется в
+#      /tmp/pg_upgrade_check.txt (0777). Задача --check переведена на
+#      failed_when: false + assert — протокол сохраняется и при сбое,
+#      после чего ассерт пробрасывает ошибку в существующий rescue.
+#  19) Протокол pg_upgrade сохраняется в /tmp/pg_upgrade_log.txt (0777)
+#      до проверки результата: задача pg_upgrade переведена на
+#      failed_when: false, протокол пишется при любом исходе, затем ассерт
+#      при неуспешном rc пробрасывает ошибку в rescue с откатом. Детальные
+#      логи pg_upgrade (pg_upgrade_internal.log, pg_upgrade_output.d/)
+#      по-прежнему остаются в рабочем каталоге /data/{{ WORKDIR }}.
 # =============================================================================
 - name: Major upgrade — критический участок с откатом
   block:
@@ -287,6 +304,10 @@
     # ВНИМАНИЕ (дефект 12): список pg_conf_params_to_comment не должен
     # содержать shared_preload_libraries — этот параметр не является
     # несовместимым и обязан перенестись в новый кластер (см. секцию 16b).
+    #
+    # ДОБАВЛЕНО (доработка 17): задачи комментирования регистрируют результат,
+    # а полный протокол отключения (список параметров и фактический статус по
+    # каждому конфигу) сохраняется в /tmp/disable_by_upgrade.txt (0777).
     - name: Закомментировать несовместимые параметры в postgresql.conf
       ansible.builtin.lineinfile:
         path: "{{ pg_data }}/postgresql.conf"
@@ -294,6 +315,7 @@
         line: "# \\g<0>  # отключено при major upgrade"
         backrefs: true
       loop: "{{ pg_conf_params_to_comment }}"
+      register: pg_comment_conf_results
       failed_when: false
       when: backup_postgresql_conf.stat.exists
       become: true
@@ -306,10 +328,46 @@
         line: "# \\g<0>  # отключено при major upgrade"
         backrefs: true
       loop: "{{ pg_conf_params_to_comment }}"
+      register: pg_comment_auto_results
       failed_when: false
       when: backup_postgresql_auto_conf.stat.exists
       become: true
       become_user: "{{ pg_os_user }}"
+
+    - name: Сформировать протокол отключаемых параметров и функций
+      ansible.builtin.set_fact:
+        pg_disable_report: |
+          # Отключаемые при major upgrade параметры и функции (секция 16)
+          # Дата: {{ now(utc=true, fmt='%Y-%m-%d %H:%M:%S UTC') }}
+          # Источник списка: pg_conf_params_to_comment (defaults роли)
+          #
+          # ВНИМАНИЕ (дефект 12): shared_preload_libraries в этот список не
+          # входит и не отключается — он восстанавливается секцией 16b.
+
+          == Планируемые к отключению параметры ==
+          {% for p in pg_conf_params_to_comment %}
+          - {{ p }}
+          {% endfor %}
+
+          == Статус: postgresql.conf ==
+          {% for r in pg_comment_conf_results.results | default([]) %}
+          - {{ r.item }}: {{ 'найден и закомментирован' if r is changed else ('файл отсутствует — обработка пропущена' if r is skipped else 'живая строка не найдена') }}
+          {% endfor %}
+
+          == Статус: postgresql.auto.conf ==
+          {% for r in pg_comment_auto_results.results | default([]) %}
+          - {{ r.item }}: {{ 'найден и закомментирован' if r is changed else ('файл отсутствует — обработка пропущена' if r is skipped else 'живая строка не найдена') }}
+          {% endfor %}
+
+    # ИСПРАВЛЕНО (доработка 17): протокол пишется в /tmp даже если оба
+    # переносимых конфига отсутствуют в бэкапе — список отключаемых параметров
+    # важен для разбора инцидента в любом случае.
+    - name: Сохранить список отключаемых параметров в /tmp/disable_by_upgrade.txt
+      ansible.builtin.copy:
+        content: "{{ pg_disable_report }}"
+        dest: /tmp/disable_by_upgrade.txt
+        mode: '0777'
+      become: true
 
     # =========== 16a. Доустановка сторонних расширений старой версии =========
     # ДОБАВЛЕНО после job 613: pg_upgrade --check упал на
@@ -480,6 +538,11 @@
       become_user: root
 
     # ================= 18. pg_upgrade --check и pg_upgrade ===================
+    # ДОБАВЛЕНО (доработка 18): --check переведён на failed_when: false —
+    # протокол сохраняется в /tmp/pg_upgrade_check.txt (0777) при любом
+    # исходе, затем ассерт пробрасывает ошибку в rescue с откатом.
+    # ДОБАВЛЕНО (доработка 19): аналогично для самого pg_upgrade —
+    # протокол пишется в /tmp/pg_upgrade_log.txt (0777) до проверки rc.
     - name: Запустить pg_upgrade --check
       ansible.builtin.command:
         cmd: >-
@@ -495,6 +558,7 @@
       become: true
       become_user: "{{ pg_os_user }}"
       changed_when: false
+      failed_when: false
 
     - name: Сохранить лог pg_upgrade --check
       ansible.builtin.copy:
@@ -503,6 +567,21 @@
         mode: '0640'
       become: true
       become_user: "{{ pg_os_user }}"
+
+    - name: Сохранить протокол pg_upgrade --check в /tmp/pg_upgrade_check.txt
+      ansible.builtin.copy:
+        content: "{{ pg_upgrade_check.stdout }}\n{{ pg_upgrade_check.stderr }}"
+        dest: /tmp/pg_upgrade_check.txt
+        mode: '0777'
+      become: true
+
+    - name: Убедиться, что pg_upgrade --check прошёл успешно
+      ansible.builtin.assert:
+        that: pg_upgrade_check.rc == 0
+        fail_msg: >-
+          pg_upgrade --check завершился с ошибкой (rc={{ pg_upgrade_check.rc }}).
+          Протокол сохранён в /tmp/pg_upgrade_check.txt и
+          {{ pg_backup }}/{{ WORKDIR }}/pg_upgrade.check.log. Выполняется откат.
 
     - name: Запустить pg_upgrade
       ansible.builtin.command:
@@ -518,13 +597,31 @@
       become: true
       become_user: "{{ pg_os_user }}"
       register: pg_upgrade_result
+      failed_when: false
+
+    - name: Сохранить протокол pg_upgrade в /tmp/pg_upgrade_log.txt
+      ansible.builtin.copy:
+        content: "{{ pg_upgrade_result.stdout }}\n{{ pg_upgrade_result.stderr }}"
+        dest: /tmp/pg_upgrade_log.txt
+        mode: '0777'
+      become: true
+
+    - name: Убедиться, что pg_upgrade прошёл успешно
+      ansible.builtin.assert:
+        that: pg_upgrade_result.rc == 0
+        fail_msg: >-
+          pg_upgrade завершился с ошибкой (rc={{ pg_upgrade_result.rc }}).
+          Протокол сохранён в /tmp/pg_upgrade_log.txt; детальные логи — в
+          /data/{{ WORKDIR }} (pg_upgrade_internal.log, pg_upgrade_output.d/).
+          Выполняется откат.
 
   rescue:
     - name: ОШИБКА major upgrade — начало отката
       ansible.builtin.debug:
         msg: >
           Сбой на критическом участке (rc={{ pg_upgrade_result.rc | default('n/a') }}).
-          Выполняется полный откат. Логи: {{ pg_backup }}/{{ WORKDIR }}
+          Выполняется полный откат. Логи: {{ pg_backup }}/{{ WORKDIR }};
+          протоколы также в /tmp/pg_upgrade_check.txt и /tmp/pg_upgrade_log.txt.
 
     - name: Остановить процессы новой версии, если они остались
       ansible.builtin.command:
