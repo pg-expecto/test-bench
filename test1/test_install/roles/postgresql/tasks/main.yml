@@ -1,4 +1,22 @@
 ---
+# Разумная защита: факты должны быть собраны, иначе RAM считается равной нулю.
+- name: Assert host RAM is known
+  ansible.builtin.assert:
+    that:
+      - ansible_memtotal_mb is defined
+      - ansible_memtotal_mb | int > 0
+    fail_msg: >-
+      ansible_memtotal_mb не определён — проверьте gather_facts: yes
+      или добавьте явный setup для хостов.
+
+# Вывод рассчитанных значений в лог выполнения роли.
+- name: Log calculated memory parameters
+  ansible.builtin.debug:
+    msg: >-
+      [pg_role] RAM host: {{ ansible_memtotal_mb }} MiB ->
+      shared_buffers = {{ pg_shared_buffers }},
+      effective_cache_size = {{ pg_effective_cache_size }}
+
 - name: Установка пакетов и репозитория PGDG
   ansible.builtin.include_tasks: install.yml
 
