@@ -1,37 +1,22 @@
 #!/usr/bin/env bash
-# tune_after_install.sh — корректировка конфигурации после инсталляции
-# Генерируется ролью postgresql; значения берутся из переменных роли.
-# Параметры preload/логирования задаёт configure.yml (pg_conf_params) —
-# здесь их дублировать не нужно.
+# tune_after_install.sh — проверки окружения после инсталляции.
+# Все параметры postgresql.conf (shared_buffers, effective_cache_size,
+# max_connections, wal_keep_size, preload/логирование) задаёт configure.yml
+# через pg_conf_params. Здесь их дублировать ЗАПРЕЩЕНО: единственная точка
+# истины — pg_conf_params в defaults/main.yml.
 set -euo pipefail
 
-CONF="{{ pg_config_dir }}/postgresql.conf"
 DATA_DIR="{{ pg_data_dir }}"
 LOG_DIR="{{ pg_log_dir }}"
 
 log() { echo "[tune] $(date '+%F %T') ${*}"; }
 
-# Разделитель sed — '~': значения вида '%m| %d| ...' содержат '|' и сломали бы '|'
-set_param() {
-  local name="$1" value="$2"
-  if grep -qE "^#?[[:space:]]*${name}[[:space:]]*=" "${CONF}"; then
-    sed -ri "s~^#?[[:space:]]*${name}[[:space:]]*=.*~${name} = '${value}'~" "${CONF}"
-  else
-    printf "%s = '%s'\n" "${name}" "${value}" >> "${CONF}"
-  fi
-  log "set ${name} = ${value}"
-}
-
-set_param shared_buffers        "{{ pg_shared_buffers }}"
-set_param effective_cache_size  "{{ pg_effective_cache_size }}"
-set_param max_connections       "{{ pg_max_connections }}"
-set_param wal_keep_size         "{{ pg_wal_keep_size }}"
-
+# Проверяем каталоги ДО любых действий — fail fast.
 for d in "${DATA_DIR}" "${LOG_DIR}"; do
   if [ ! -d "${d}" ]; then
     log "ERROR: каталог ${d} отсутствует"; exit 1
   fi
 done
 
-log "tune_after_install.sh завершен. Перезапуск выполнит handler роли."
+log "tune_after_install.sh завершен. Параметры применяет configure.yml."
 exit 0
