@@ -2,6 +2,18 @@
 # Версия по умолчанию; фактическое значение приходит из vars_prompt / AWX survey
 pg_version: "17"
 
+# =====================================================================
+# Параметры памяти: 50% от фактического объёма RAM хоста.
+# ansible_memtotal_mb доступен при gather_facts: yes и выражен в MiB.
+# Значение считается на каждом хосте отдельно (иначе вернулась бы одна
+# цифра с первого хоста на все остальные).
+# Если факты не собраны, значения станут 0MB — роль оборвётся с ошибкой
+# через assert в tasks/main.yml, ничего в конфиг не запишется.
+# =====================================================================
+pg_ram_fraction: "0.5"  # доля RAM, отводимая обоим параметрам
+pg_shared_buffers: "{{ ((ansible_memtotal_mb | int) * (pg_ram_fraction | float)) | round | int }}MB"
+pg_effective_cache_size: "{{ ((ansible_memtotal_mb | int) * (pg_ram_fraction | float)) | round | int }}MB"
+
 # Библиотеки, загружаемые при старте сервера, и расширения для CREATE EXTENSION.
 # Порядок важен: pg_stat_statements должен стоять первым, иначе он перепишет
 # queryid у utility-запросов, которые перехватит pg_wait_sampling.
@@ -42,8 +54,6 @@ pg_service_group: postgres
 # Параметры кластера
 pg_listen_addresses: "*"
 pg_port: 5432
-pg_shared_buffers: "256MB"
-pg_effective_cache_size: "768MB"
 pg_max_connections: 100
 pg_wal_keep_size: "512MB"
 
