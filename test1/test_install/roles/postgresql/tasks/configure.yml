@@ -38,6 +38,21 @@
 # вызов упадёт с ошибкой "cluster configuration already exists". Инициализируем
 # каталог initdb напрямую: регистрация в pg_lsclusters и конфигурационные файлы
 # в /etc/postgresql остаются прежними, их перезаписывать не нужно.
+# FIX: предварительное создание remote_tmp для пользователя postgres — иначе
+# модуль при первом прогоне сам создаёт /var/lib/postgresql/.ansible/tmp
+# с варнингом "did not exist and was created with a mode of 0700".
+- name: Подготовка remote_tmp для задач от имени postgres
+  ansible.builtin.file:
+    path: "/var/lib/{{ pg_service_user }}/.ansible/tmp"
+    state: directory
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "0700"
+  become: true
+  when:
+    - pg_cluster_conf.stat.exists
+    - not pg_data_initialized.stat.exists
+
 - name: Инициализация каталога данных при существующем конфиге (initdb)
   ansible.builtin.command:
     cmd: >-
@@ -74,6 +89,9 @@
 # postgresql.conf за каждый прогон (по одной на каждый пункт loop'а).
 # Значения в defaults хранятся БЕЗ кавычек — их добавляет эта задача,
 # поэтому дублирования кавычек не возникает.
+# После включения shared_buffers/effective_cache_size/max_connections/wal_keep_size
+# в pg_conf_params эти четыре пункта на следующем прогоне дадут changed
+# и запустят рестарт через notify — ожидаемое поведение.
 - name: Настройка параметров postgresql.conf
   ansible.builtin.lineinfile:
     path: "{{ pg_config_dir }}/postgresql.conf"
@@ -100,8 +118,11 @@
 - name: Применение хендлеров до создания расширений
   ansible.builtin.meta: flush_handlers
 
+# FIX: добавлен login_db — без него модуль молча подключается к дефолтной базе
+# и AWX пишет варнинг "Database name has not been passed" (виден в job 866).
 - name: Создание расширений в базе postgres
   community.postgresql.postgresql_query:
+    login_db: postgres
     login_unix_socket: /var/run/postgresql
     query: "CREATE EXTENSION IF NOT EXISTS {{ item }};"
   become: true
