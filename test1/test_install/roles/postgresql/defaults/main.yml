@@ -80,13 +80,17 @@ pg_base_conf_params:
   - { key: data_directory,   value: "{{ pg_data_dir }}" }
 
 # Параметры postgresql.conf для донастройки (значения без кавычек).
-# shared_preload_libraries задан единственный раз — ссылкой на переменную
-# выше; единственный источник истины, дублей в других файлах роли нет.
+# shared_buffers и effective_cache_size задаются ТОЛЬКО здесь — как 50% RAM,
+# расчёт объявлен выше. max_connections и wal_keep_size тоже только здесь —
+# скрипт tune_after_install.sh любые параметры postgresql.conf не задаёт
+# (см. комментарий в его шапке).
 # log_directory и logging_collector задаются ТОЛЬКО здесь — скрипт
 # tune_after_install.sh их не дублирует.
 pg_conf_params:
   shared_buffers: "{{ pg_shared_buffers }}"
   effective_cache_size: "{{ pg_effective_cache_size }}"
+  max_connections: "{{ pg_max_connections }}"
+  wal_keep_size: "{{ pg_wal_keep_size }}"
   shared_preload_libraries: "{{ pg_shared_preload_libraries }}"
   log_checkpoints: "on"
   log_autovacuum_min_duration: "0"
@@ -99,4 +103,3 @@ pg_conf_params:
   log_rotation_age: "1d"
   log_line_prefix: "%m| %d| %a| %u| %h| %p| %e| "
   log_truncate_on_rotation: "on"
-
