@@ -3,8 +3,7 @@
 - name: Assert host RAM is known
   ansible.builtin.assert:
     that:
-      - ansible_memtotal_mb is defined
-      - ansible_memtotal_mb | int > 0
+      - ansible_memtotal_mb | default(0) | int > 0
     fail_msg: >-
       ansible_memtotal_mb не определён — проверьте gather_facts: yes
       или добавьте явный setup для хостов.
