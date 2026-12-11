@@ -1,3 +1,4 @@
+---
 - name: Создание скрипта tune_after_install.sh
   ansible.builtin.template:
     src: tune_after_install.sh.j2
@@ -6,14 +7,21 @@
     group: root
     mode: "0750"
     backup: true
+  become: true
 
+# Скрипт только проверяет каталоги и ничего не меняет, поэтому changed_when: false
+# корректен и теперь не маскирует изменения конфигурации.
 - name: Выполнение tune_after_install.sh
   ansible.builtin.command: /usr/local/bin/tune_after_install.sh
   changed_when: false
   become: true
 
-- name: Применение параметров — рестарт кластера
-  ansible.builtin.meta: flush_handlers
+# flush_handlers здесь НЕ нужен и удалён: рестарт кластера уже выполнен
+# в фазе configure.yml (хендлер от lineinfile по pg_conf_params), а повторный
+# flush в том же play хендлер заново не запускает — именно из-за этого в job 866
+# рестарт после tune оказался пустым. Если когда-нибудь вернёте в скрипт правки
+# конфига — рестарт нужно будет делать здесь явной задачей service: restarted
+# с when по результату выполнения, а не через meta: flush_handlers.
 
 - name: Ожидание готовности PostgreSQL
   community.postgresql.postgresql_ping:
@@ -29,9 +37,6 @@
   community.postgresql.postgresql_ext:
     login_db: postgres
     name: "{{ item }}"
-  loop:
-    - pg_stat_statements
-    - pg_wait_sampling
+  loop: "{{ pg_extensions }}"
   become: true
   become_user: postgres
-
