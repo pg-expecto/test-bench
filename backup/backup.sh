@@ -85,9 +85,13 @@ ARGS=(
     --target="$TARGET"
     --wal-method="$WAL_METHOD"
     --label="$LABEL"
-    --host="$HOST"
     --port="$PORT"
 )
+
+# Добавляем --host только если это не путь к сокету
+if [[ "$HOST" != /* ]]; then
+    ARGS+=(--host="$HOST")
+fi
 
 # Булевы опции: добавляем флаг, только если значение true
 [[ "$WRITE_RECOVERY_CONF" == "true" ]] && ARGS+=(--write-recovery-conf)
