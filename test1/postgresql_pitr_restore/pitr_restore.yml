@@ -41,6 +41,14 @@
           - "Проверка точек монтирования:  {{ pg_check_mount_points }}"
       tags: [always, logging]
 
+    - name: Нормализовать пустую точку времени в NULL
+      ansible.builtin.set_fact:
+        pg_restore_target_time: "NULL"
+      when: >-
+        pg_restore_target_time is not defined or
+        pg_restore_target_time | string | trim | length == 0
+      tags: [always, validation]      
+
     - name: Проверить формат точки времени (если задана и не NULL)
       ansible.builtin.assert:
         that:
@@ -52,6 +60,7 @@
         quiet: true
       when:
         - pg_restore_target_time is defined
+        - pg_restore_target_time | string | trim | length > 0
         - pg_restore_target_time | string | upper != 'NULL'
       tags: [always, validation]
 
