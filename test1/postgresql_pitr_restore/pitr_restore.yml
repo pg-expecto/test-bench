@@ -1,8 +1,8 @@
 ---
 # ============================================================================
-# Playbook: pitr_restore.yml
+# Playbook: test1/postgresql_pitr_restore/pitr_restore.yml
 # Repository: https://github.com/pg-expecto/test-bench.git
-# Role:       test1/postgresql_pitr_restore
+# Role:       test1/postgresql_pitr_restore/roles/postgresql_pitr_restore
 # AWX Job Template: 4-test-bench-PITR-GitHub
 #
 # Назначение:
@@ -10,14 +10,14 @@
 #   бэкапов (pg_basebackup + pg_combinebackup) с поддержкой
 #   Point-in-Time Recovery (PITR).
 #
-# Входные параметры (передаются через AWX Survey как extra_vars):
+# Входные параметры (AWX Survey → extra_vars):
 #   pg_backup_dir          — каталог с цепочками full_* / inc_*
-#   pg_restore_target_time — "NULL" (полное восстановление) или "YYYYMMDD HH24:MI"
+#   pg_restore_target_time — "NULL" или "YYYYMMDD HH24:MI"
 #   pg_version             — мажорная версия PostgreSQL (17, 18, …)
 #   pg_data_dir            — целевой PGDATA
 #   pg_wal_dir             — целевой каталог WAL
 #   pg_log_dir             — каталог логов
-#   pg_check_mount_points  — проверять ли, что каталоги являются точками монтирования
+#   pg_check_mount_points  — проверять ли точки монтирования
 # ============================================================================
 
 - name: "PostgreSQL PITR Restore — восстановление кластера на заданную точку времени"
@@ -26,12 +26,6 @@
   gather_facts: true
   any_errors_fatal: true
   serial: 1
-
-  vars:
-    # Роль расположена в <repo>/test1/postgresql_pitr_restore.
-    # Путь вычисляется относительно расположения playbook, чтобы не зависеть
-    # от roles_path и рабочего каталога AWX.
-    pitr_role_path: "{{ playbook_dir }}/test1/postgresql_pitr_restore"
 
   pre_tasks:
     - name: Вывести входные параметры восстановления
@@ -47,20 +41,7 @@
           - "Проверка точек монтирования:  {{ pg_check_mount_points }}"
       tags: [always, logging]
 
-    - name: Проверить, что pg_restore_target_time не пуст
-      ansible.builtin.assert:
-        that:
-          - pg_restore_target_time | default('NULL') | string | trim != ''
-        fail_msg: >-
-          pg_restore_target_time имеет пустое значение.
-          Укажите «NULL» (или оставьте значение по умолчанию «NULL»)
-          для полного восстановления, либо точку времени
-          в формате «YYYYMMDD HH24:MI».
-        quiet: true
-      when: pg_restore_target_time is defined
-      tags: [always, validation]
-
-    - name: Проверить формат точки времени (если задана)
+    - name: Проверить формат точки времени (если задана и не NULL)
       ansible.builtin.assert:
         that:
           - pg_restore_target_time is match('^\d{4}\d{2}\d{2} \d{2}:\d{2}$')
@@ -68,21 +49,10 @@
           Неверный формат pg_restore_target_time: «{{ pg_restore_target_time }}».
           Ожидается «YYYYMMDD HH24:MI» (например, «20261214 15:30»)
           или «NULL» для полного восстановления.
-        success_msg: "Формат точки времени корректен: {{ pg_restore_target_time }}"
         quiet: true
       when:
         - pg_restore_target_time is defined
         - pg_restore_target_time | string | upper != 'NULL'
-      tags: [always, validation]
-
-    - name: Проверить, что pg_check_mount_points — булево значение
-      ansible.builtin.assert:
-        that:
-          - pg_check_mount_points | string | lower in ['true', 'false', 'yes', 'no']
-        fail_msg: >-
-          pg_check_mount_points должен быть true или false,
-          получено: «{{ pg_check_mount_points }}».
-        quiet: true
       tags: [always, validation]
 
     - name: Проверить существование каталога бэкапов
@@ -100,7 +70,9 @@
       tags: [always, validation]
 
   roles:
-    - role: "{{ pitr_role_path }}"
+    # Роль лежит в ./roles/postgresql_pitr_restore/ рядом с playbook.
+    # Ansible найдёт её автоматически по имени.
+    - role: postgresql_pitr_restore
 
   post_tasks:
     - name: Проверить, что процесс PostgreSQL запущен (postmaster.pid)
@@ -119,5 +91,4 @@
           - "WAL:            {{ pg_wal_dir }}"
           - "Лог сервера:    {{ pg_log_dir }}/postgresql.log"
           - "Точка времени:  {{ pg_restore_target_time }}"
-          - "Роль:           test1/postgresql_pitr_restore"
       tags: [always, logging]
