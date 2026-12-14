@@ -24,6 +24,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INI_FILE="${SCRIPT_DIR}/backup.ini"
 
+# PostgreSQL-утилиты могут находиться в каталоге, отсутствующем в PATH
+# (Debian/Ubuntu: /usr/lib/postgresql/<ver>/bin, RHEL/PGDG: /usr/pgsql-<ver>/bin).
+# Ищем и добавляем, чтобы pg_verifybackup/pg_combinebackup были доступны.
+for pgbin in /usr/lib/postgresql/*/bin /usr/pgsql-*/bin; do
+    if [[ -d "$pgbin" && -x "$pgbin/pg_verifybackup" ]]; then
+        export PATH="${pgbin}:${PATH}"
+        break
+    fi
+done
+
 # ---------- 2. Значения по умолчанию ----------
 BACKUP_DIR="/backup/pg_backup"
 FORMAT="plain"
