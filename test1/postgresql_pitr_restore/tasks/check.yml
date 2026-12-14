@@ -1,0 +1,62 @@
+---
+- name: Убедиться, что PGDATA пуст или не существует
+  ansible.builtin.stat:
+    path: "{{ pg_data_dir }}"
+  register: pg_data_stat
+
+- name: Проверить, что PGDATA не содержит файлов
+  ansible.builtin.find:
+    paths: "{{ pg_data_dir }}"
+    file_type: any
+  register: pg_data_contents
+  when: pg_data_stat.stat.exists
+
+- name: Остановиться, если PGDATA не пуст
+  ansible.builtin.fail:
+    msg: >-
+      Каталог PGDATA ({{ pg_data_dir }}) не пуст.
+      Восстановление прервано, чтобы не перезаписать существующие данные.
+  when:
+    - pg_data_stat.stat.exists
+    - pg_data_contents.matched > 0
+
+- name: Убедиться, что каталог WAL пуст или не существует
+  ansible.builtin.stat:
+    path: "{{ pg_wal_dir }}"
+  register: pg_wal_stat
+
+- name: Проверить, что каталог WAL не содержит файлов
+  ansible.builtin.find:
+    paths: "{{ pg_wal_dir }}"
+    file_type: any
+  register: pg_wal_contents
+  when: pg_wal_stat.stat.exists
+
+- name: Остановиться, если каталог WAL не пуст
+  ansible.builtin.fail:
+    msg: >-
+      Каталог WAL ({{ pg_wal_dir }}) не пуст.
+      Восстановление прервано, чтобы не перезаписать существующие WAL-файлы.
+  when:
+    - pg_wal_stat.stat.exists
+    - pg_wal_contents.matched > 0
+
+- name: Проверить точки монтирования (если включено)
+  when: pg_check_mount_points | bool
+  block:
+    - name: Собрать список каталогов для проверки
+      ansible.builtin.set_fact:
+        pg_mount_dirs:
+          - "{{ pg_data_dir }}"
+          - "{{ pg_wal_dir }}"
+          - "{{ pg_backup_dir }}"
+
+    - name: Проверить, что каждый каталог является точкой монтирования
+      ansible.builtin.assert:
+        that:
+          - item in ansible_mounts | map(attribute='mount') | list
+        fail_msg: >-
+          Каталог {{ item }} не является точкой монтирования.
+          Включите pg_check_mount_points = false или смонтируйте отдельные ФС.
+        quiet: true
+      loop: "{{ pg_mount_dirs }}"
