@@ -50,7 +50,10 @@
 
 - name: Настроить PITR, если задана точка времени
   ansible.builtin.include_tasks: pitr.yml
-  when: pg_restore_target_time | default('NULL') | upper != 'NULL'
+  when:
+    - pg_restore_target_time is defined
+    - pg_restore_target_time | string | trim | length > 0
+    - pg_restore_target_time | string | upper != 'NULL'
 
 - name: Запустить восстановленный кластер PostgreSQL
   ansible.builtin.command:
