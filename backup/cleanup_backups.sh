@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 #
-# Удаление подкаталогов резервных копий вида YYYYMMDDTHH24MI,
-# созданных более RETENTION_DAYS дней назад.
+# Удаление цепочек резервных копий (full_* с вложенными inc_*),
+# начатых более RETENTION_DAYS дней назад.
 #
-# Безопасность:
-#   - удаляются ТОЛЬКО каталоги, имя которых строго соответствует шаблону
-#     ^[0-9]{8}T[0-9]{4}$ (это наши результирующие папки);
-#   - файлы в корне BACKUP_DIR (например, старый backup.log) не трогаются;
-#   - симлинки не разыменовываются (find -type d -not -type l).
+# Удаляется ТОЛЬКО каталог full_* — все вложенные inc_* уходят вместе с ним.
+# Возраст определяется по дате в имени full_YYYYMMDDTHH24MI.
 #
 set -euo pipefail
 
@@ -15,18 +12,11 @@ BACKUP_DIR="/backup/pg_backup"
 RETENTION_DAYS=7
 LOG_FILE="${BACKUP_DIR}/cleanup.log"
 
-# ---------- Проверки ----------
 if [[ ! -d "$BACKUP_DIR" ]]; then
     echo "ОШИБКА: каталог ${BACKUP_DIR} не существует." >&2
     exit 1
 fi
 
-if pgrep -u "$(id -un)" -x pg_basebackup >/dev/null 2>&1; then
-    echo "pg_basebackup выполняется — очистка отложена."
-    exit 0
-fi
-
-# Логируем и в консоль (её cron перенаправит в свой файл), и в cleanup.log
 exec > >(tee -a "$LOG_FILE") 2>&1
 
 echo "============================================================"
@@ -36,31 +26,43 @@ echo "Хранить дней:   ${RETENTION_DAYS}"
 echo "============================================================"
 
 DELETED=0
-FAILED=0
+KEPT=0
+NOW_EPOCH="$(date +%s)"
+CUTOFF_EPOCH=$(( NOW_EPOCH - RETENTION_DAYS * 86400 ))
 
-# Ищем только прямые подкаталоги BACKUP_DIR, имя которых — метка времени.
-# -maxdepth 1 / -mindepth 1  → не заходим вглубь (data/, base.tar.gz и т.п.)
-# -type d                    → только каталоги
-# ! -type l                  → не симлинки
-while IFS= read -r -d '' dir; do
-    name="$(basename "$dir")"
+while IFS= read -r chain_dir; do
+    name="$(basename "$chain_dir")"
 
-    # Дополнительная страховка по регулярному выражению
-    if [[ ! "$name" =~ ^[0-9]{8}T[0-9]{4}$ ]]; then
-        echo "ПРОПУСК (не похоже на метку времени): $dir"
+    # Строгая проверка формата: full_YYYYMMDDTHH24MI
+    if [[ ! "$name" =~ ^full_[0-9]{8}T[0-9]{4}$ ]]; then
+        echo "ПРОПУСК (не похоже на full_*): $chain_dir"
         continue
     fi
 
-    if rm -rf -- "$dir"; then
-        echo "УДАЛЁН: $dir"
-        DELETED=$((DELETED + 1))
-    else
-        echo "ОШИБКА УДАЛЕНИЯ: $dir" >&2
-        FAILED=$((FAILED + 1))
+    # Извлекаем дату/время из имени: full_YYYYMMDDTHH24MI → YYYYMMDD HH:MI
+    stamp="${name#full_}"
+    date_part="${stamp:0:8}"      # YYYYMMDD
+    time_part="${stamp:9:2}:${stamp:11:2}"   # HH:MI
+    chain_epoch="$(date -d "${date_part:0:4}-${date_part:4:2}-${date_part:6:2} ${time_part}" +%s 2>/dev/null || echo 0)"
+
+    if [[ "$chain_epoch" -eq 0 ]]; then
+        echo "ПРОПУСК (не удалось разобрать дату): $chain_dir"
+        continue
     fi
-done < <(find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d ! -type l -mtime +"$RETENTION_DAYS" -print0)
+
+    if [[ "$chain_epoch" -lt "$CUTOFF_EPOCH" ]]; then
+        if rm -rf -- "$chain_dir"; then
+            echo "УДАЛЕНА ЦЕПОЧКА: $chain_dir"
+            DELETED=$((DELETED + 1))
+        else
+            echo "ОШИБКА УДАЛЕНИЯ: $chain_dir" >&2
+        fi
+    else
+        KEPT=$((KEPT + 1))
+    fi
+done < <(find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -name 'full_*' ! -type l -print0 | sort -z)
 
 echo "------------------------------------------------------------"
-echo "Удалено каталогов:   ${DELETED}"
-echo "Ошибок при удалении: ${FAILED}"
+echo "Удалено цепочек:    ${DELETED}"
+echo "Оставлено цепочек:  ${KEPT}"
 echo "Завершено: $(date '+%Y-%m-%d %H:%M:%S')"
