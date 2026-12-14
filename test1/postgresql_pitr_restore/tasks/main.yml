@@ -1,0 +1,6 @@
+---
+- name: Проверить предварительные условия
+  ansible.builtin.include_tasks: check.yml
+
+- name: Выполнить восстановление кластера
+  ansible.builtin.include_tasks: restore.yml
