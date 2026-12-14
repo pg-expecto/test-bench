@@ -69,10 +69,9 @@
       when: not pg_backup_dir_stat.stat.exists
       tags: [always, validation]
 
-  roles:
-    # Роль лежит в ./roles/postgresql_pitr_restore/ рядом с playbook.
-    # Ansible найдёт её автоматически по имени.
-    - role: postgresql_pitr_restore
+   roles:
+    # Роль лежит «плоско» в том же каталоге, что и playbook.
+    - role: "{{ playbook_dir }}"
 
   post_tasks:
     - name: Проверить, что процесс PostgreSQL запущен (postmaster.pid)
