@@ -93,6 +93,8 @@ if [[ "$HOST" != /* ]]; then
     ARGS+=(--host="$HOST")
 fi
 
+ARGS+=(--no-password)
+
 # Булевы опции: добавляем флаг, только если значение true
 [[ "$WRITE_RECOVERY_CONF" == "true" ]] && ARGS+=(--write-recovery-conf)
 [[ "$GZIP" == "true" ]] && ARGS+=(--gzip)
