@@ -21,6 +21,11 @@ if [[ ! -d "$BACKUP_DIR" ]]; then
     exit 1
 fi
 
+if pgrep -u "$(id -un)" -x pg_basebackup >/dev/null 2>&1; then
+    echo "pg_basebackup выполняется — очистка отложена."
+    exit 0
+fi
+
 # Логируем и в консоль (её cron перенаправит в свой файл), и в cleanup.log
 exec > >(tee -a "$LOG_FILE") 2>&1
 
