@@ -126,7 +126,7 @@
   roles:
     # Вариант 2: роль лежит «плоско» в каталоге сценария.
     # playbook_dir = /runner/project/test1/postgresql_pitr_restore
-    - role: "{{ playbook_dir }}"
+    - role: "{{ playbook_dir }}/roles"
    
   post_tasks:
     - name: Проверить, что процесс PostgreSQL запущен (postmaster.pid)
