@@ -1,0 +1,8 @@
+---
+- name: Настройка инкрементального резервного копирования PostgreSQL 17+
+  hosts: psql*
+  become: true
+  gather_facts: true
+
+  roles:
+    - incremental_backup
