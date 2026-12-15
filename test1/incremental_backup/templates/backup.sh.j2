@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
 # backup.sh — создание полного или инкрементального бэкапа PostgreSQL 17+
-# Основано на скриптах из репозитория pg-expecto/test-bench/backup
+# Все вызовы утилит выполняются по явному пути из PG_BIN.
 
 set -euo pipefail
 
 source "{{ pg_scripts_dir }}/backup.ini"
 
-PG_BIN_PATH=""
+# Явное определение каталога с утилитами PostgreSQL.
+# В PG17 pg_verifybackup и pg_combinebackup могут отсутствовать в /usr/bin.
+PG_BIN=""
 for pgbin in /usr/lib/postgresql/{{ pg_version }}/bin /usr/pgsql-{{ pg_version }}/bin; do
-    if [[ -x "$pgbin/pg_basebackup" ]]; then
-        PG_BIN_PATH="$pgbin"
+    if [[ -x "$pgbin/pg_basebackup" && -x "$pgbin/pg_verifybackup" && -x "$pgbin/pg_combinebackup" ]]; then
+        PG_BIN="$pgbin"
         break
     fi
 done
-export PATH="$PG_BIN_PATH:$PATH"
+if [[ -z "$PG_BIN" ]]; then
+    echo "ERROR: утилиты PostgreSQL {{ pg_version }} (pg_basebackup, pg_verifybackup, pg_combinebackup) не найдены" >&2
+    exit 1
+fi
+echo "PG_BIN=$PG_BIN"
 
 BACKUP_ROOT="{{ pg_backup_dir }}"
 CHAIN_RETENTION_DAYS="{{ backup_chain_retention_days }}"
@@ -38,7 +44,7 @@ if [[ -z "$active_chain" ]]; then
     target_dir="$BACKUP_ROOT/full_${BACKUP_TIMESTAMP}"
     mkdir -p "$target_dir/data"
     echo "Активная цепочка не найдена — будет создан полный бэкап."
-    pg_basebackup \
+    "$PG_BIN/pg_basebackup" \
         --pgdata="$target_dir/data" \
         --format=plain \
         --target=client \
@@ -56,7 +62,7 @@ else
     mkdir -p "$target_dir/data"
     echo "Тип бэкапа: incremental"
     echo "Цепочка: $active_chain"
-    pg_basebackup \
+    "$PG_BIN/pg_basebackup" \
         --pgdata="$target_dir/data" \
         --incremental="$manifest_prev" \
         --format=plain \
@@ -70,5 +76,5 @@ else
         --verbose
 fi
 
-pg_verifybackup "$target_dir/data"
+"$PG_BIN/pg_verifybackup" "$target_dir/data"
 echo "pg_verifybackup: УСПЕШНО"
