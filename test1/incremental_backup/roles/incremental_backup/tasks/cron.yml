@@ -1,0 +1,40 @@
+---
+- name: Настройка cron для backup.sh
+  ansible.builtin.cron:
+    name: "PostgreSQL incremental backup"
+    user: "{{ pg_service_user }}"
+    minute: "{{ backup_full_schedule_minute }}"
+    hour: "{{ backup_full_schedule_hour }}"
+    job: "{{ pg_scripts_dir }}/backup.sh >> {{ pg_scripts_dir }}/backup.cron.log 2>&1"
+    cron_file: "pg_incremental_backup"
+    state: present
+
+- name: Настройка cron для cleanup_backups.sh
+  ansible.builtin.cron:
+    name: "PostgreSQL backup cleanup"
+    user: "{{ pg_service_user }}"
+    minute: "{{ backup_cleanup_schedule_minute }}"
+    hour: "{{ backup_cleanup_schedule_hour }}"
+    job: "{{ pg_scripts_dir }}/cleanup_backups.sh >> {{ pg_scripts_dir }}/cleanup.cron.log 2>&1"
+    cron_file: "pg_incremental_backup"
+    state: present
+
+- name: Настройка cron для verify_chain.sh
+  ansible.builtin.cron:
+    name: "PostgreSQL backup verify"
+    user: "{{ pg_service_user }}"
+    minute: "{{ backup_verify_schedule_minute }}"
+    hour: "{{ backup_verify_schedule_hour }}"
+    weekday: "{{ backup_verify_schedule_weekday }}"
+    job: "{{ pg_scripts_dir }}/verify_chain.sh >> {{ pg_scripts_dir }}/verify_chain.cron.log 2>&1"
+    cron_file: "pg_incremental_backup"
+    state: present
+
+- name: Добавление PATH в cron (если утилиты не в /usr/bin)
+  ansible.builtin.cron:
+    name: "PG_BIN_PATH"
+    user: "{{ pg_service_user }}"
+    env: true
+    job: "PATH=/usr/lib/postgresql/{{ pg_version }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    cron_file: "pg_incremental_backup"
+    state: present
