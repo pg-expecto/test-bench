@@ -7,7 +7,6 @@ set -euo pipefail
 source "{{ pg_scripts_dir }}/backup.ini"
 
 # Явное определение каталога с утилитами PostgreSQL.
-# В PG{{ pg_version }} pg_verifybackup и pg_combinebackup могут отсутствовать в /usr/bin.
 PG_BIN=""
 for pgbin in /usr/lib/postgresql/{{ pg_version }}/bin /usr/pgsql-{{ pg_version }}/bin; do
     if [[ -x "$pgbin/pg_basebackup" && -x "$pgbin/pg_verifybackup" && -x "$pgbin/pg_combinebackup" ]]; then
@@ -30,13 +29,6 @@ BACKUP_TIMESTAMP=$(date +%Y%m%dT%H%M)
 
 # ---------------------------------------------------------------------------
 # Превентивная очистка временных файлов конфигурации в PGDATA.
-# Защищает от "Permission denied" при pg_basebackup, если в PGDATA остались
-# файлы вида pg_hba.conf.<pid>.<timestamp>~ от внешних инструментов или
-# ручного редактирования.
-#
-# Если PGDATA недоступен для записи пользователю postgres (каталог принадлежит
-# root или на нём sticky bit), очистка не сработает — в этом случае нужно
-# разово прогнать Ansible-задачу cleanup_temp.yml с become: true.
 # ---------------------------------------------------------------------------
 if [[ -d "$PG_DATA_DIR" && -w "$PG_DATA_DIR" ]]; then
     find "$PG_DATA_DIR" -maxdepth 1 -type f \
@@ -50,14 +42,28 @@ else
     echo "WARNING: PGDATA=$PG_DATA_DIR недоступен для записи — временные файлы конфигурации не удалены" >&2
 fi
 
+# ---------------------------------------------------------------------------
+# Поиск активной цепочки.
+#
+# ВАЖНО: проверяем не только существование каталога full_*, но и наличие
+# валидного data/backup_manifest. Осиротевшие каталоги от упавших полных
+# бэкапов (например, full_YYYYMMDDTHHMM, из которого pg_basebackup удалил
+# содержимое) пропускаются — иначе следующий incremental упадёт с
+# "could not open file .../data/backup_manifest: No such file or directory".
+#
+# Итерация идёт от самого свежего full_* к более старым; возвращается
+# первый, у которого есть backup_manifest.
+# ---------------------------------------------------------------------------
 find_active_chain() {
-    local latest_full
-    latest_full=$(find "$BACKUP_ROOT" -maxdepth 1 -type d -name 'full_*' | sort | tail -n 1)
-    if [[ -n "$latest_full" && -d "$latest_full" ]]; then
-        echo "$latest_full"
-    else
-        echo ""
-    fi
+    local d
+    while IFS= read -r d; do
+        [[ -z "$d" ]] && continue
+        if [[ -f "$d/data/backup_manifest" ]]; then
+            echo "$d"
+            return 0
+        fi
+    done < <(find "$BACKUP_ROOT" -maxdepth 1 -type d -name 'full_*' 2>/dev/null | sort -r)
+    echo ""
 }
 
 active_chain=$(find_active_chain)
