@@ -1,0 +1,30 @@
+---
+- name: Сбор контрольной информации о резервном копировании
+  ansible.builtin.shell: |
+    echo "=== PostgreSQL Incremental Backup Report ==="
+    echo "Host: $(hostname)"
+    echo "Timestamp: $(date)"
+    echo ""
+    echo "--- Параметры postgresql.conf ---"
+    grep -E "^(wal_level|summarize_wal|wal_summary_keep_time|archive_mode|archive_command)" {{ pg_data_dir }}/postgresql.conf || true
+    echo ""
+    echo "--- Скрипты ---"
+    ls -la {{ pg_scripts_dir }}/
+    echo ""
+    echo "--- Cron ---"
+    crontab -u {{ pg_service_user }} -l 2>/dev/null | grep -E "backup|cleanup|verify" || true
+    echo ""
+    echo "--- Каталог бэкапов ---"
+    ls -la {{ pg_backup_dir }}/ 2>/dev/null || echo "(пусто)"
+  register: backup_report
+  changed_when: false
+
+- name: Вывод контрольной информации в лог
+  ansible.builtin.debug:
+    var: backup_report.stdout_lines
+
+- name: Сохранение отчёта в файл
+  ansible.builtin.copy:
+    content: "{{ backup_report.stdout }}"
+    dest: /tmp/postgresql_backup_report.txt
+    mode: "0777"
