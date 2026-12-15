@@ -1,8 +1,12 @@
 ---
-- name: Проверка наличия утилит PostgreSQL в PATH
+# Явный путь к версионному каталогу утилит PostgreSQL.
+# В PG17 утилиты pg_verifybackup и pg_combinebackup могут не иметь симлинков
+# в /usr/bin, поэтому проверяем их наличие по полному пути.
+- name: Проверка наличия утилит PostgreSQL по явным путям
   ansible.builtin.shell: |
+    PG_BIN="/usr/lib/postgresql/{{ pg_version }}/bin"
     for bin in pg_basebackup pg_verifybackup pg_combinebackup; do
-      command -v "$bin" || echo "NOT_FOUND:$bin"
+      test -x "$PG_BIN/$bin" || echo "NOT_FOUND:$PG_BIN/$bin"
     done
   register: pg_tools_check
   changed_when: false
@@ -18,9 +22,14 @@
 
 - name: Повторная проверка утилит после установки
   ansible.builtin.shell: |
+    PG_BIN="/usr/lib/postgresql/{{ pg_version }}/bin"
     for bin in pg_basebackup pg_verifybackup pg_combinebackup; do
-      command -v "$bin" || echo "NOT_FOUND:$bin"
+      test -x "$PG_BIN/$bin" || echo "NOT_FOUND:$PG_BIN/$bin"
     done
   register: pg_tools_check_after
   changed_when: false
   failed_when: "'NOT_FOUND' in pg_tools_check_after.stdout"
+
+- name: Отображение найденного каталога утилит PostgreSQL
+  ansible.builtin.debug:
+    msg: "Утилиты PostgreSQL {{ pg_version }} найдены в /usr/lib/postgresql/{{ pg_version }}/bin"
