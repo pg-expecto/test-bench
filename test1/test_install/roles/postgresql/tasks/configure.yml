@@ -1,9 +1,5 @@
 ---
-# Признак инициализированного кластера — файл PG_VERSION в каталоге данных.
-# Проверка по postgresql.conf ненадёжна: конфиг может существовать (автосоздание
-# при установке пакета, прошлый прогон), пока каталог данных пуст. Именно эта
-# рассинхронизация вызывала падение рестарта с ошибкой
-# "pg_ctl: directory "/data/pg_data" is not a database cluster directory".
+# tasks/configure.yml
 
 - name: Проверка наличия конфигурации кластера
   ansible.builtin.stat:
@@ -17,9 +13,29 @@
   register: pg_data_initialized
   become: true
 
-# Кластер не зарегистрирован и данных нет — создаём штатно через pg_createcluster.
-# creates по PG_VERSION вместо postgresql.conf: задача не должна пропускаться,
-# пока каталог данных не инициализирован.
+# ---------------------------------------------------------------------------
+# Снятие дефолтного кластера {{ pg_version }}/main, если он был автосоздан
+# при установке пакета postgresql-{{ pg_version }}. Без этого pg_createcluster
+# упадёт с "cluster configuration already exists".
+# ---------------------------------------------------------------------------
+- name: Получение списка кластеров
+  ansible.builtin.command:
+    cmd: "pg_lsclusters -h"
+  register: pg_lsclusters
+  changed_when: false
+  become: true
+
+- name: Удаление дефолтного кластера {{ pg_version }}/main
+  ansible.builtin.command:
+    cmd: "pg_dropcluster --stop {{ pg_version }} main"
+  when:
+    - "'{{ pg_version }} main' in pg_lsclusters.stdout"
+    - not pg_data_initialized.stat.exists
+  become: true
+
+# ---------------------------------------------------------------------------
+# Создание собственного кластера с --datadir в pg_data_dir.
+# ---------------------------------------------------------------------------
 - name: Создание кластера в кастомном каталоге данных
   ansible.builtin.command:
     cmd: >-
@@ -33,23 +49,38 @@
     - not pg_data_initialized.stat.exists
   become: true
 
+# ---------------------------------------------------------------------------
+# FIX критического бага №1: проверяем /etc ПОСЛЕ pg_createcluster.
+# Условие срабатывания:
+#   - в /etc/postgresql/{{ pg_version }}/main/ есть postgresql.conf (pg_createcluster его туда положил)
+#   - в {{ pg_data_dir }} postgresql.conf ещё НЕ было на старте play (pg_cluster_conf=false)
+# Тогда переносим. На повторном прогоне /etc пуст — mv пропускается.
+# При повторной установке пакета /etc пересоздаётся, но pg_cluster_conf=true —
+# mv пропускается, кастомный конфиг не затирается дефолтами apt.
+# ---------------------------------------------------------------------------
+- name: Проверка наличия конфигов в /etc после pg_createcluster
+  ansible.builtin.stat:
+    path: "/etc/postgresql/{{ pg_version }}/main/postgresql.conf"
+  register: pg_etc_conf
+  become: true
+
 - name: Перемещение конфигурационных файлов в каталог данных
-  ansible.builtin.command:
-    cmd: "mv /etc/postgresql/{{ pg_version }}/main/* {{ pg_data_dir }}/"
+  ansible.builtin.shell:
+    cmd: |
+      shopt -s nullglob
+      files=(/etc/postgresql/{{ pg_version }}/main/*)
+      if [ ${#files[@]} -gt 0 ]; then
+        mv "${files[@]}" "{{ pg_data_dir }}/"
+      fi
   become: true
   when:
-    - pg_cluster_conf.stat.exists
-    - not pg_data_initialized.stat.exists
-  
+    - pg_etc_conf.stat.exists
+    - not pg_cluster_conf.stat.exists
 
-# Конфигурация есть (кластер уже зарегистрирован), а каталог данных пуст.
-# pg_createcluster здесь не подходит — кластер уже зарегистрирован, повторный
-# вызов упадёт с ошибкой "cluster configuration already exists". Инициализируем
-# каталог initdb напрямую: регистрация в pg_lsclusters и конфигурационные файлы
-# в /etc/postgresql остаются прежними, их перезаписывать не нужно.
-# FIX: предварительное создание remote_tmp для пользователя postgres — иначе
-# модуль при первом прогоне сам создаёт /var/lib/postgresql/.ansible/tmp
-# с варнингом "did not exist and was created with a mode of 0700".
+# ---------------------------------------------------------------------------
+# Восстановительная ветка: конфиг есть в pg_data_dir, а PG_VERSION нет.
+# initdb требует пустой каталог — временно отодвигаем postgresql.conf.
+# ---------------------------------------------------------------------------
 - name: Подготовка remote_tmp для задач от имени postgres
   ansible.builtin.file:
     path: "/var/lib/{{ pg_service_user }}/.ansible/tmp"
@@ -57,6 +88,14 @@
     owner: "{{ pg_service_user }}"
     group: "{{ pg_service_group }}"
     mode: "0700"
+  become: true
+  when:
+    - pg_cluster_conf.stat.exists
+    - not pg_data_initialized.stat.exists
+
+- name: Временное сохранение postgresql.conf перед initdb
+  ansible.builtin.command:
+    cmd: "mv {{ pg_data_dir }}/postgresql.conf /tmp/postgresql.conf.keep"
   become: true
   when:
     - pg_cluster_conf.stat.exists
@@ -79,28 +118,28 @@
   become: true
   become_user: "{{ pg_service_user }}"
 
-# Обратная рассинхронизация: данные есть, конфигурации нет. Молча пересоздавать
-# кластер поверх существующих данных нельзя — останавливаем плейбук с внятной
-# ошибкой вместо тихого разрушения данных.
+- name: Возврат postgresql.conf после initdb
+  ansible.builtin.command:
+    cmd: "mv /tmp/postgresql.conf.keep {{ pg_data_dir }}/postgresql.conf"
+  become: true
+  when:
+    - pg_cluster_conf.stat.exists
+    - not pg_data_initialized.stat.exists
+
 - name: Проверка неоднозначного состояния (данные есть, конфига нет)
   ansible.builtin.fail:
     msg: >-
       В {{ pg_data_dir }} найден PG_VERSION, но конфигурация
       {{ pg_config_dir }}/postgresql.conf отсутствует. Регистрация кластера
       потеряна — выполните pg_createcluster вручную (с --datadir {{ pg_data_dir }})
-      или разберитесь с окружением вручную; автоматическое пересоздание
-      кластера поверх существующих данных заблокировано.
+      или разберитесь с окружением вручную.
   when:
     - not pg_cluster_conf.stat.exists
     - pg_data_initialized.stat.exists
 
-# FIX: backup: false вместо backup: true — прежний вариант плодил по 15 копий
-# postgresql.conf за каждый прогон (по одной на каждый пункт loop'а).
-# Значения в defaults хранятся БЕЗ кавычек — их добавляет эта задача,
-# поэтому дублирования кавычек не возникает.
-# После включения shared_buffers/effective_cache_size/max_connections/wal_keep_size
-# в pg_conf_params эти четыре пункта на следующем прогоне дадут changed
-# и запустят рестарт через notify — ожидаемое поведение.
+# ---------------------------------------------------------------------------
+# Настройка параметров postgresql.conf (файл уже в pg_data_dir после mv).
+# ---------------------------------------------------------------------------
 - name: Настройка параметров postgresql.conf
   ansible.builtin.lineinfile:
     path: "{{ pg_config_dir }}/postgresql.conf"
@@ -113,6 +152,18 @@
     label: "{{ item.key }}"
   become: true
   notify: restart postgresql
+
+# ---------------------------------------------------------------------------
+# Отключаем дефолтный сервис postgresql@{{ pg_version }}-main, чтобы он
+# не пытался стартовать кластер по путям /etc/postgresql/... на ребуте.
+# ---------------------------------------------------------------------------
+- name: Остановка и отключение дефолтного сервиса postgresql@{{ pg_version }}-main
+  ansible.builtin.systemd:
+    name: "postgresql@{{ pg_version }}-main.service"
+    state: stopped
+    enabled: false
+  become: true
+  failed_when: false
 
 - name: Создание systemd unit для PostgreSQL с -D {{ pg_data_dir }}
   ansible.builtin.copy:
@@ -136,7 +187,6 @@
     mode: "0644"
   become: true
   notify: daemon-reload
-  
 
 - name: Запуск и автозапуск кластера PostgreSQL
   ansible.builtin.systemd:
@@ -146,15 +196,9 @@
     daemon_reload: true
   become: true
 
-  
-# Хендлер restart postgresql обязан выполниться ДО CREATE EXTENSION:
-# обе библиотеки из shared_preload_libraries подгружаются только при старте
-# сервера, без рестарта CREATE EXTENSION упадёт с "could not load library".
 - name: Применение хендлеров до создания расширений
   ansible.builtin.meta: flush_handlers
 
-# FIX: добавлен login_db — без него модуль молча подключается к дефолтной базе
-# и AWX пишет варнинг "Database name has not been passed" (виден в job 866).
 - name: Создание расширений в базе postgres
   community.postgresql.postgresql_query:
     login_db: postgres
