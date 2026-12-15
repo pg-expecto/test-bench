@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# verify_chain.sh — проверка последней цепочки бэкапов
+
+set -euo pipefail
+
+source "{{ pg_scripts_dir }}/backup.ini"
+
+PG_BIN_PATH=""
+for pgbin in /usr/lib/postgresql/{{ pg_version }}/bin /usr/pgsql-{{ pg_version }}/bin; do
+    if [[ -x "$pgbin/pg_verifybackup" ]]; then
+        PG_BIN_PATH="$pgbin"
+        break
+    fi
+done
+export PATH="$PG_BIN_PATH:$PATH"
+
+BACKUP_ROOT="{{ pg_backup_dir }}"
+latest_full=$(find "$BACKUP_ROOT" -maxdepth 1 -type d -name 'full_*' | sort | tail -n 1)
+
+if [[ -z "$latest_full" ]]; then
+    echo "Цепочки не найдены."
+    exit 0
+fi
+
+echo "Проверка цепочки: $latest_full"
+
+pg_verifybackup "$latest_full/data"
+
+for inc in $(find "$latest_full" -maxdepth 1 -type d -name 'inc_*' | sort); do
+    echo "Проверка инкремента: $inc"
+    prev_manifest="$latest_full/data/backup_manifest"
+    pg_verifybackup -i "$prev_manifest" "$inc/data"
+    prev_manifest="$inc/data/backup_manifest"
+done
+
+echo "Все проверки пройдены успешно."
