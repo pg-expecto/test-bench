@@ -27,3 +27,14 @@
 
 - name: Пост-инсталляционная настройка (tune_after_install.sh)
   ansible.builtin.include_tasks: tune.yml
+
+# roles/postgresql/tasks/main.yml
+
+# ... (начало файла без изменений) ...
+
+- name: Пост-инсталляционная настройка (tune_after_install.sh)
+  ansible.builtin.include_tasks: tune.yml
+
+# НОВАЯ ЗАДАЧА — контрольный отчёт о состоянии кластера
+- name: Контрольный отчёт о состоянии кластера
+  ansible.builtin.include_tasks: report.yml  
