@@ -1,4 +1,25 @@
 ---
+# =========================================================================
+# Переменные, переопределяемые из AWX (Job Template → Extra Variables)
+# =========================================================================
+
+# Каталог с данными PostgreSQL
+pg_data_dir: /data/pg_data
+
+# Каталог для резервных копий
+pg_backup_dir: /backup/pg_backup
+
+# Каталог для скриптов
+pg_scripts_dir: /postgres/scripts
+
+# Команда архивации WAL (передаётся в postgresql.conf как есть, включая кавычки).
+# Каталог /archive/pg_wal должен быть создан заранее (роль его не создаёт).
+archive_command: "'test ! -f /archive/pg_wal/%f && cp %p /archive/pg_wal/%f'"
+
+# =========================================================================
+# Внутренние переменные роли (не предназначены для переопределения из AWX)
+# =========================================================================
+
 # Версия PostgreSQL (инкременты доступны с PG17)
 pg_version: "17"
 
@@ -6,10 +27,10 @@ pg_version: "17"
 pg_service_user: postgres
 pg_service_group: postgres
 
-# Каталоги (согласованы с ролью postgresql из test_install)
-pg_data_dir: /data/pg_data
-pg_backup_dir: /backup/pg_backup
-pg_scripts_dir: /postgres/scripts
+# Параметры подключения
+pg_port: 5432
+pg_replication_user: postgres
+pg_replication_password: ""
 
 # Параметры резервного копирования
 backup_chain_retention_days: 7          # сколько дней хранить цепочку
@@ -21,11 +42,6 @@ backup_verify_schedule_minute: "0"
 backup_verify_schedule_hour: "4"
 backup_verify_schedule_weekday: "0"     # воскресенье
 
-# Параметры подключения pg_basebackup
-pg_port: 5432
-pg_replication_user: postgres           # роль с REPLICATION + LOGIN
-pg_replication_password: ""             # если используется .pgpass, оставить пустым
-
-# Дополнительные параметры
+# Параметры pg_basebackup
 backup_compression: false               # для инкрементов PG17+ format=plain, gzip=false
 backup_manifest_checksums: CRC32C
