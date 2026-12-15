@@ -184,6 +184,23 @@
   become: true
   notify: restart postgresql
 
+- name: Проверка и корректировка прав на {{ pg_log_dir }}
+  ansible.builtin.file:
+    path: "{{ pg_log_dir }}"
+    state: directory
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "0750"
+  become: true
+
+- name: Проверка доступности каталога логов для postgres
+  ansible.builtin.command:
+    cmd: "test -w {{ pg_log_dir }}"
+  become: true
+  become_user: "{{ pg_service_user }}"
+  changed_when: false
+
+
 # ---------------------------------------------------------------------------
 # Собственный systemd-unit: postgres запускается напрямую с -D pg_data_dir.
 # ---------------------------------------------------------------------------
@@ -218,9 +235,25 @@
     daemon_reload: true
   become: true
 
+- name: Проверка, что PostgreSQL реально запустился (socket появился)
+  ansible.builtin.wait_for:
+    path: "/var/run/postgresql/.s.PGSQL.5432"
+    state: present
+    timeout: 30
+  become: true
+  
 - name: Применение хендлеров до создания расширений
   ansible.builtin.meta: flush_handlers
-
+  
+- name: Подготовка remote_tmp для задач от имени postgres
+  ansible.builtin.file:
+    path: "/var/lib/{{ pg_service_user }}/.ansible/tmp"
+    state: directory
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "0700"
+  become: true
+  
 - name: Создание расширений в базе postgres
   community.postgresql.postgresql_query:
     login_db: postgres
