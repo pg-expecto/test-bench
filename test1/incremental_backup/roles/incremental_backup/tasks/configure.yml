@@ -15,14 +15,6 @@
     - { key: "summarize_wal", value: "on" }
     - { key: "wal_summary_keep_time", value: "'10d'" }
     - { key: "archive_mode", value: "on" }
-    - { key: "archive_command", value: "'test ! -f /archive/pg_wal/%f && cp %p /archive/pg_wal/%f'" }
+    - { key: "archive_command", value: "{{ archive_command }}" }
   notify: restart postgresql
   when: pg_conf_stat.stat.exists
-
-- name: Создание каталога для WAL-архива
-  ansible.builtin.file:
-    path: /archive/pg_wal
-    state: directory
-    owner: "{{ pg_service_user }}"
-    group: "{{ pg_service_group }}"
-    mode: "0750"
