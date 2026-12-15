@@ -1,0 +1,6 @@
+---
+- name: restart postgresql
+  ansible.builtin.systemd:
+    name: postgresql-custom.service
+    state: restarted
+  listen: restart postgresql
