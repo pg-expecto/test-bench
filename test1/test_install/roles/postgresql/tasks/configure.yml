@@ -33,6 +33,15 @@
     - not pg_data_initialized.stat.exists
   become: true
 
+- name: Перемещение конфигурационных файлов в каталог данных
+  ansible.builtin.command:
+    cmd: "mv /etc/postgresql/{{ pg_version }}/main/* {{ pg_data_dir }}/"
+  become: true
+  when:
+    - pg_cluster_conf.stat.exists
+    - not pg_data_initialized.stat.exists
+  
+
 # Конфигурация есть (кластер уже зарегистрирован), а каталог данных пуст.
 # pg_createcluster здесь не подходит — кластер уже зарегистрирован, повторный
 # вызов упадёт с ошибкой "cluster configuration already exists". Инициализируем
