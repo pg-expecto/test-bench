@@ -1,0 +1,27 @@
+---
+# roles/incremental_backup/tasks/cleanup_temp.yml
+# Удаление временных/резервных файлов, оставшихся от ручного редактирования
+# конфигурации PostgreSQL (pg_hba.conf.*~, pg_ident.conf.*~, postgresql*.conf.*~,
+# файлов *.swp и .#*), которые могут принадлежать пользователю, отличному
+# от postgres, и приводить к "Permission denied" при pg_basebackup.
+
+- name: Поиск временных файлов в корне каталога данных PostgreSQL
+  ansible.builtin.find:
+    paths: "{{ pg_data_dir }}"
+    recurse: no
+    file_type: file
+    patterns:
+      - "pg_hba.conf.*~"
+      - "pg_ident.conf.*~"
+      - "postgresql*.conf.*~"
+      - "*.swp"
+      - ".#*"
+  register: pg_temp_files
+
+- name: Удаление найденных временных файлов
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ pg_temp_files.files }}"
+  become: true
+  when: pg_temp_files.matched > 0
