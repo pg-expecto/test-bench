@@ -1,0 +1,98 @@
+---
+# tasks/report.yml
+#
+# Контрольный отчёт о состоянии кластера PostgreSQL после установки.
+# Результат выводится:
+#   1. В лог выполнения задачи AWX (через ansible.builtin.debug).
+#   2. В файл /tmp/postgresql_install.txt с правами 0777.
+#
+# Отчёт включает:
+#   - Состояние systemd-сервиса postgresql-custom.service
+#   - Маскирование дефолтных сервисов postgresql.service / postgresql@.service
+#   - Процесс postgres и его аргументы (-D)
+#   - Сокет /var/run/postgresql/.s.PGSQL.5432
+#   - pg_isready
+#   - Ключевые параметры конфигурации (data_directory, config_file, hba_file,
+#     ident_file, shared_preload_libraries, shared_buffers, effective_cache_size,
+#     max_connections, wal_keep_size, logging_collector, log_directory,
+#     log_destination, listen_addresses, port)
+#   - Версия PostgreSQL
+#   - Список расширений (\dx)
+#   - pg_lsclusters
+#   - Содержимое /data/pg_data и /log/pg_log
+
+- name: Сбор контрольной информации о кластере PostgreSQL
+  ansible.builtin.shell:
+    cmd: |
+      echo "==================================================================="
+      echo "  PostgreSQL Installation Report"
+      echo "  Host:      $(hostname)"
+      echo "  Timestamp: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+      echo "==================================================================="
+      echo ""
+
+      echo "--- [1] Systemd service postgresql-custom.service ---"
+      echo "  is-active:  $(systemctl is-active postgresql-custom.service 2>&1)"
+      echo "  is-enabled: $(systemctl is-enabled postgresql-custom.service 2>&1)"
+      echo "  MainPID:    $(systemctl show postgresql-custom.service -p MainPID --value 2>&1)"
+      echo "  NRestarts:  $(systemctl show postgresql-custom.service -p NRestarts --value 2>&1)"
+      echo ""
+
+      echo "--- [2] Masked default services ---"
+      echo "  postgresql.service:   $(systemctl is-masked postgresql.service 2>&1)"
+      echo "  postgresql@.service:  $(systemctl is-masked postgresql@.service 2>&1)"
+      echo ""
+
+      echo "--- [3] Processes ---"
+      ps -ef | grep '[p]ostgres -D' || echo "  (no postgres -D process found)"
+      echo ""
+
+      echo "--- [4] Socket ---"
+      ls -la /var/run/postgresql/.s.PGSQL.5432 2>&1 || echo "  (socket not found)"
+      echo ""
+
+      echo "--- [5] pg_isready ---"
+      pg_isready 2>&1 || true
+      echo ""
+
+      echo "--- [6] Configuration parameters ---"
+      sudo -u postgres psql --no-psqlrc -Atc "SELECT '  ' || name || ' = ' || setting FROM pg_settings WHERE name IN ('data_directory','config_file','hba_file','ident_file','shared_preload_libraries','shared_buffers','effective_cache_size','max_connections','wal_keep_size','logging_collector','log_directory','log_destination','listen_addresses','port') ORDER BY name" 2>&1 || echo "  (psql failed)"
+      echo ""
+
+      echo "--- [7] PostgreSQL version ---"
+      sudo -u postgres psql --no-psqlrc -Atc "SELECT '  ' || version()" 2>&1 || true
+      echo ""
+
+      echo "--- [8] Installed extensions ---"
+      sudo -u postgres psql --no-psqlrc -c '\dx' 2>&1 || true
+      echo ""
+
+      echo "--- [9] pg_lsclusters ---"
+      pg_lsclusters 2>&1 || echo "  (pg_lsclusters failed)"
+      echo ""
+
+      echo "--- [10] Data directory: /data/pg_data ---"
+      ls -la /data/pg_data 2>&1 | head -25 || true
+      echo ""
+
+      echo "--- [11] Log directory: /log/pg_log ---"
+      ls -la /log/pg_log 2>&1 | head -20 || true
+      echo ""
+
+      echo "==================================================================="
+      echo "  End of report"
+      echo "==================================================================="
+  register: pg_report_output
+  changed_when: false
+  become: true
+
+- name: Вывод контрольной информации о кластере в лог AWX
+  ansible.builtin.debug:
+    msg: "{{ pg_report_output.stdout }}"
+
+- name: Запись контрольной информации в /tmp/postgresql_install.txt
+  ansible.builtin.copy:
+    content: "{{ pg_report_output.stdout }}\n"
+    dest: /tmp/postgresql_install.txt
+    mode: "0777"
+  become: true
