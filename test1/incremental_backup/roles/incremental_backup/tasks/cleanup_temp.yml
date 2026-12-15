@@ -1,16 +1,10 @@
 ---
 # roles/incremental_backup/tasks/cleanup_temp.yml
 #
-# Удаление временных/резервных файлов конфигурации PostgreSQL, оставшихся
-# в каталоге данных от ручного редактирования или внешних инструментов.
-# Примеры «мусора», который ломает pg_basebackup с "Permission denied":
-#   pg_hba.conf.30296.2026-12-15@14:50:28~
-#   pg_hba.conf.30368.2026-12-15@14:50:29~
-#   pg_ident.conf.*, postgresql*.conf.*, *.swp, .#*
-#
-# Файлы могут принадлежать root:root, поэтому поиск и удаление выполняются
-# с become: true (root). Это безопасно: затрагиваются только файлы с
-# указанными шаблонами в КОРНЕ каталога данных (recurse: no).
+# 1. Удаление временных/резервных файлов конфигурации PostgreSQL в PGDATA
+#    (pg_hba.conf.*~, pg_ident.conf.*, postgresql*.conf.*, *.swp, .#*).
+# 2. Удаление осиротевших каталогов резервных копий, оставшихся от упавших
+#    запусков pg_basebackup (full_* без data/backup_manifest и пустые inc_*).
 
 - name: Поиск временных файлов конфигурации в корне каталога данных PostgreSQL
   ansible.builtin.find:
@@ -50,3 +44,46 @@
       Файлы в {{ pg_data_dir }}, не принадлежащие {{ pg_service_user }}:
       {{ pg_foreign_files.stdout_lines }}
   when: pg_foreign_files.stdout_lines | length > 0
+
+# ---------------------------------------------------------------------------
+# Очистка осиротевших каталогов резервных копий.
+# ---------------------------------------------------------------------------
+
+- name: Поиск всех каталогов full_* в BACKUP_ROOT
+  ansible.builtin.find:
+    paths: "{{ pg_backup_dir }}"
+    recurse: no
+    file_type: directory
+    patterns: "full_*"
+  register: backup_full_dirs
+  become: true
+
+- name: Удаление осиротевших full_* (без data/backup_manifest)
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ backup_full_dirs.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when: not (item.path ~ '/data/backup_manifest') is file
+  become: true
+
+- name: Поиск всех каталогов inc_* в BACKUP_ROOT (по всем full_*)
+  ansible.builtin.find:
+    paths: "{{ pg_backup_dir }}"
+    recurse: yes
+    depth: 2
+    file_type: directory
+    patterns: "inc_*"
+  register: backup_inc_dirs
+  become: true
+
+- name: Удаление осиротевших inc_* (без data/backup_manifest)
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ backup_inc_dirs.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when: not (item.path ~ '/data/backup_manifest') is file
+  become: true
