@@ -45,7 +45,7 @@ pg_data_dir: /data/pg_data
 pg_wal_dir: /wal/pg_wal
 pg_log_dir: /log/pg_log
 pg_backup_dir: /backup/pg_backup
-pg_config_dir: "/etc/postgresql/{{ pg_version }}/main"
+pg_config_dir: "{{ pg_data_dir }}"
 
 # Учетная запись владельца сервиса
 pg_service_user: postgres
