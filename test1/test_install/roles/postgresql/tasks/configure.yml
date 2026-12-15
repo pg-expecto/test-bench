@@ -114,13 +114,39 @@
   become: true
   notify: restart postgresql
 
-- name: Запуск и автозапуск кластера
+- name: Создание systemd unit для PostgreSQL с -D {{ pg_data_dir }}
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/postgresql-custom.service
+    content: |
+      [Unit]
+      Description=PostgreSQL custom cluster (data dir {{ pg_data_dir }})
+      After=network.target
+
+      [Service]
+      Type=simple
+      User={{ pg_service_user }}
+      Group={{ pg_service_group }}
+      ExecStart=/usr/lib/postgresql/{{ pg_version }}/bin/postgres -D {{ pg_data_dir }}
+      ExecStop=/usr/lib/postgresql/{{ pg_version }}/bin/pg_ctl -D {{ pg_data_dir }} stop -m fast
+      Restart=on-failure
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+    mode: "0644"
+  become: true
+  notify: daemon-reload
+  
+
+- name: Запуск и автозапуск кластера PostgreSQL
   ansible.builtin.systemd:
-    name: "postgresql@{{ pg_version }}-main"
+    name: postgresql-custom.service
     state: started
     enabled: true
+    daemon_reload: true
   become: true
 
+  
 # Хендлер restart postgresql обязан выполниться ДО CREATE EXTENSION:
 # обе библиотеки из shared_preload_libraries подгружаются только при старте
 # сервера, без рестарта CREATE EXTENSION упадёт с "could not load library".
