@@ -1,0 +1,48 @@
+---
+- name: Создание каталога для скриптов
+  ansible.builtin.file:
+    path: "{{ pg_scripts_dir }}"
+    state: directory
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "0750"
+
+- name: Размещение backup.sh
+  ansible.builtin.template:
+    src: backup.sh.j2
+    dest: "{{ pg_scripts_dir }}/backup.sh"
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "0750"
+
+- name: Размещение cleanup_backups.sh
+  ansible.builtin.template:
+    src: cleanup_backups.sh.j2
+    dest: "{{ pg_scripts_dir }}/cleanup_backups.sh"
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "0750"
+
+- name: Размещение verify_chain.sh
+  ansible.builtin.template:
+    src: verify_chain.sh.j2
+    dest: "{{ pg_scripts_dir }}/verify_chain.sh"
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "0750"
+
+- name: Размещение backup.ini
+  ansible.builtin.template:
+    src: backup.ini.j2
+    dest: "{{ pg_scripts_dir }}/backup.ini"
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "0640"
+
+- name: Создание каталога для резервных копий
+  ansible.builtin.file:
+    path: "{{ pg_backup_dir }}"
+    state: directory
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "0750"
