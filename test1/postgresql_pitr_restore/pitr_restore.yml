@@ -78,6 +78,51 @@
       when: not pg_backup_dir_stat.stat.exists
       tags: [always, validation]
 
+    # ------------------------------------------------------------------------
+    # ЗАЩИТНАЯ ПРОВЕРКА: сценарий PITR не должен выполняться, если целевые
+    # каталоги PGDATA или WAL уже содержат данные — иначе существующий
+    # кластер будет перезаписан/повреждён.
+    # ------------------------------------------------------------------------
+    - name: Проверить, что каталог PGDATA не содержит данных
+      ansible.builtin.find:
+        paths: "{{ pg_data_dir }}"
+        recurse: true
+        file_type: any
+        hidden: true
+      register: pgdata_contents
+      when:
+        - pg_data_dir is defined
+        - pg_data_dir | string | trim | length > 0
+      tags: [always, validation]
+
+    - name: Проверить, что каталог WAL не содержит данных
+      ansible.builtin.find:
+        paths: "{{ pg_wal_dir }}"
+        recurse: true
+        file_type: any
+        hidden: true
+      register: pgwal_contents
+      when:
+        - pg_wal_dir is defined
+        - pg_wal_dir | string | trim | length > 0
+      tags: [always, validation]
+
+    - name: Остановиться, если PGDATA или WAL содержат данные
+      ansible.builtin.fail:
+        msg: >-
+          Восстановление отменено: целевые каталоги должны быть пусты.
+          Обнаружено объектов — PGDATA ({{ pg_data_dir }}):
+          {{ pgdata_contents.matched | default(0) }};
+          WAL ({{ pg_wal_dir }}):
+          {{ pgwal_contents.matched | default(0) }}.
+          Очистите каталоги (или укажите другие пути в pg_data_dir / pg_wal_dir)
+          и перезапустите Job.
+      when: >-
+        (pgdata_contents.matched is defined and pgdata_contents.matched | int > 0)
+        or
+        (pgwal_contents.matched is defined and pgwal_contents.matched | int > 0)
+      tags: [always, validation]
+
   roles:
     # Вариант 2: роль лежит «плоско» в каталоге сценария.
     # playbook_dir = /runner/project/test1/postgresql_pitr_restore
