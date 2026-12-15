@@ -1,27 +1,52 @@
 ---
 # roles/incremental_backup/tasks/cleanup_temp.yml
-# Удаление временных/резервных файлов, оставшихся от ручного редактирования
-# конфигурации PostgreSQL (pg_hba.conf.*~, pg_ident.conf.*~, postgresql*.conf.*~,
-# файлов *.swp и .#*), которые могут принадлежать пользователю, отличному
-# от postgres, и приводить к "Permission denied" при pg_basebackup.
+#
+# Удаление временных/резервных файлов конфигурации PostgreSQL, оставшихся
+# в каталоге данных от ручного редактирования или внешних инструментов.
+# Примеры «мусора», который ломает pg_basebackup с "Permission denied":
+#   pg_hba.conf.30296.2026-12-15@14:50:28~
+#   pg_hba.conf.30368.2026-12-15@14:50:29~
+#   pg_ident.conf.*, postgresql*.conf.*, *.swp, .#*
+#
+# Файлы могут принадлежать root:root, поэтому поиск и удаление выполняются
+# с become: true (root). Это безопасно: затрагиваются только файлы с
+# указанными шаблонами в КОРНЕ каталога данных (recurse: no).
 
-- name: Поиск временных файлов в корне каталога данных PostgreSQL
+- name: Поиск временных файлов конфигурации в корне каталога данных PostgreSQL
   ansible.builtin.find:
     paths: "{{ pg_data_dir }}"
     recurse: no
     file_type: file
     patterns:
-      - "pg_hba.conf.*~"
-      - "pg_ident.conf.*~"
-      - "postgresql*.conf.*~"
+      - "pg_hba.conf.*"
+      - "pg_ident.conf.*"
+      - "postgresql*.conf.*"
       - "*.swp"
       - ".#*"
   register: pg_temp_files
+  become: true
 
-- name: Удаление найденных временных файлов
+- name: Удаление найденных временных файлов конфигурации
   ansible.builtin.file:
     path: "{{ item.path }}"
     state: absent
   loop: "{{ pg_temp_files.files }}"
   become: true
   when: pg_temp_files.matched > 0
+
+- name: Диагностика — перечислить оставшиеся «чужие» файлы в корне PGDATA
+  ansible.builtin.command:
+    cmd: >-
+      find {{ pg_data_dir }} -maxdepth 1 -type f
+      -not -user {{ pg_service_user }} -ls
+  register: pg_foreign_files
+  become: true
+  changed_when: false
+  failed_when: false
+
+- name: Вывод списка «чужих» файлов в лог Ansible
+  ansible.builtin.debug:
+    msg: >-
+      Файлы в {{ pg_data_dir }}, не принадлежащие {{ pg_service_user }}:
+      {{ pg_foreign_files.stdout_lines }}
+  when: pg_foreign_files.stdout_lines | length > 0
