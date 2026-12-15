@@ -7,7 +7,8 @@
 
 - name: restart postgresql
   ansible.builtin.systemd:
-    name: "postgresql@{{ pg_version }}-main"
+    name: postgresql-custom.service
     state: restarted
+    daemon_reload: true
   become: true
   listen: restart postgresql
