@@ -6,11 +6,18 @@
 
 - name: Настройка PATH в пользовательском crontab
   ansible.builtin.cron:
+    name: "PATH"
+    user: "{{ pg_service_user }}"
+    env: true
+    job: "/usr/lib/postgresql/{{ pg_version }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    state: present
+
+- name: Удаление устаревшей переменной PG_BIN_PATH из crontab (если осталась)
+  ansible.builtin.cron:
     name: "PG_BIN_PATH"
     user: "{{ pg_service_user }}"
     env: true
-    job: "PATH=/usr/lib/postgresql/{{ pg_version }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    state: present
+    state: absent
 
 - name: Настройка cron для backup.sh
   ansible.builtin.cron:
