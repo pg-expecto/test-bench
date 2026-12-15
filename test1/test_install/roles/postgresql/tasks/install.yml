@@ -1,4 +1,9 @@
 ---
+# tasks/install.yml
+
+# ---------------------------------------------------------------------------
+# Вспомогательные пакеты (нужны для скачивания ключа репозитория PGDG).
+# ---------------------------------------------------------------------------
 - name: Установка вспомогательных пакетов
   ansible.builtin.apt:
     name:
@@ -10,9 +15,11 @@
     update_cache: true
   become: true
 
-# FIX: каталог /usr/share/postgresql-common/pgdg создаётся пакетом
-# postgresql-common, который на этом этапе ещё не установлен.
-# Без этой задачи get_url падает с "Destination ... does not exist".
+# ---------------------------------------------------------------------------
+# Каталог /usr/share/postgresql-common/pgdg создаётся пакетом postgresql-common,
+# которого на этом этапе ещё нет. Без задачи get_url упадёт с
+# "Destination ... does not exist".
+# ---------------------------------------------------------------------------
 - name: Создание каталога для ключа репозитория PGDG
   ansible.builtin.file:
     path: "{{ pgdg_keyring_path | dirname }}"
@@ -20,6 +27,7 @@
     owner: root
     group: root
     mode: "0755"
+  become: true
 
 - name: Скачивание ключа репозитория PGDG
   ansible.builtin.get_url:
@@ -35,30 +43,65 @@
     mode: "0644"
   become: true
 
-# FIX: каталог /etc/postgresql-common/createconf.d на чистом хосте ещё не
-# существует (появится вместе с postgresql-common при установке пакетов ниже),
-# а модуль copy не создаёт родительские каталоги.
-- name: Создание каталога для запрета автосоздания кластера
+# ---------------------------------------------------------------------------
+# ЗАПРЕТ АВТОСОЗДАНИЯ КЛАСТЕРА.
+#
+# ВАЖНО: postinst пакета postgresql-common проверяет ТОЛЬКО файл
+# /etc/postgresql-common/createcluster.conf. Drop-in каталоги
+# (createconf.d / createcluster.conf.d) на автосоздание не влияют —
+# проверено на практике (Job 978: drop-in есть, а кластер 17/main всё равно
+# создан, и pg_createcluster упал с "cluster configuration already exists").
+#
+# Поэтому:
+#   1. Создаём /etc/postgresql-common (появится раньше, чем postgresql-common
+#      с conffiles — dpkg увидит наш файл как "locally modified" и, с
+#      force-confold, сохранит его).
+#   2. В createcluster.conf гарантируем строку create_main_cluster = false
+#      (lineinfile с create: true создаст файл с нуля, если его нет).
+#   3. При установке пакетов передаём dpkg_options: force-confdef,force-confold,
+#      чтобы dpkg не перезаписал наш conffile дефолтным.
+# ---------------------------------------------------------------------------
+- name: Создание каталога /etc/postgresql-common
   ansible.builtin.file:
-    path: /etc/postgresql-common/createconf.d
+    path: /etc/postgresql-common
     state: directory
     owner: root
     group: root
     mode: "0755"
+  become: true
 
 - name: Запрет автосоздания кластера при установке пакета
-  ansible.builtin.copy:
-    dest: /etc/postgresql-common/createconf.d/main.conf
-    content: "create_main_cluster = false\n"
+  ansible.builtin.lineinfile:
+    path: /etc/postgresql-common/createcluster.conf
+    regexp: '^#?\s*create_main_cluster\s*='
+    line: "create_main_cluster = false"
+    state: present
+    create: true
+    backup: false
     mode: "0644"
   become: true
 
-# FIX: pg_wait_sampling ставится вместе с остальными пакетами одним вызовом.
-# Отдельной задачи больше нет — пакет уже в pg_extra_packages, а дублирующий
-# вызов apt не имел become и падал бы с permission denied.
+# ---------------------------------------------------------------------------
+# Установка PostgreSQL. Один вызов apt — pg_packages + pg_extra_packages.
+# dpkg_options: force-confdef,force-confold — сохраняем наш createcluster.conf,
+# если он попадёт в conffiles пакета postgresql-common.
+# ---------------------------------------------------------------------------
 - name: Установка пакетов PostgreSQL и доп. пакетов
   ansible.builtin.apt:
     name: "{{ pg_packages + pg_extra_packages }}"
     state: present
     update_cache: true
+    dpkg_options: 'force-confdef,force-confold'
+  become: true
+
+# ---------------------------------------------------------------------------
+# Контрольная проверка: убедиться, что createcluster.conf действительно
+# содержит create_main_cluster = false ПОСЛЕ установки пакетов.
+# Если dpkg всё-таки перезаписал файл (бывает при нестандартных образах),
+# failнемся здесь, а не на pg_createcluster в configure.yml.
+# ---------------------------------------------------------------------------
+- name: Проверка, что create_main_cluster = false сохранён после установки
+  ansible.builtin.shell:
+    cmd: "grep -Eq '^[[:space:]]*create_main_cluster[[:space:]]*=[[:space:]]*false([[:space:]]|$)' /etc/postgresql-common/createcluster.conf"
+  changed_when: false
   become: true
