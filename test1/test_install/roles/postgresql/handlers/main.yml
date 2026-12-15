@@ -1,12 +1,14 @@
 ---
 # handlers/main.yml
+
 - name: apt update
   ansible.builtin.apt:
     update_cache: true
   become: true
   listen: apt update
 
-# FIX мелочи №7: одноимённый handler для notify: daemon-reload
+# Handler для notify: daemon-reload из задачи создания systemd-unit.
+# Обязателен: без него Ansible ругается "Handler not found".
 - name: daemon-reload
   ansible.builtin.systemd:
     daemon_reload: true
