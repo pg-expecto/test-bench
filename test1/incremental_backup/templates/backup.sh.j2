@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# backup.sh — создание полного или инкрементального бэкапа PostgreSQL 17+
+# backup.sh — создание полного или инкрементального бэкапа PostgreSQL {{ pg_version }}+
 # Все вызовы утилит выполняются по явному пути из PG_BIN.
 
 set -euo pipefail
@@ -7,7 +7,7 @@ set -euo pipefail
 source "{{ pg_scripts_dir }}/backup.ini"
 
 # Явное определение каталога с утилитами PostgreSQL.
-# В PG17 pg_verifybackup и pg_combinebackup могут отсутствовать в /usr/bin.
+# В PG{{ pg_version }} pg_verifybackup и pg_combinebackup могут отсутствовать в /usr/bin.
 PG_BIN=""
 for pgbin in /usr/lib/postgresql/{{ pg_version }}/bin /usr/pgsql-{{ pg_version }}/bin; do
     if [[ -x "$pgbin/pg_basebackup" && -x "$pgbin/pg_verifybackup" && -x "$pgbin/pg_combinebackup" ]]; then
@@ -25,7 +25,30 @@ BACKUP_ROOT="{{ pg_backup_dir }}"
 CHAIN_RETENTION_DAYS="{{ backup_chain_retention_days }}"
 PGPORT="{{ pg_port }}"
 PGUSER="{{ pg_replication_user }}"
+PG_DATA_DIR="{{ pg_data_dir }}"
 BACKUP_TIMESTAMP=$(date +%Y%m%dT%H%M)
+
+# ---------------------------------------------------------------------------
+# Превентивная очистка временных файлов конфигурации в PGDATA.
+# Защищает от "Permission denied" при pg_basebackup, если в PGDATA остались
+# файлы вида pg_hba.conf.<pid>.<timestamp>~ от внешних инструментов или
+# ручного редактирования.
+#
+# Если PGDATA недоступен для записи пользователю postgres (каталог принадлежит
+# root или на нём sticky bit), очистка не сработает — в этом случае нужно
+# разово прогнать Ansible-задачу cleanup_temp.yml с become: true.
+# ---------------------------------------------------------------------------
+if [[ -d "$PG_DATA_DIR" && -w "$PG_DATA_DIR" ]]; then
+    find "$PG_DATA_DIR" -maxdepth 1 -type f \
+        \( -name 'pg_hba.conf.*' \
+        -o -name 'pg_ident.conf.*' \
+        -o -name 'postgresql*.conf.*' \
+        -o -name '*.swp' \
+        -o -name '.#*' \) \
+        -delete 2>/dev/null || true
+else
+    echo "WARNING: PGDATA=$PG_DATA_DIR недоступен для записи — временные файлы конфигурации не удалены" >&2
+fi
 
 find_active_chain() {
     local latest_full
@@ -36,22 +59,6 @@ find_active_chain() {
         echo ""
     fi
 }
-
-# ---------------------------------------------------------------------------
-# Превентивная очистка временных файлов в каталоге данных PostgreSQL.
-# Защищает от "Permission denied" при pg_basebackup, если в PGDATA остались
-# файлы вида pg_hba.conf.<pid>.<timestamp>~ от ручного редактирования.
-# ---------------------------------------------------------------------------
-PG_DATA_DIR="{{ pg_data_dir }}"
-if [[ -d "$PG_DATA_DIR" ]]; then
-    find "$PG_DATA_DIR" -maxdepth 1 -type f \
-        \( -name 'pg_hba.conf.*~' \
-        -o -name 'pg_ident.conf.*~' \
-        -o -name 'postgresql*.conf.*~' \
-        -o -name '*.swp' \
-        -o -name '.#*' \) \
-        -delete 2>/dev/null || true
-fi
 
 active_chain=$(find_active_chain)
 
