@@ -1,0 +1,15 @@
+---
+- name: Установка утилит PostgreSQL
+  ansible.builtin.import_tasks: packages.yml
+
+- name: Настройка postgresql.conf для инкрементальных бэкапов
+  ansible.builtin.import_tasks: configure.yml
+
+- name: Размещение скриптов резервного копирования
+  ansible.builtin.import_tasks: scripts.yml
+
+- name: Настройка расписания cron
+  ansible.builtin.import_tasks: cron.yml
+
+- name: Контрольный отчёт
+  ansible.builtin.import_tasks: report.yml
