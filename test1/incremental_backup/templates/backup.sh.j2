@@ -37,6 +37,22 @@ find_active_chain() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# Превентивная очистка временных файлов в каталоге данных PostgreSQL.
+# Защищает от "Permission denied" при pg_basebackup, если в PGDATA остались
+# файлы вида pg_hba.conf.<pid>.<timestamp>~ от ручного редактирования.
+# ---------------------------------------------------------------------------
+PG_DATA_DIR="{{ pg_data_dir }}"
+if [[ -d "$PG_DATA_DIR" ]]; then
+    find "$PG_DATA_DIR" -maxdepth 1 -type f \
+        \( -name 'pg_hba.conf.*~' \
+        -o -name 'pg_ident.conf.*~' \
+        -o -name 'postgresql*.conf.*~' \
+        -o -name '*.swp' \
+        -o -name '.#*' \) \
+        -delete 2>/dev/null || true
+fi
+
 active_chain=$(find_active_chain)
 
 if [[ -z "$active_chain" ]]; then
