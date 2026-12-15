@@ -2,22 +2,8 @@
 # ============================================================================
 # Playbook: test1/postgresql_pitr_restore/pitr_restore.yml
 # Repository: https://github.com/pg-expecto/test-bench.git
-# Role:       test1/postgresql_pitr_restore/roles/postgresql_pitr_restore
+# Role:       test1/postgresql_pitr_restore/roles  (плоская роль)
 # AWX Job Template: 4-test-bench-PITR-GitHub
-#
-# Назначение:
-#   Восстановление кластера PostgreSQL 17+ из цепочки инкрементальных
-#   бэкапов (pg_basebackup + pg_combinebackup) с поддержкой
-#   Point-in-Time Recovery (PITR).
-#
-# Входные параметры (AWX Survey → extra_vars):
-#   pg_backup_dir          — каталог с цепочками full_* / inc_*
-#   pg_restore_target_time — "NULL" или "YYYYMMDD HH24:MI"
-#   pg_version             — мажорная версия PostgreSQL (17, 18, …)
-#   pg_data_dir            — целевой PGDATA
-#   pg_wal_dir             — целевой каталог WAL
-#   pg_log_dir             — каталог логов
-#   pg_check_mount_points  — проверять ли точки монтирования
 # ============================================================================
 
 - name: "PostgreSQL PITR Restore — восстановление кластера на заданную точку времени"
@@ -47,7 +33,7 @@
       when: >-
         pg_restore_target_time is not defined or
         pg_restore_target_time | string | trim | length == 0
-      tags: [always, validation]      
+      tags: [always, validation]
 
     - name: Проверить формат точки времени (если задана и не NULL)
       ansible.builtin.assert:
@@ -78,11 +64,8 @@
       when: not pg_backup_dir_stat.stat.exists
       tags: [always, validation]
 
-    # ------------------------------------------------------------------------
-    # ЗАЩИТНАЯ ПРОВЕРКА: сценарий PITR не должен выполняться, если целевые
-    # каталоги PGDATA или WAL уже содержат данные — иначе существующий
-    # кластер будет перезаписан/повреждён.
-    # ------------------------------------------------------------------------
+    # Защитная проверка пустоты PGDATA и WAL (дублирует check.yml роли,
+    # но выполняется до загрузки роли и даёт раннее прерывание).
     - name: Проверить, что каталог PGDATA не содержит данных
       ansible.builtin.find:
         paths: "{{ pg_data_dir }}"
@@ -115,8 +98,7 @@
           {{ pgdata_contents.matched | default(0) }};
           WAL ({{ pg_wal_dir }}):
           {{ pgwal_contents.matched | default(0) }}.
-          Очистите каталоги (или укажите другие пути в pg_data_dir / pg_wal_dir)
-          и перезапустите Job.
+          Очистите каталоги или укажите другие пути в pg_data_dir / pg_wal_dir.
       when: >-
         (pgdata_contents.matched is defined and pgdata_contents.matched | int > 0)
         or
@@ -124,10 +106,9 @@
       tags: [always, validation]
 
   roles:
-    # Вариант 2: роль лежит «плоско» в каталоге сценария.
-    # playbook_dir = /runner/project/test1/postgresql_pitr_restore
+    # ИСПРАВЛЕНО: роль лежит в каталоге roles/ («плоская» структура)
     - role: "{{ playbook_dir }}/roles"
-   
+
   post_tasks:
     - name: Проверить, что процесс PostgreSQL запущен (postmaster.pid)
       ansible.builtin.stat:
