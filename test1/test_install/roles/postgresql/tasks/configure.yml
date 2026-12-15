@@ -3,39 +3,35 @@
 #
 # Логика:
 #   1. Проверяем состояние: есть ли postgresql.conf в pg_data_dir и PG_VERSION.
-#   2. Маскируем шаблон postgresql@.service и wrapper postgresql.service, чтобы
-#      даже при ручном "service postgresql start" не поднимался дефолтный
-#      кластер, у которого после mv нет конфига в /etc/postgresql/.../main.
-#   3. Создаём кластер через pg_createcluster с --datadir в pg_data_dir.
-#   4. Переносим конфиги, которые pg_createcluster положил в /etc/postgresql/...,
-#      в pg_data_dir (единственный прогон — пока в pg_data_dir конфига нет).
-#   5. Защита от неоднозначного состояния: data есть, а конфига нет — fail.
-#   6. Настраиваем postgresql.conf (lineinfile по pg_config_dir = pg_data_dir).
-#   7. Создаём systemd-unit postgresql-custom.service с postgres -D pg_data_dir.
-#   8. Запускаем unit, flush_handlers, создаём расширения.
-#
-# На чистом хосте initdb-ветка не нужна: при пустом pg_data_dir и пустом /etc
-# (create_main_cluster=false) pg_createcluster отработает с первого раза.
-# При рассинхронизации (PG_VERSION есть, конфига нет) — fail с внятным текстом.
+#   2. Маскируем дефолтные systemd-unit'ы (postgresql@.service, postgresql.service).
+#   3. Если PG_VERSION нет — вычищаем любые следы предыдущих попыток создания
+#      кластера (регистрация в pg-common + /etc/postgresql/<ver>/main +
+#      устаревший postgresql.conf в pg_data_dir).
+#   4. Создаём кластер через pg_createcluster с --datadir в pg_data_dir.
+#   5. Переносим конфиги из /etc/postgresql/<ver>/main в pg_data_dir.
+#   6. Проверяем, что нет неоднозначного состояния (данные без конфига).
+#   7. Настраиваем postgresql.conf (lineinfile по pg_config_dir = pg_data_dir).
+#   8. Создаём systemd-unit postgresql-custom.service с postgres -D pg_data_dir.
+#   9. Запускаем unit, flush_handlers, создаём расширения.
 
-- name: Проверка наличия конфигурации кластера
-  ansible.builtin.stat:
-    path: "{{ pg_config_dir }}/postgresql.conf"
-  register: pg_cluster_conf
-  become: true
-
+# ---------------------------------------------------------------------------
+# Определение текущего состояния
+# ---------------------------------------------------------------------------
 - name: Проверка инициализации каталога данных
   ansible.builtin.stat:
     path: "{{ pg_data_dir }}/PG_VERSION"
   register: pg_data_initialized
   become: true
 
+- name: Проверка наличия конфигурации кластера (исходное состояние)
+  ansible.builtin.stat:
+    path: "{{ pg_config_dir }}/postgresql.conf"
+  register: pg_cluster_conf_raw
+  become: true
+
 # ---------------------------------------------------------------------------
-# Маскирование дефолтных systemd-unit'ов. Шаблон postgresql@.service отвечает
-# за все инстансы postgresql@<ver>-<cluster>; wrapper postgresql.service тянет
-# за собой postgresql@<ver>-main.service. После переноса конфигов в pg_data_dir
-# штатный pg_ctlcluster не сможет их запустить — маскируем, чтобы не мешали.
-# failed_when: false — на случай, если unit'ы ещё не появились.
+# Маскирование дефолтных systemd-unit'ов, чтобы apt/service не пытались
+# поднять кластер по /etc/postgresql/.../main (после mv конфига там нет).
 # ---------------------------------------------------------------------------
 - name: Маскирование шаблона postgresql@.service
   ansible.builtin.systemd:
@@ -52,10 +48,68 @@
   failed_when: false
 
 # ---------------------------------------------------------------------------
+# Очистка устаревшего состояния — только если в pg_data_dir нет PG_VERSION.
+# Если данные есть, ничего не трогаем (защита от разрушения).
+# ---------------------------------------------------------------------------
+
+- name: Получение списка существующих кластеров PostgreSQL
+  ansible.builtin.command:
+    cmd: "pg_lsclusters -h"
+  register: pg_lsclusters_raw
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Определение наличия кластера {{ pg_version }}/main в pg_lsclusters
+  ansible.builtin.set_fact:
+    pg_main_cluster_exists: >-
+      {{ (pg_lsclusters_raw.stdout_lines | default([]))
+         | select('match', '^' ~ pg_version ~ '\\s+main\\b')
+         | list | length > 0 }}
+  become: true
+
+- name: Удаление устаревшего кластера {{ pg_version }}/main через pg_dropcluster
+  ansible.builtin.command:
+    cmd: "pg_dropcluster --stop {{ pg_version }} main"
+  when:
+    - pg_main_cluster_exists | bool
+    - not pg_data_initialized.stat.exists
+  become: true
+  failed_when: false
+
+# Страховка: если pg_dropcluster не смог (битая регистрация, отсутствует
+# postgresql.conf в /etc, и т.п.) — удаляем каталог вручную. Данные в
+# pg_data_dir не трогаем (они вне /var/lib и вне /etc).
+- name: Удаление оставшегося каталога /etc/postgresql/{{ pg_version }}/main
+  ansible.builtin.file:
+    path: "/etc/postgresql/{{ pg_version }}/main"
+    state: absent
+  become: true
+  when: not pg_data_initialized.stat.exists
+
+# Страховка от «конфиг есть, а PG_VERSION нет» — удаляем устаревший
+# postgresql.conf в pg_data_dir, иначе pg_createcluster пропустится.
+- name: Удаление устаревшего postgresql.conf в pg_data_dir (при отсутствии PG_VERSION)
+  ansible.builtin.file:
+    path: "{{ pg_data_dir }}/postgresql.conf"
+    state: absent
+  become: true
+  when:
+    - pg_cluster_conf_raw.stat.exists
+    - not pg_data_initialized.stat.exists
+
+# ---------------------------------------------------------------------------
+# Повторная проверка конфигурации после очистки — используется дальше в
+# условиях pg_createcluster и mv.
+# ---------------------------------------------------------------------------
+- name: Проверка наличия конфигурации кластера после очистки
+  ansible.builtin.stat:
+    path: "{{ pg_config_dir }}/postgresql.conf"
+  register: pg_cluster_conf
+  become: true
+
+# ---------------------------------------------------------------------------
 # Создание кластера с --datadir в pg_data_dir.
-# Условие: ни конфига в pg_data_dir, ни PG_VERSION там же.
-# pg_createcluster положит конфиги в /etc/postgresql/<ver>/main/, а данные —
-# в /data/pg_data. Конфиги перенесём следующей задачей.
 # ---------------------------------------------------------------------------
 - name: Создание кластера в кастомном каталоге данных
   ansible.builtin.command:
@@ -71,13 +125,7 @@
   become: true
 
 # ---------------------------------------------------------------------------
-# Проверяем, что pg_createcluster создал postgresql.conf в /etc.
-# Условия для mv:
-#   - /etc/postgresql/<ver>/main/postgresql.conf существует (только что создан)
-#   - в pg_data_dir postgresql.conf НЕТ (первый прогон)
-# На повторном прогоне /etc пуст — mv пропускается. Если apt пересоздаст /etc
-# (например, обновление пакета), но pg_cluster_conf.stat.exists=true — mv
-# пропускается, кастомный конфиг не затирается.
+# Перенос конфигов из /etc/postgresql/<ver>/main в pg_data_dir.
 # ---------------------------------------------------------------------------
 - name: Проверка наличия postgresql.conf в /etc после pg_createcluster
   ansible.builtin.stat:
@@ -101,11 +149,6 @@
     - pg_etc_conf.stat.exists
     - not pg_cluster_conf.stat.exists
 
-# ---------------------------------------------------------------------------
-# Обновляем факт наличия postgresql.conf после mv — нужно для валидации и
-# для lineinfile (create: false: если файла нет, хотим явную ошибку, а не
-# тихое создание пустого конфига).
-# ---------------------------------------------------------------------------
 - name: Повторная проверка конфигурации после перемещения
   ansible.builtin.stat:
     path: "{{ pg_config_dir }}/postgresql.conf"
@@ -113,8 +156,7 @@
   become: true
 
 # ---------------------------------------------------------------------------
-# Рассинхронизация: данные есть (PG_VERSION), а конфига нет — не пересоздаём
-# кластер поверх существующих данных, останавливаем playbook с объяснением.
+# Защита от неоднозначного состояния: данные есть, а конфига нет.
 # ---------------------------------------------------------------------------
 - name: Проверка неоднозначного состояния (данные есть, конфига нет)
   ansible.builtin.fail:
@@ -129,9 +171,7 @@
     - pg_data_initialized.stat.exists
 
 # ---------------------------------------------------------------------------
-# Настройка параметров postgresql.conf. Файл гарантированно лежит в
-# pg_config_dir (= pg_data_dir) после mv.
-# create: false намеренно — если файла нет, хотим ошибку, а не пустой конфиг.
+# Настройка параметров postgresql.conf. Файл гарантированно в pg_config_dir.
 # ---------------------------------------------------------------------------
 - name: Настройка параметров postgresql.conf
   ansible.builtin.lineinfile:
@@ -149,8 +189,6 @@
 
 # ---------------------------------------------------------------------------
 # Собственный systemd-unit: postgres запускается напрямую с -D pg_data_dir.
-# Это гарантирует, что postgresql.conf читается именно оттуда, независимо
-# от того, что /etc/postgresql/<ver>/main теперь пуст.
 # ---------------------------------------------------------------------------
 - name: Создание systemd unit для PostgreSQL с -D {{ pg_data_dir }}
   ansible.builtin.copy:
@@ -183,11 +221,6 @@
     daemon_reload: true
   become: true
 
-# ---------------------------------------------------------------------------
-# Хендлер restart postgresql обязан выполниться ДО CREATE EXTENSION:
-# shared_preload_libraries подгружаются только при старте сервера, без
-# рестарта CREATE EXTENSION упадёт с "could not load library".
-# ---------------------------------------------------------------------------
 - name: Применение хендлеров до создания расширений
   ansible.builtin.meta: flush_handlers
 
