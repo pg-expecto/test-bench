@@ -1,9 +1,13 @@
 ---
+# roles/incremental_backup/tasks/main.yml
 - name: Установка утилит PostgreSQL
   ansible.builtin.import_tasks: packages.yml
 
 - name: Настройка postgresql.conf для инкрементальных бэкапов
   ansible.builtin.import_tasks: configure.yml
+
+- name: Очистка временных файлов в каталоге данных PostgreSQL
+  ansible.builtin.import_tasks: cleanup_temp.yml
 
 - name: Размещение скриптов резервного копирования
   ansible.builtin.import_tasks: scripts.yml
