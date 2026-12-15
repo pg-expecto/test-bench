@@ -1,0 +1,26 @@
+---
+- name: Проверка наличия утилит PostgreSQL в PATH
+  ansible.builtin.shell: |
+    for bin in pg_basebackup pg_verifybackup pg_combinebackup; do
+      command -v "$bin" || echo "NOT_FOUND:$bin"
+    done
+  register: pg_tools_check
+  changed_when: false
+  failed_when: false
+
+- name: Установка пакетов клиента PostgreSQL (если утилиты отсутствуют)
+  ansible.builtin.apt:
+    name:
+      - "postgresql-client-{{ pg_version }}"
+    state: present
+    update_cache: true
+  when: "'NOT_FOUND' in pg_tools_check.stdout"
+
+- name: Повторная проверка утилит после установки
+  ansible.builtin.shell: |
+    for bin in pg_basebackup pg_verifybackup pg_combinebackup; do
+      command -v "$bin" || echo "NOT_FOUND:$bin"
+    done
+  register: pg_tools_check_after
+  changed_when: false
+  failed_when: "'NOT_FOUND' in pg_tools_check_after.stdout"
