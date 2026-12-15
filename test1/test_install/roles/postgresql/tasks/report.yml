@@ -5,25 +5,11 @@
 # Результат выводится:
 #   1. В лог выполнения задачи AWX (через ansible.builtin.debug).
 #   2. В файл /tmp/postgresql_install.txt с правами 0777.
-#
-# Отчёт включает:
-#   - Состояние systemd-сервиса postgresql-custom.service
-#   - Маскирование дефолтных сервисов postgresql.service / postgresql@.service
-#   - Процесс postgres и его аргументы (-D)
-#   - Сокет /var/run/postgresql/.s.PGSQL.5432
-#   - pg_isready
-#   - Ключевые параметры конфигурации (data_directory, config_file, hba_file,
-#     ident_file, shared_preload_libraries, shared_buffers, effective_cache_size,
-#     max_connections, wal_keep_size, logging_collector, log_directory,
-#     log_destination, listen_addresses, port)
-#   - Версия PostgreSQL
-#   - Список расширений (\dx)
-#   - pg_lsclusters
-#   - Содержимое /data/pg_data и /log/pg_log
 
 - name: Сбор контрольной информации о кластере PostgreSQL
   ansible.builtin.shell:
     cmd: |
+      #!/bin/bash
       echo "==================================================================="
       echo "  PostgreSQL Installation Report"
       echo "  Host:      $(hostname)"
@@ -39,12 +25,13 @@
       echo ""
 
       echo "--- [2] Masked default services ---"
-      echo "  postgresql.service:   $(systemctl is-masked postgresql.service 2>&1)"
-      echo "  postgresql@.service:  $(systemctl is-masked postgresql@.service 2>&1)"
+      echo "  postgresql.service:   $(systemctl is-enabled postgresql.service 2>&1)"
+      echo "  postgresql@.service:  $(systemctl is-enabled postgresql@.service 2>&1)"
+      echo "  (expected: masked)"
       echo ""
 
-      echo "--- [3] Processes ---"
-      ps -ef | grep '[p]ostgres -D' || echo "  (no postgres -D process found)"
+      echo "--- [3] Processes (postgres -D) ---"
+      pgrep -u postgres -af 'postgres.*-D' || echo "  (no postgres -D process found)"
       echo ""
 
       echo "--- [4] Socket ---"
@@ -56,7 +43,22 @@
       echo ""
 
       echo "--- [6] Configuration parameters ---"
-      sudo -u postgres psql --no-psqlrc -Atc "SELECT '  ' || name || ' = ' || setting FROM pg_settings WHERE name IN ('data_directory','config_file','hba_file','ident_file','shared_preload_libraries','shared_buffers','effective_cache_size','max_connections','wal_keep_size','logging_collector','log_directory','log_destination','listen_addresses','port') ORDER BY name" 2>&1 || echo "  (psql failed)"
+      sudo -u postgres psql --no-psqlrc -Atc "
+        SELECT '  ' || name || ' = ' || setting ||
+               CASE
+                 WHEN unit = '8kB' THEN ' ' || unit || ' (' || pg_size_pretty(setting::bigint * 8192) || ')'
+                 WHEN unit <> '' THEN ' ' || unit
+                 ELSE ''
+               END
+        FROM pg_settings
+        WHERE name IN (
+          'data_directory','config_file','hba_file','ident_file',
+          'shared_preload_libraries','shared_buffers','effective_cache_size',
+          'max_connections','wal_keep_size','logging_collector',
+          'log_directory','log_destination','listen_addresses','port'
+        )
+        ORDER BY name
+      " 2>&1 || echo "  (psql failed)"
       echo ""
 
       echo "--- [7] PostgreSQL version ---"
@@ -68,15 +70,17 @@
       echo ""
 
       echo "--- [9] pg_lsclusters ---"
-      pg_lsclusters 2>&1 || echo "  (pg_lsclusters failed)"
+      echo "  NOTE: pg_lsclusters may be empty because cluster configs were moved to"
+      echo "        /data/pg_data. Real state — see sections [1] and [3]."
+      pg_lsclusters 2>&1 || echo "  (pg_lsclusters not available)"
       echo ""
 
       echo "--- [10] Data directory: /data/pg_data ---"
-      ls -la /data/pg_data 2>&1 | head -25 || true
+      ls -la /data/pg_data 2>&1 || true
       echo ""
 
       echo "--- [11] Log directory: /log/pg_log ---"
-      ls -la /log/pg_log 2>&1 | head -20 || true
+      ls -la /log/pg_log 2>&1 || true
       echo ""
 
       echo "==================================================================="
