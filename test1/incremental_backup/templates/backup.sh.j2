@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# backup.sh — создание полного или инкрементального бэкапа PostgreSQL 17+
+# Основано на скриптах из репозитория pg-expecto/test-bench/backup
+
+set -euo pipefail
+
+source "{{ pg_scripts_dir }}/backup.ini"
+
+PG_BIN_PATH=""
+for pgbin in /usr/lib/postgresql/{{ pg_version }}/bin /usr/pgsql-{{ pg_version }}/bin; do
+    if [[ -x "$pgbin/pg_basebackup" ]]; then
+        PG_BIN_PATH="$pgbin"
+        break
+    fi
+done
+export PATH="$PG_BIN_PATH:$PATH"
+
+BACKUP_ROOT="{{ pg_backup_dir }}"
+CHAIN_RETENTION_DAYS="{{ backup_chain_retention_days }}"
+PGPORT="{{ pg_port }}"
+PGUSER="{{ pg_replication_user }}"
+BACKUP_TIMESTAMP=$(date +%Y%m%dT%H%M)
+
+find_active_chain() {
+    local latest_full
+    latest_full=$(find "$BACKUP_ROOT" -maxdepth 1 -type d -name 'full_*' | sort | tail -n 1)
+    if [[ -n "$latest_full" && -d "$latest_full" ]]; then
+        echo "$latest_full"
+    else
+        echo ""
+    fi
+}
+
+active_chain=$(find_active_chain)
+
+if [[ -z "$active_chain" ]]; then
+    backup_type="full"
+    target_dir="$BACKUP_ROOT/full_${BACKUP_TIMESTAMP}"
+    mkdir -p "$target_dir/data"
+    echo "Активная цепочка не найдена — будет создан полный бэкап."
+    pg_basebackup \
+        --pgdata="$target_dir/data" \
+        --format=plain \
+        --target=client \
+        --wal-method=stream \
+        --label="$BACKUP_TIMESTAMP" \
+        --port="$PGPORT" \
+        --manifest-checksums="{{ backup_manifest_checksums }}" \
+        --no-password \
+        --progress \
+        --verbose
+else
+    backup_type="incremental"
+    manifest_prev="$active_chain/data/backup_manifest"
+    target_dir="$active_chain/inc_${BACKUP_TIMESTAMP}"
+    mkdir -p "$target_dir/data"
+    echo "Тип бэкапа: incremental"
+    echo "Цепочка: $active_chain"
+    pg_basebackup \
+        --pgdata="$target_dir/data" \
+        --incremental="$manifest_prev" \
+        --format=plain \
+        --target=client \
+        --wal-method=stream \
+        --label="$BACKUP_TIMESTAMP" \
+        --port="$PGPORT" \
+        --manifest-checksums="{{ backup_manifest_checksums }}" \
+        --no-password \
+        --progress \
+        --verbose
+fi
+
+pg_verifybackup "$target_dir/data"
+echo "pg_verifybackup: УСПЕШНО"
