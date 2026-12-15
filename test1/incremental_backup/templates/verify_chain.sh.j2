@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
 # verify_chain.sh — проверка последней цепочки бэкапов
+# Все вызовы утилит выполняются по явному пути из PG_BIN.
 
 set -euo pipefail
 
 source "{{ pg_scripts_dir }}/backup.ini"
 
-PG_BIN_PATH=""
+PG_BIN=""
 for pgbin in /usr/lib/postgresql/{{ pg_version }}/bin /usr/pgsql-{{ pg_version }}/bin; do
-    if [[ -x "$pgbin/pg_verifybackup" ]]; then
-        PG_BIN_PATH="$pgbin"
+    if [[ -x "$pgbin/pg_verifybackup" && -x "$pgbin/pg_combinebackup" ]]; then
+        PG_BIN="$pgbin"
         break
     fi
 done
-export PATH="$PG_BIN_PATH:$PATH"
+if [[ -z "$PG_BIN" ]]; then
+    echo "ERROR: утилиты PostgreSQL {{ pg_version }} (pg_verifybackup, pg_combinebackup) не найдены" >&2
+    exit 1
+fi
+echo "PG_BIN=$PG_BIN"
 
 BACKUP_ROOT="{{ pg_backup_dir }}"
 latest_full=$(find "$BACKUP_ROOT" -maxdepth 1 -type d -name 'full_*' | sort | tail -n 1)
@@ -24,12 +29,12 @@ fi
 
 echo "Проверка цепочки: $latest_full"
 
-pg_verifybackup "$latest_full/data"
+"$PG_BIN/pg_verifybackup" "$latest_full/data"
 
+prev_manifest="$latest_full/data/backup_manifest"
 for inc in $(find "$latest_full" -maxdepth 1 -type d -name 'inc_*' | sort); do
     echo "Проверка инкремента: $inc"
-    prev_manifest="$latest_full/data/backup_manifest"
-    pg_verifybackup -i "$prev_manifest" "$inc/data"
+    "$PG_BIN/pg_verifybackup" -i "$prev_manifest" "$inc/data"
     prev_manifest="$inc/data/backup_manifest"
 done
 
