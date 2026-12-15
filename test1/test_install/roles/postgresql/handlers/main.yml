@@ -1,9 +1,17 @@
 ---
+# handlers/main.yml
 - name: apt update
   ansible.builtin.apt:
     update_cache: true
   become: true
   listen: apt update
+
+# FIX мелочи №7: одноимённый handler для notify: daemon-reload
+- name: daemon-reload
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+  listen: daemon-reload
 
 - name: restart postgresql
   ansible.builtin.systemd:
