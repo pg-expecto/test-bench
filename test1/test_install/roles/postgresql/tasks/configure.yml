@@ -136,13 +136,10 @@
 - name: Перемещение конфигурационных файлов в каталог данных
   ansible.builtin.shell:
     cmd: |
-      set -e
       shopt -s nullglob
-      files=(/etc/postgresql/{{ pg_version }}/main/*)
-      if [ ${#files[@]} -gt 0 ]; then
-        mv "${files[@]}" "{{ pg_data_dir }}/"
-      fi
-  args:
+      for f in /etc/postgresql/{{ pg_version }}/main/*; do
+        mv "$f" "{{ pg_data_dir }}/"
+      done
     executable: /bin/bash
   become: true
   when:
