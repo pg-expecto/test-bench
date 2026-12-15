@@ -1,30 +1,127 @@
 ---
-- name: Сбор контрольной информации о резервном копировании
+- name: Сбор данных для итогового протокола
   ansible.builtin.shell: |
-    echo "=== PostgreSQL Incremental Backup Report ==="
-    echo "Host: $(hostname)"
-    echo "Timestamp: $(date)"
+    PG_BIN="/usr/lib/postgresql/{{ pg_version }}/bin"
+
+    echo "================================================================="
+    echo "ИТОГОВЫЙ ПРОТОКОЛ: Инкрементальное резервное копирование PostgreSQL"
+    echo "================================================================="
+    echo "Хост: $(hostname)"
+    echo "Дата: $(date '+%Y-%m-%d %H:%M:%S %Z')"
     echo ""
-    echo "--- Параметры postgresql.conf ---"
-    grep -E "^(wal_level|summarize_wal|wal_summary_keep_time|archive_mode|archive_command)" {{ pg_data_dir }}/postgresql.conf || true
+
+    echo "--- 1. Версия PostgreSQL ---"
+    if [ -x "$PG_BIN/psql" ]; then
+      "$PG_BIN/psql" --version 2>&1
+    else
+      echo "ОТСУТСТВУЕТ: $PG_BIN/psql"
+    fi
     echo ""
-    echo "--- Скрипты ---"
-    ls -la {{ pg_scripts_dir }}/
+
+    echo "--- 2. Статус службы PostgreSQL ---"
+    systemctl is-active postgresql-custom.service 2>&1 || echo "inactive/not-found"
     echo ""
-    echo "--- Cron ---"
-    crontab -u {{ pg_service_user }} -l 2>/dev/null | grep -E "backup|cleanup|verify" || true
+
+    echo "--- 3. Параметры postgresql.conf ---"
+    if [ -f {{ pg_data_dir }}/postgresql.conf ]; then
+      grep -E '^(wal_level|summarize_wal|wal_summary_keep_time|archive_mode|archive_command|archive_timeout)' {{ pg_data_dir }}/postgresql.conf 2>/dev/null || echo "(параметры не найдены)"
+    else
+      echo "ОТСУТСТВУЕТ: {{ pg_data_dir }}/postgresql.conf"
+    fi
     echo ""
-    echo "--- Каталог бэкапов ---"
-    ls -la {{ pg_backup_dir }}/ 2>/dev/null || echo "(пусто)"
-  register: backup_report
+
+    echo "--- 4. Каталог WAL-архива ---"
+    if [ -d /archive/pg_wal ]; then
+      echo "Существует: /archive/pg_wal"
+      ls -ld /archive/pg_wal
+      echo "Файлов в каталоге: $(ls -1 /archive/pg_wal 2>/dev/null | wc -l)"
+    else
+      echo "ОТСУТСТВУЕТ: /archive/pg_wal — archive_command будет падать!"
+    fi
+    echo ""
+
+    echo "--- 5. Утилиты PostgreSQL ---"
+    for bin in pg_basebackup pg_verifybackup pg_combinebackup; do
+      if [ -x "$PG_BIN/$bin" ]; then
+        echo "OK: $PG_BIN/$bin"
+      else
+        echo "ОТСУТСТВУЕТ: $PG_BIN/$bin"
+      fi
+    done
+    echo ""
+
+    echo "--- 6. Скрипты ---"
+    if [ -d {{ pg_scripts_dir }} ]; then
+      ls -la {{ pg_scripts_dir }}/
+    else
+      echo "ОТСУТСТВУЕТ: {{ pg_scripts_dir }}"
+    fi
+    echo ""
+
+    echo "--- 7. Пользовательский crontab ({{ pg_service_user }}) ---"
+    CRONTAB_OUT=$(crontab -u {{ pg_service_user }} -l 2>&1)
+    if [ -n "$CRONTAB_OUT" ] && ! echo "$CRONTAB_OUT" | grep -q "no crontab"; then
+      echo "$CRONTAB_OUT"
+    else
+      echo "(crontab пуст или отсутствует)"
+    fi
+    echo ""
+
+    echo "--- 8. Файл /etc/cron.d/pg_incremental_backup ---"
+    if [ -f /etc/cron.d/pg_incremental_backup ]; then
+      echo "ВНИМАНИЕ: файл существует — возможно, остался от предыдущих запусков:"
+      cat /etc/cron.d/pg_incremental_backup
+    else
+      echo "Отсутствует (ожидаемо — cron настроен через пользовательский crontab)"
+    fi
+    echo ""
+
+    echo "--- 9. Каталог резервных копий ---"
+    if [ -d {{ pg_backup_dir }} ]; then
+      ls -la {{ pg_backup_dir }}/
+      echo ""
+      echo "Найденные цепочки (full_*):"
+      CHAINS=$(find {{ pg_backup_dir }} -maxdepth 1 -type d -name 'full_*' 2>/dev/null | sort)
+      if [ -n "$CHAINS" ]; then
+        echo "$CHAINS"
+      else
+        echo "(цепочек нет — бэкапы ещё не выполнялись)"
+      fi
+    else
+      echo "ОТСУТСТВУЕТ: {{ pg_backup_dir }}"
+    fi
+    echo ""
+
+    echo "--- 10. Проверка последней цепочки (verify_chain.sh) ---"
+    if [ -x {{ pg_scripts_dir }}/verify_chain.sh ]; then
+      {{ pg_scripts_dir }}/verify_chain.sh 2>&1 || echo "(verify_chain.sh завершился с ошибкой)"
+    else
+      echo "(скрипт verify_chain.sh не найден)"
+    fi
+    echo ""
+
+    echo "================================================================="
+    echo "КОНЕЦ ПРОТОКОЛА"
+    echo "================================================================="
+  args:
+    executable: /bin/bash
+  register: inc_backup_protocol
   changed_when: false
 
-- name: Вывод контрольной информации в лог
-  ansible.builtin.debug:
-    var: backup_report.stdout_lines
-
-- name: Сохранение отчёта в файл
+- name: Сохранение итогового протокола в /tmp/inc_backup.txt
   ansible.builtin.copy:
-    content: "{{ backup_report.stdout }}"
-    dest: /tmp/postgresql_backup_report.txt
+    content: "{{ inc_backup_protocol.stdout }}"
+    dest: /tmp/inc_backup.txt
+    owner: root
+    group: root
     mode: "0777"
+    force: true
+
+- name: Гарантия прав 777 на /tmp/inc_backup.txt
+  ansible.builtin.file:
+    path: /tmp/inc_backup.txt
+    mode: "0777"
+
+- name: Вывод итогового протокола в лог AWX
+  ansible.builtin.debug:
+    msg: "{{ inc_backup_protocol.stdout_lines }}"
