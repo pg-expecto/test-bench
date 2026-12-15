@@ -1,0 +1,31 @@
+---
+# Версия PostgreSQL (инкременты доступны с PG17)
+pg_version: "17"
+
+# Пользователь и группа ОС для PostgreSQL
+pg_service_user: postgres
+pg_service_group: postgres
+
+# Каталоги (согласованы с ролью postgresql из test_install)
+pg_data_dir: /data/pg_data
+pg_backup_dir: /backup/pg_backup
+pg_scripts_dir: /postgres/scripts
+
+# Параметры резервного копирования
+backup_chain_retention_days: 7          # сколько дней хранить цепочку
+backup_full_schedule_minute: "0"
+backup_full_schedule_hour: "2"          # ежедневно в 02:00
+backup_cleanup_schedule_minute: "0"
+backup_cleanup_schedule_hour: "3"       # ежедневно в 03:00
+backup_verify_schedule_minute: "0"
+backup_verify_schedule_hour: "4"
+backup_verify_schedule_weekday: "0"     # воскресенье
+
+# Параметры подключения pg_basebackup
+pg_port: 5432
+pg_replication_user: postgres           # роль с REPLICATION + LOGIN
+pg_replication_password: ""             # если используется .pgpass, оставить пустым
+
+# Дополнительные параметры
+backup_compression: false               # для инкрементов PG17+ format=plain, gzip=false
+backup_manifest_checksums: CRC32C
