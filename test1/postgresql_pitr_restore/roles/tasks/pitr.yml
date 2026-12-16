@@ -11,7 +11,21 @@
   ansible.builtin.set_fact:
     pg_target_time_iso: >-
       {{ pg_restore_target_time
-         | regex_replace('^(\d{4})(\d{2})(\d{2}) (\d{2}):(\d{2})$', '\1-\2-\3 \4:\5:00') }}
+         | trim
+         | regex_replace('^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$', '\1-\2-\3 \4:\5:\6')
+         | regex_replace('^(\d{4})(\d{2})(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$',      '\1-\2-\3 \4:\5:\6')
+         | regex_replace('^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$',             '\1-\2-\3 \4:\5:00')
+         | regex_replace('^(\d{4})(\d{2})(\d{2})[ T](\d{2}):(\d{2})$',              '\1-\2-\3 \4:\5:00') }}
+
+- name: Проверить, что точка времени преобразована корректно
+  ansible.builtin.assert:
+    that:
+      - pg_target_time_iso is match('^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$')
+    fail_msg: >-
+      Не удалось преобразовать точку времени '{{ pg_restore_target_time }}'
+      в формат PostgreSQL (YYYY-MM-DD HH:MM:SS).
+      Ожидаемый формат: 'YYYY-MM-DD HH:MM' или 'YYYYMMDD HH:MM'.
+    quiet: true
 
 - name: Настроить параметры восстановления в postgresql.auto.conf
   ansible.builtin.blockinfile:
