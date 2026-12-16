@@ -38,10 +38,10 @@
     - name: Проверить формат точки времени (если задана и не NULL)
       ansible.builtin.assert:
         that:
-          - pg_restore_target_time is match('^\d{4}\d{2}\d{2} \d{2}:\d{2}$')
+          - pg_restore_target_time is match('^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$')
         fail_msg: >-
           Неверный формат pg_restore_target_time: «{{ pg_restore_target_time }}».
-          Ожидается «YYYYMMDD HH24:MI» (например, «20261214 15:30»)
+          Ожидается «YYYY-MM-DD HH24:MI» (например, «2026-12-14 15:30»)
           или «NULL» для полного восстановления.
         quiet: true
       when:
