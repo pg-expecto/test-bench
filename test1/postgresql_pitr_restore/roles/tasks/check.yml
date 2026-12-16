@@ -99,6 +99,51 @@
     - pg_wal_archive_contents.matched == 0
 
 # ---------------------------------------------------------------------------
+# <-- NEW: проверка, что pg_restore_target_time позже mtime последнего
+# backup_manifest (inc_* или full_*, если инкрементов нет).
+# ---------------------------------------------------------------------------
+
+- name: Найти все backup_manifest в каталоге бэкапов
+  ansible.builtin.find:
+    paths: "{{ pg_backup_dir }}"
+    patterns: "backup_manifest"
+    file_type: file
+    recurse: yes
+  register: pg_backup_manifests
+  when: pg_pitr_enabled | bool
+
+- name: Остановиться, если не найдено ни одного backup_manifest
+  ansible.builtin.fail:
+    msg: >-
+      В каталоге бэкапов ({{ pg_backup_dir }}) не найдено ни одного файла
+      backup_manifest. Невозможно проверить допустимость целевого времени PITR.
+  when:
+    - pg_pitr_enabled | bool
+    - pg_backup_manifests.matched == 0
+
+- name: Определить самый свежий backup_manifest (по mtime)
+  ansible.builtin.set_fact:
+    pg_latest_manifest: "{{ pg_backup_manifests.files | sort(attribute='mtime') | last }}"
+  when:
+    - pg_pitr_enabled | bool
+    - pg_backup_manifests.matched > 0
+
+- name: Проверить, что pg_restore_target_time позже mtime последнего backup_manifest
+  ansible.builtin.assert:
+    that:
+      - (pg_restore_target_time | to_datetime).timestamp() > pg_latest_manifest.mtime
+    fail_msg: >-
+      Целевое время PITR ({{ pg_restore_target_time }}) должно быть позже
+      времени последнего backup_manifest
+      ({{ pg_latest_manifest.mtime | to_datetime }}).
+      Восстановление на указанную точку невозможно, так как она предшествует
+      завершению последнего бэкапа.
+    quiet: true
+  when:
+    - pg_pitr_enabled | bool
+    - pg_backup_manifests.matched > 0
+
+# ---------------------------------------------------------------------------
 # Проверка точек монтирования (как было)
 # ---------------------------------------------------------------------------
 
