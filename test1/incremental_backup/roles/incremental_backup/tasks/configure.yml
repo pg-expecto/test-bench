@@ -1,8 +1,28 @@
 ---
+# roles/incremental_backup/tasks/configure.yml
+
 - name: Проверка существования postgresql.conf
   ansible.builtin.stat:
     path: "{{ pg_data_dir }}/postgresql.conf"
   register: pg_conf_stat
+
+- name: Создание каталога /archive для WAL-архивации
+  ansible.builtin.file:
+    path: "/archive"
+    state: directory
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "0750"
+  when: pg_conf_stat.stat.exists
+
+- name: Создание каталога /archive/{{ archive_dir }} для WAL-архивации
+  ansible.builtin.file:
+    path: "/archive/{{ archive_dir }}"
+    state: directory
+    owner: "{{ pg_service_user }}"
+    group: "{{ pg_service_group }}"
+    mode: "0750"
+  when: pg_conf_stat.stat.exists
 
 - name: Настройка параметров postgresql.conf для инкрементальных бэкапов
   ansible.builtin.lineinfile:
