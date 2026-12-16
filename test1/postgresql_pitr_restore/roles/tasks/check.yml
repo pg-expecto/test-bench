@@ -41,6 +41,67 @@
     - pg_wal_stat.stat.exists
     - pg_wal_contents.matched > 0
 
+# ---------------------------------------------------------------------------
+# Предпроверки архива WAL (выполняются только при PITR, т.е. когда задана
+# точка времени). Позволяют упасть быстро и с понятным сообщением, если
+# архив пуст или недоступен, не тратя время на pg_combinebackup и pg_ctl.
+# ---------------------------------------------------------------------------
+
+- name: Проверить параметры PITR (задана ли точка времени)
+  ansible.builtin.set_fact:
+    pg_pitr_enabled: >-
+      {{
+        (pg_restore_target_time is defined)
+        and (pg_restore_target_time | string | trim | length > 0)
+        and (pg_restore_target_time | string | upper != 'NULL')
+      }}
+
+- name: Убедиться, что каталог архива WAL существует (при PITR)
+  ansible.builtin.stat:
+    path: "{{ pg_wal_archive_dir }}"
+  register: pg_wal_archive_stat
+  when: pg_pitr_enabled | bool
+
+- name: Остановиться, если каталог архива WAL не существует
+  ansible.builtin.fail:
+    msg: >-
+      Каталог архива WAL ({{ pg_wal_archive_dir }}) не существует.
+      Для PITR на точку времени '{{ pg_restore_target_time }}' необходим
+      доступный архив WAL. Проверьте параметр pg_wal_archive_dir и настройки
+      архивации WAL на источнике (archive_mode = on, archive_command).
+  when:
+    - pg_pitr_enabled | bool
+    - not pg_wal_archive_stat.stat.exists
+
+- name: Найти WAL-сегменты в архиве
+  ansible.builtin.find:
+    paths: "{{ pg_wal_archive_dir }}"
+    file_type: any
+    patterns: "000000*"
+  register: pg_wal_archive_contents
+  when:
+    - pg_pitr_enabled | bool
+    - pg_wal_archive_stat.stat.exists
+
+- name: Остановиться, если архив WAL пуст
+  ansible.builtin.fail:
+    msg: >-
+      В каталоге архива WAL ({{ pg_wal_archive_dir }}) не найдено ни одного
+      WAL-сегмента (шаблон 000000*). PITR на точку времени
+      '{{ pg_restore_target_time }}' невозможен.
+      Проверьте, что на источнике настроена архивация WAL
+      (archive_mode = on, archive_command) и файлы WAL реально поступают
+      в {{ pg_wal_archive_dir }}. Либо укажите более раннюю точку времени,
+      покрываемую имеющимся архивом.
+  when:
+    - pg_pitr_enabled | bool
+    - pg_wal_archive_stat.stat.exists
+    - pg_wal_archive_contents.matched == 0
+
+# ---------------------------------------------------------------------------
+# Проверка точек монтирования (как было)
+# ---------------------------------------------------------------------------
+
 - name: Проверить точки монтирования (если включено)
   when: pg_check_mount_points | bool
   block:
