@@ -1,4 +1,5 @@
 ---
+# test1/postgresql_pitr_restore/roles/defaults/main.yml
 # ============================================================================
 # Входные параметры роли (соответствуют полям Survey в AWX)
 # ============================================================================
@@ -8,7 +9,7 @@ pg_backup_dir: "/backup/pg_backup"
 
 # Точка времени для восстановления.
 #   "NULL"                → полное восстановление (последний бэкап в цепочке)
-#   "YYYY-MM-DD HH24:MI"    → PITR на указанный момент (например, "2026-12-14 15:30")
+#   "YYYY-MM-DD HH24:MI"  → PITR на указанный момент (например, "2026-12-14 15:30")
 pg_restore_target_time: "NULL"
 
 # Мажорная версия PostgreSQL (17, 18, …). Используется для поиска бинарников.
@@ -18,7 +19,16 @@ pg_version: "17"
 pg_data_dir: "/data/pg_data"
 
 # Каталог WAL (pg_wal) — целевой каталог для WAL-файлов восстановленного кластера.
+# ВАЖНО: это НЕ архив WAL. Должен быть пуст до восстановления.
 pg_wal_dir: "/wal/pg_wal"
+
+# Каталог архива WAL — источник для restore_command при PITR.
+# Должен содержать WAL-сегменты, покрывающие интервал от окончания базового
+# бэкапа до pg_restore_target_time.
+# ВНИМАНИЕ: если каталог пуст или не существует, PITR на указанную точку
+# времени невозможен — потребуется либо восстановить архив, либо изменить
+# точку времени на более раннюю.
+pg_wal_archive_dir: "/archive/pg_wal"
 
 # Каталог логов PostgreSQL (используется при запуске pg_ctl).
 pg_log_dir: "/log/pg_log"
@@ -38,10 +48,6 @@ pg_bin_dir: >-
   {{ '/usr/lib/postgresql/' ~ pg_version ~ '/bin'
      if ansible_os_family == 'Debian'
      else '/usr/pgsql-' ~ pg_version ~ '/bin' }}
-
-# Каталог с архивом WAL (restore_command для PITR).
-# По умолчанию — как в README (/archive/pg_wal). При необходимости переопределите.
-pg_wal_archive_dir: "/archive/pg_wal"
 
 # Имя файла recovery.signal (для PG12+).
 pg_recovery_signal: "recovery.signal"
