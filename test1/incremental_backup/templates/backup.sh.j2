@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # backup.sh — создание полного или инкрементального бэкапа PostgreSQL {{ pg_version }}+
 # Все вызовы утилит выполняются по явному пути из PG_BIN.
+#
+# Способы запуска:
+#   backup.sh                        # авто: full при отсутствии цепочки, иначе incremental
+#   backup.sh --full                 # принудительный полный бэкап (новая цепочка)
+#   backup.sh --new-chain            # синоним --full
+#   backup.sh --help                 # справка
+#   FORCE_FULL=1 backup.sh           # принудительный полный бэкап через env
+#   touch $BACKUP_ROOT/.force_full   # маркер: полный бэкап, файл удалится после успеха
 
 set -euo pipefail
 
@@ -16,9 +24,58 @@ log "СТАРТ выполнения backup.sh"
 
 trap 'rc=$?; log "ЗАВЕРШЕНИЕ выполнения backup.sh (код возврата: ${rc}, длительность: $(( $(date +%s) - SCRIPT_START_TS )) сек)"; exit "$rc"' EXIT
 
+# ---------------------------------------------------------------------------
+# Разбор аргументов командной строки.
+# ---------------------------------------------------------------------------
+FORCE_FULL_FLAG=0
+FORCE_FULL_SOURCE=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --full|-f|--new-chain)
+            FORCE_FULL_FLAG=1
+            FORCE_FULL_SOURCE="аргумент командной строки ($1)"
+            shift
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Использование: backup.sh [--full|--new-chain]
+
+  --full, -f, --new-chain
+      Принудительно создать полный бэкап и начать новую цепочку
+      (новую «timeline» резервных копий). Старая цепочка сохраняется
+      для восстановления через pg_combinebackup, но перестаёт быть
+      основой для новых инкрементальных бэкапов.
+
+Переменные окружения:
+  FORCE_FULL=1   Эквивалент --full.
+
+Маркерный файл:
+  touch $BACKUP_ROOT/.force_full
+      Принудительно запускает полный бэкап при следующем запуске.
+      Файл удаляется после успешного завершения полного бэкапа.
+
+Примеры:
+  backup.sh
+  backup.sh --full
+  FORCE_FULL=1 backup.sh
+  touch /backup/pg_backup/.force_full && backup.sh
+EOF
+            exit 0
+            ;;
+        *)
+            echo "ERROR: неизвестный аргумент: $1" >&2
+            echo "Используйте --help для справки." >&2
+            exit 1
+            ;;
+    esac
+done
+
 source "{{ pg_scripts_dir }}/backup.ini"
 
+# ---------------------------------------------------------------------------
 # Явное определение каталога с утилитами PostgreSQL.
+# ---------------------------------------------------------------------------
 PG_BIN=""
 for pgbin in /usr/lib/postgresql/{{ pg_version }}/bin /usr/pgsql-{{ pg_version }}/bin; do
     if [[ -x "$pgbin/pg_basebackup" && -x "$pgbin/pg_verifybackup" && -x "$pgbin/pg_combinebackup" ]]; then
@@ -38,6 +95,24 @@ PGPORT="{{ pg_port }}"
 PGUSER="{{ pg_replication_user }}"
 PG_DATA_DIR="{{ pg_data_dir }}"
 BACKUP_TIMESTAMP=$(date +%Y%m%dT%H%M)
+MARKER_FILE="$BACKUP_ROOT/.force_full"
+
+# ---------------------------------------------------------------------------
+# Проверка переменной окружения FORCE_FULL и маркерного файла.
+# ---------------------------------------------------------------------------
+if [[ "${FORCE_FULL:-0}" == "1" ]] && [[ "$FORCE_FULL_FLAG" != "1" ]]; then
+    FORCE_FULL_FLAG=1
+    FORCE_FULL_SOURCE="переменная окружения (FORCE_FULL=1)"
+fi
+
+if [[ -f "$MARKER_FILE" ]] && [[ "$FORCE_FULL_FLAG" != "1" ]]; then
+    FORCE_FULL_FLAG=1
+    FORCE_FULL_SOURCE="маркерный файл ($MARKER_FILE)"
+fi
+
+if [[ "$FORCE_FULL_FLAG" == "1" ]]; then
+    log "Принудительный полный бэкап (источник: $FORCE_FULL_SOURCE)"
+fi
 
 # ---------------------------------------------------------------------------
 # Превентивная очистка временных файлов конфигурации в PGDATA.
@@ -55,31 +130,6 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# <-- NEW: функция сохранения метаданных бэкапа (end_lsn)
-# ---------------------------------------------------------------------------
-save_metadata() {
-    local dir="$1"
-    local type="$2"
-    local stderr_file="$3"
-    local end_lsn=""
-
-    if [[ -f "$stderr_file" ]]; then
-        # pg_basebackup с --verbose и --wal-method=stream печатает в stderr:
-        # "xlog end point: 0/5000000"
-        end_lsn=$(grep -oP 'xlog end point: \K[0-9A-F/]+' "$stderr_file" | tail -1 || true)
-    fi
-
-    cat > "$dir/metadata.json" <<EOF
-{
-  "end_lsn": "${end_lsn}",
-  "backup_type": "${type}",
-  "timestamp": "${BACKUP_TIMESTAMP}"
-}
-EOF
-    log "Сохранены метаданные бэкапа: ${dir}/metadata.json (end_lsn=${end_lsn})"
-}
-
-# ---------------------------------------------------------------------------
 # Поиск активной цепочки.
 # ---------------------------------------------------------------------------
 find_active_chain() {
@@ -94,15 +144,23 @@ find_active_chain() {
     echo ""
 }
 
-active_chain=$(find_active_chain)
+active_chain=""
+if [[ "$FORCE_FULL_FLAG" != "1" ]]; then
+    active_chain=$(find_active_chain)
+fi
 
-if [[ -z "$active_chain" ]]; then
+if [[ "$FORCE_FULL_FLAG" == "1" ]] || [[ -z "$active_chain" ]]; then
     backup_type="full"
     target_dir="$BACKUP_ROOT/full_${BACKUP_TIMESTAMP}"
     mkdir -p "$target_dir/data"
-    echo "Активная цепочка не найдена — будет создан полный бэкап."
-
-    stderr_file="$target_dir/pg_basebackup.stderr"          # <-- NEW
+    if [[ "$FORCE_FULL_FLAG" == "1" ]]; then
+        echo "Режим: принудительный полный бэкап — начало новой цепочки (новой timeline бэкапов)."
+        if [[ -n "$active_chain" ]]; then
+            echo "Предыдущая активная цепочка: $active_chain (сохраняется для восстановления)."
+        fi
+    else
+        echo "Активная цепочка не найдена — будет создан полный бэкап."
+    fi
     "$PG_BIN/pg_basebackup" \
         --pgdata="$target_dir/data" \
         --format=plain \
@@ -113,9 +171,7 @@ if [[ -z "$active_chain" ]]; then
         --manifest-checksums="{{ backup_manifest_checksums }}" \
         --no-password \
         --progress \
-        --verbose \
-        2> "$stderr_file"                                   # <-- NEW
-    save_metadata "$target_dir" "$backup_type" "$stderr_file"  # <-- NEW
+        --verbose
 else
     backup_type="incremental"
     manifest_prev="$active_chain/data/backup_manifest"
@@ -123,8 +179,6 @@ else
     mkdir -p "$target_dir/data"
     echo "Тип бэкапа: incremental"
     echo "Цепочка: $active_chain"
-
-    stderr_file="$target_dir/pg_basebackup.stderr"          # <-- NEW
     "$PG_BIN/pg_basebackup" \
         --pgdata="$target_dir/data" \
         --incremental="$manifest_prev" \
@@ -136,10 +190,18 @@ else
         --manifest-checksums="{{ backup_manifest_checksums }}" \
         --no-password \
         --progress \
-        --verbose \
-        2> "$stderr_file"                                   # <-- NEW
-    save_metadata "$target_dir" "$backup_type" "$stderr_file"  # <-- NEW
+        --verbose
 fi
 
 "$PG_BIN/pg_verifybackup" "$target_dir/data"
 echo "pg_verifybackup: УСПЕШНО"
+
+# ---------------------------------------------------------------------------
+# Удаление маркерного файла после успешного полного бэкапа.
+# ---------------------------------------------------------------------------
+if [[ "$FORCE_FULL_FLAG" == "1" ]] && [[ -f "$MARKER_FILE" ]]; then
+    rm -f "$MARKER_FILE"
+    log "Маркерный файл $MARKER_FILE удалён после успешного полного бэкапа"
+fi
+
+log "Итог: тип=$backup_type, каталог=$target_dir"
