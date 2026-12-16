@@ -55,6 +55,31 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# <-- NEW: функция сохранения метаданных бэкапа (end_lsn)
+# ---------------------------------------------------------------------------
+save_metadata() {
+    local dir="$1"
+    local type="$2"
+    local stderr_file="$3"
+    local end_lsn=""
+
+    if [[ -f "$stderr_file" ]]; then
+        # pg_basebackup с --verbose и --wal-method=stream печатает в stderr:
+        # "xlog end point: 0/5000000"
+        end_lsn=$(grep -oP 'xlog end point: \K[0-9A-F/]+' "$stderr_file" | tail -1 || true)
+    fi
+
+    cat > "$dir/metadata.json" <<EOF
+{
+  "end_lsn": "${end_lsn}",
+  "backup_type": "${type}",
+  "timestamp": "${BACKUP_TIMESTAMP}"
+}
+EOF
+    log "Сохранены метаданные бэкапа: ${dir}/metadata.json (end_lsn=${end_lsn})"
+}
+
+# ---------------------------------------------------------------------------
 # Поиск активной цепочки.
 # ---------------------------------------------------------------------------
 find_active_chain() {
@@ -76,6 +101,8 @@ if [[ -z "$active_chain" ]]; then
     target_dir="$BACKUP_ROOT/full_${BACKUP_TIMESTAMP}"
     mkdir -p "$target_dir/data"
     echo "Активная цепочка не найдена — будет создан полный бэкап."
+
+    stderr_file="$target_dir/pg_basebackup.stderr"          # <-- NEW
     "$PG_BIN/pg_basebackup" \
         --pgdata="$target_dir/data" \
         --format=plain \
@@ -86,7 +113,9 @@ if [[ -z "$active_chain" ]]; then
         --manifest-checksums="{{ backup_manifest_checksums }}" \
         --no-password \
         --progress \
-        --verbose
+        --verbose \
+        2> "$stderr_file"                                   # <-- NEW
+    save_metadata "$target_dir" "$backup_type" "$stderr_file"  # <-- NEW
 else
     backup_type="incremental"
     manifest_prev="$active_chain/data/backup_manifest"
@@ -94,6 +123,8 @@ else
     mkdir -p "$target_dir/data"
     echo "Тип бэкапа: incremental"
     echo "Цепочка: $active_chain"
+
+    stderr_file="$target_dir/pg_basebackup.stderr"          # <-- NEW
     "$PG_BIN/pg_basebackup" \
         --pgdata="$target_dir/data" \
         --incremental="$manifest_prev" \
@@ -105,7 +136,9 @@ else
         --manifest-checksums="{{ backup_manifest_checksums }}" \
         --no-password \
         --progress \
-        --verbose
+        --verbose \
+        2> "$stderr_file"                                   # <-- NEW
+    save_metadata "$target_dir" "$backup_type" "$stderr_file"  # <-- NEW
 fi
 
 "$PG_BIN/pg_verifybackup" "$target_dir/data"
