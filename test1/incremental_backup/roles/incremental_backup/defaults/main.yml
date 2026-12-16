@@ -1,4 +1,5 @@
 ---
+# roles/incremental_backup/defaults/main.yml
 # =========================================================================
 # Переменные, переопределяемые из AWX (Job Template → Extra Variables)
 # =========================================================================
@@ -12,9 +13,13 @@ pg_backup_dir: /backup/pg_backup
 # Каталог для скриптов
 pg_scripts_dir: /postgres/scripts
 
+# Имя подкаталога для архивации WAL внутри /archive
+# Роль создаёт каталог /archive/{{ archive_dir }} с правами для пользователя PostgreSQL
+archive_dir: pg_wal
+
 # Команда архивации WAL (передаётся в postgresql.conf как есть, включая кавычки).
-# Каталог /archive/pg_wal должен быть создан заранее (роль его не создаёт).
-archive_command: "'test ! -f /archive/pg_wal/%f && cp %p /archive/pg_wal/%f'"
+# Каталог /archive/{{ archive_dir }} создаётся ролью в tasks/configure.yml.
+archive_command: "'test ! -f /archive/{{ archive_dir }}/%f && cp %p /archive/{{ archive_dir }}/%f'"
 
 # =========================================================================
 # Внутренние переменные роли (не предназначены для переопределения из AWX)
