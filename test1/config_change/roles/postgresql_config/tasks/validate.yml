@@ -28,10 +28,22 @@
     label: "{{ item.name }}"
   vars:
     new_value: "{{ pg_config_changes[item.name] }}"
+    re_int:  '^[0-9]+(\s*(B|kB|MB|GB|TB|ms|s|min|h|d))?$'
+    re_real: '^[0-9.]+(\s*(B|kB|MB|GB|TB|ms|s|min|h|d))?$'
   when:
     - item.name in pg_config_changes
     - >-
-      (item.vartype == 'integer' and (new_value | string | regex_search('^[0-9]+$'))) or
-      (item.vartype == 'bool' and (new_value in ['on', 'off', 'true', 'false'])) or
-      (item.vartype == 'string' and (new_value is string)) or
-      (item.vartype == 'real' and (new_value | string | regex_search('^[0-9.]+$')))
+      (item.vartype == 'integer' and (new_value | string | regex_search(re_int)) is not none) or
+      (item.vartype == 'bool'    and (new_value in ['on', 'off', 'true', 'false'])) or
+      (item.vartype == 'string'  and (new_value is string)) or
+      (item.vartype == 'real'    and (new_value | string | regex_search(re_real)) is not none)
+
+- name: Зафиксировать, что все параметры прошли валидацию
+  ansible.builtin.assert:
+    that:
+      - pg_changes_report | length == pg_settings_info.query_result | length
+    fail_msg: >-
+      Не все параметры прошли валидацию.
+      Прошли: {{ pg_changes_report | map(attribute='name') | list }},
+      ожидалось: {{ pg_settings_info.query_result | map(attribute='name') | list }}.
+  run_once: true
