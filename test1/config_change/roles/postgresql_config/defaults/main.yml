@@ -1,19 +1,33 @@
 ---
-# Значение по умолчанию (может быть переопределено в Survey AWX)
+# Каталог данных PostgreSQL (Survey / Inventory)
 pg_data_dir: "/data/pg_data"
-
-# Имя systemd-юнита для управления кластером (как в образце test_install)
-pg_systemd_service: "postgresql-custom.service"
 
 # Пользователь ОС, от которого выполняется управление СУБД
 pg_os_user: "postgres"
 
-# Параметры подключения к PostgreSQL (для локального подключения)
+# Параметры подключения к PostgreSQL (Unix-сокет, peer-аутентификация)
 pg_login_user: "postgres"
 pg_login_db: "postgres"
 pg_login_unix_socket: "/var/run/postgresql"
 
-# Список изменяемых параметров.
-# Ожидается словарь вида: { "max_connections": "200", "shared_buffers": "2GB" }
-# Значение задаётся в переменных AWX (например, через Survey типа "textarea" в JSON/YAML).
+# =============================================================================
+# АРХИТЕКТУРА: PostgreSQL запущен ВНЕ systemd через `pg_ctl start`.
+# systemd-юнит postgresql-custom.service НЕ управляет реальным процессом
+# (systemd потерял его; сейчас в цикле auto-restart из-за неудачного handler'а).
+# Роль останавливает/отключает этот юнит и управляет кластером через pg_ctl.
+# =============================================================================
+
+# Путь к pg_ctl. Если пусто — определяется автоматически
+# (ls -d /usr/lib/postgresql/*/bin/pg_ctl | sort -V | tail -1).
+pg_ctl_bin: ""
+
+# Лог-файл pg_ctl (передаётся через -l при start/restart).
+pg_logfile: "{{ pg_data_dir }}/logfile"
+
+# Остановить/отключить systemd-юнит, чтобы он не мешал pg_ctl.
+# true — рекомендуется для архитектуры pg_ctl.
+pg_manage_systemd_unit: true
+pg_systemd_unit: "postgresql-custom.service"
+
+# Список изменяемых параметров (из Inventory NEW_CONFIG)
 pg_config_changes: {}
