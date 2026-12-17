@@ -1,0 +1,34 @@
+---
+- name: Получение метаданных параметров из pg_settings
+  community.postgresql.postgresql_query:
+    login_user: "{{ pg_login_user }}"
+    login_db: "{{ pg_login_db }}"
+    login_unix_socket: "{{ pg_login_unix_socket }}"
+    query: |
+      SELECT name, setting, unit, context, vartype, min_val, max_val, pending_restart
+      FROM pg_settings
+      WHERE name = ANY(%s)
+  vars:
+    params_list: "{{ pg_config_changes.keys() | list }}"
+  register: pg_settings_info
+
+- name: Инициализация фактов для протокола
+  ansible.builtin.set_fact:
+    pg_changes_report: []
+    pg_restart_needed: false
+
+- name: Проверка каждого параметра
+  ansible.builtin.set_fact:
+    pg_changes_report: "{{ pg_changes_report + [ item ] }}"
+    pg_restart_needed: "{{ pg_restart_needed or (item.pending_restart | default(false)) }}"
+  loop: "{{ pg_settings_info.query_result }}"
+  loop_control:
+    label: "{{ item.name }}"
+  vars:
+    # Проверка соответствия типа значения (упрощённая)
+    new_value: "{{ pg_config_changes[item.name] }}"
+  when:
+    - item.name in pg_config_changes
+    - (item.vartype == 'integer' and (new_value | string | regex_search('^[0-9]+$'))) or
+      (item.vartype == 'bool' and (new_value in ['on', 'off', 'true', 'false'])) or
+      (item.vartype == 'string' and (new_value is string))
