@@ -1,20 +1,9 @@
 ---
 # =============================================================================
 # Playbook: config_change.yml
-# Назначение: Автоматизация изменения конфигурационных параметров PostgreSQL
-# через AWX. Значения параметров читаются из Inventory "NEW_CONFIG".
-#
-# Размещение: test1/config_change/config_change.yml
-#
-# Переменные (Survey / Extra Vars / Credential AWX):
-#   pg_data_dir - каталог данных PostgreSQL (по умолчанию /data/pg_data)
-#   awx_host    - URL AWX API (например, https://awx.example.com)
-#   awx_token   - OAuth2-токен для доступа к AWX API
-#
-# Inventory NEW_CONFIG в AWX должен содержать переменную:
-#   pg_config_changes:
-#     max_connections: "200"
-#     shared_buffers: "2GB"
+# Читает pg_config_changes из Inventory "NEW_CONFIG" через AWX REST API.
+# awx_host и awx_token приходят из Custom Credential "AWX API (NEW_CONFIG)".
+# Поле Variables Job Template остаётся пустым.
 # =============================================================================
 
 - name: Изменение конфигурационных параметров PostgreSQL
@@ -23,77 +12,109 @@
   gather_facts: true
 
   vars:
-    pg_data_dir: "/data/pg_data"
-
-    # Имя инвентаря в AWX, из которого читается pg_config_changes
+    # pg_data_dir приходит из Inventory / Survey / defaults роли
     new_config_inventory_name: "NEW_CONFIG"
-
-    # Параметры AWX API. Задаются через Survey (awx_token — как password)
-    # или Extra Vars Job Template.
-    awx_host: ""
-    awx_token: ""
     awx_validate_certs: false
 
   pre_tasks:
+    # -------------------------------------------------------------------------
+    # 1. Проверка, что Credential инжектировал awx_host / awx_token
+    # -------------------------------------------------------------------------
     - name: Проверка обязательных переменных AWX API
       ansible.builtin.assert:
         that:
+          - awx_host is defined
           - awx_host | length > 0
+          - awx_token is defined
           - awx_token | length > 0
         fail_msg: >-
           Не заданы awx_host и/или awx_token.
-          Определите их через Survey или Extra Vars Job Template.
+          Привяжите Credential типа "AWX API (NEW_CONFIG)" к Job Template.
       run_once: true
 
     # -------------------------------------------------------------------------
-    # Чтение переменных из Inventory NEW_CONFIG через AWX REST API
+    # 2. Проверка доступности AWX API из Execution Environment
     # -------------------------------------------------------------------------
-    - name: Получить pg_config_changes из Inventory NEW_CONFIG
-      block:
-        - name: Найти инвентарь NEW_CONFIG в AWX
-          ansible.builtin.uri:
-            url: "{{ awx_host | regex_replace('/$', '') }}/api/v2/inventories/?name={{ new_config_inventory_name }}"
-            method: GET
-            headers:
-              Authorization: "Bearer {{ awx_token }}"
-            validate_certs: "{{ awx_validate_certs }}"
-            status_code: 200
-          register: awx_inv_query
-          delegate_to: localhost
-          run_once: true
+    - name: Проверка доступности AWX API из Execution Environment
+      ansible.builtin.uri:
+        url: "{{ awx_host | regex_replace('/$', '') }}/api/v2/ping/"
+        method: GET
+        validate_certs: "{{ awx_validate_certs }}"
+        status_code: 200
+        timeout: 10
+      register: awx_ping
+      delegate_to: localhost
+      run_once: true
+      failed_when: false
+      changed_when: false
 
-        - name: Проверить, что инвентарь NEW_CONFIG найден
-          ansible.builtin.assert:
-            that:
-              - awx_inv_query.json.count >= 1
-            fail_msg: "Inventory {{ new_config_inventory_name }} не найден в AWX"
-          run_once: true
-
-        - name: Получить переменные инвентаря NEW_CONFIG
-          ansible.builtin.uri:
-            url: "{{ awx_host | regex_replace('/$', '') }}/api/v2/inventories/{{ awx_inv_query.json.results[0].id }}/"
-            method: GET
-            headers:
-              Authorization: "Bearer {{ awx_token }}"
-            validate_certs: "{{ awx_validate_certs }}"
-            status_code: 200
-          register: awx_inv_details
-          delegate_to: localhost
-          run_once: true
+    - name: Остановиться, если AWX API недоступен из EE
+      ansible.builtin.assert:
+        that:
+          - awx_ping.status is defined
+          - awx_ping.status == 200
+        fail_msg: >-
+          AWX API {{ awx_host }} недоступен из Execution Environment.
+          msg={{ awx_ping.msg | default('нет ответа') }}.
+          Проверьте, что EE запускается в namespace awx, или используйте
+          NodePort http://192.168.0.111:32264.
+      run_once: true
 
     # -------------------------------------------------------------------------
-    # Распространение pg_config_changes на все целевые хосты
+    # 3. Поиск инвентаря NEW_CONFIG
+    # -------------------------------------------------------------------------
+    - name: Найти инвентарь NEW_CONFIG в AWX
+      ansible.builtin.uri:
+        url: "{{ awx_host | regex_replace('/$', '') }}/api/v2/inventories/?name={{ new_config_inventory_name }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ awx_token }}"
+        validate_certs: "{{ awx_validate_certs }}"
+        status_code: 200
+      register: awx_inv_query
+      delegate_to: localhost
+      run_once: true
+      no_log: true
+
+    - name: Проверить, что инвентарь NEW_CONFIG найден
+      ansible.builtin.assert:
+        that:
+          - awx_inv_query.json.count >= 1
+        fail_msg: >-
+          Inventory {{ new_config_inventory_name }} не найден или недоступен
+          пользователю токена. Проверьте /api/v2/me/ и роль Read на инвентарь.
+      run_once: true
+
+    # -------------------------------------------------------------------------
+    # 4. Чтение переменных инвентаря NEW_CONFIG
+    # -------------------------------------------------------------------------
+    - name: Получить переменные инвентаря NEW_CONFIG
+      ansible.builtin.uri:
+        url: "{{ awx_host | regex_replace('/$', '') }}/api/v2/inventories/{{ awx_inv_query.json.results[0].id }}/"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ awx_token }}"
+        validate_certs: "{{ awx_validate_certs }}"
+        status_code: 200
+      register: awx_inv_details
+      delegate_to: localhost
+      run_once: true
+      no_log: true
+
+    # -------------------------------------------------------------------------
+    # 5. Распространение pg_config_changes на все целевые хосты
     # -------------------------------------------------------------------------
     - name: Распарсить переменные инвентаря NEW_CONFIG
       ansible.builtin.set_fact:
-        _raw_vars: "{{ hostvars[ansible_play_hosts[0]].awx_inv_details.json.variables | from_yaml }}"
+        _new_config_vars: >-
+          {{ (hostvars[ansible_play_hosts[0]].awx_inv_details.json.variables
+              | default('---\n{}', true)) | from_yaml }}
 
     - name: Установить pg_config_changes на все целевые хосты
       ansible.builtin.set_fact:
         pg_config_changes: >-
-          {{ _raw_vars['pg_config_changes']
-             if (_raw_vars is mapping and 'pg_config_changes' in _raw_vars)
-             else {} }}
+          {{ _new_config_vars.get('pg_config_changes', {})
+             if (_new_config_vars is mapping) else {} }}
 
     - name: Проверить, что pg_config_changes задан и не пуст
       ansible.builtin.assert:
@@ -107,7 +128,7 @@
 
     - name: Вывести список изменяемых параметров
       ansible.builtin.debug:
-        msg: "Изменяется {{ pg_config_changes | length }} параметров: {{ pg_config_changes }}"
+        msg: "Будет изменено {{ pg_config_changes | length }} параметров: {{ pg_config_changes }}"
       run_once: true
 
   roles:
