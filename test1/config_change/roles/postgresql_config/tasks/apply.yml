@@ -1,0 +1,14 @@
+---
+- name: Применение параметров через ALTER SYSTEM SET
+  community.postgresql.postgresql_alter_system:
+    login_user: "{{ pg_login_user }}"
+    login_db: "{{ pg_login_db }}"
+    login_unix_socket: "{{ pg_login_unix_socket }}"
+    param: "{{ item.key }}"
+    value: "{{ item.value }}"
+  loop: "{{ pg_config_changes | dict2items }}"
+  register: alter_results
+  notify: restart_postgresql
+  when:
+    - pg_config_changes | length > 0
+    - item.value | string != (pg_settings_info.query_result | selectattr('name', 'equalto', item.key) | map(attribute='setting') | first | default('')) | string
