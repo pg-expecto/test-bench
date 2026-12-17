@@ -1,4 +1,80 @@
 ---
+# =============================================================================
+# 1. Убрать systemd-юнит из работы (архитектура pg_ctl, вне systemd)
+# =============================================================================
+- name: Остановить systemd-юнит {{ pg_systemd_unit }}, если активен
+  ansible.builtin.systemd:
+    name: "{{ pg_systemd_unit }}"
+    state: stopped
+    enabled: false
+  become: true
+  failed_when: false
+  when: pg_manage_systemd_unit | bool
+
+# =============================================================================
+# 2. Автоопределение пути к pg_ctl (если не задан явно)
+# =============================================================================
+- name: Определить pg_ctl_bin, если не задан
+  when: pg_ctl_bin | length == 0
+  block:
+    - name: Найти pg_ctl в /usr/lib/postgresql
+      ansible.builtin.shell: |
+        set -o pipefail
+        ls -d /usr/lib/postgresql/*/bin/pg_ctl 2>/dev/null | sort -V | tail -1
+      args:
+        executable: /bin/bash
+      register: pg_ctl_found
+      changed_when: false
+      become: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Установить pg_ctl_bin
+      ansible.builtin.set_fact:
+        pg_ctl_bin: "{{ pg_ctl_found.stdout }}"
+
+    - name: Проверить, что pg_ctl найден
+      ansible.builtin.assert:
+        that:
+          - pg_ctl_bin | length > 0
+        fail_msg: >-
+          pg_ctl не найден в /usr/lib/postgresql/*/bin/pg_ctl.
+          Задайте pg_ctl_bin в defaults роли.
+      run_once: true
+
+# =============================================================================
+# 3. Убедиться, что PostgreSQL запущен (стартуем через pg_ctl, если нет)
+# =============================================================================
+- name: Проверить статус PostgreSQL через pg_ctl
+  ansible.builtin.command: "{{ pg_ctl_bin }} -D {{ pg_data_dir }} status"
+  register: pg_ctl_status
+  changed_when: false
+  failed_when: false
+  become: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Запустить PostgreSQL через pg_ctl, если остановлен
+  ansible.builtin.command: >-
+    {{ pg_ctl_bin }} -D {{ pg_data_dir }} -l {{ pg_logfile }} -w start
+  become: true
+  become_user: "{{ pg_os_user }}"
+  when: pg_ctl_status.rc != 0
+  register: pg_ctl_start
+
+- name: Проверка, что PostgreSQL отвечает (pg_isready)
+  community.postgresql.postgresql_ping:
+    login_user: "{{ pg_login_user }}"
+    login_db: "{{ pg_login_db }}"
+    login_unix_socket: "{{ pg_login_unix_socket }}"
+  become: true
+  become_user: "{{ pg_os_user }}"
+  register: pg_ping_before
+  retries: 10
+  delay: 2
+  until: pg_ping_before.is_available | default(false)
+
+# =============================================================================
+# 4. Основные этапы изменения параметров
+# =============================================================================
 - name: Проверка корректности задаваемых параметров
   ansible.builtin.include_tasks: validate.yml
 
