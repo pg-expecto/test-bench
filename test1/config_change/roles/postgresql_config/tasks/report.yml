@@ -3,7 +3,7 @@
   ansible.builtin.set_fact:
     report_lines: >-
       {{ report_lines | default([]) + [
-           item.key ~ ' CHENGED FROM "' ~
+           item.key ~ ' HAS BEEN CHANGED FROM "' ~
            (pg_settings_info.query_result
             | selectattr('name', 'equalto', item.key)
             | map(attribute='setting')
