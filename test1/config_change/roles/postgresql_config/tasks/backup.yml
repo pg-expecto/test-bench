@@ -1,0 +1,13 @@
+---
+- name: Создание резервных копий файлов конфигурации
+  ansible.builtin.copy:
+    src: "{{ pg_data_dir }}/{{ item }}"
+    dest: "{{ pg_data_dir }}/{{ item }}.bak.{{ ansible_date_time.iso8601_basic_short }}"
+    remote_src: true
+    owner: "{{ pg_os_user }}"
+    group: "{{ pg_os_user }}"
+    mode: "0640"
+  loop:
+    - postgresql.conf
+    - postgresql.auto.conf
+  when: pg_config_changes | length > 0
