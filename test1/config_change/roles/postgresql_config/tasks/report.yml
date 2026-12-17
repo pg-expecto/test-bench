@@ -1,13 +1,19 @@
 ---
 - name: Формирование содержимого протокола
   ansible.builtin.set_fact:
-    report_lines: "{{ report_lines | default([]) + [ item.key + ' CHENGED FROM \"' + (item.old_value | default('')) + '\" TO \"' + item.new_value + '\"' ] }}"
-  loop: "{{ pg_changes_report }}"
+    report_lines: >-
+      {{ report_lines | default([]) + [
+           item.key ~ ' CHENGED FROM "' ~
+           (pg_settings_info.query_result
+            | selectattr('name', 'equalto', item.key)
+            | map(attribute='setting')
+            | first | default('')) ~
+           '" TO "' ~ (item.value | string) ~ '"'
+         ] }}
+  loop: "{{ pg_config_changes | dict2items }}"
   loop_control:
-    label: "{{ item.name }}"
-  vars:
-    old_value: "{{ pg_settings_info.query_result | selectattr('name', 'equalto', item.name) | map(attribute='setting') | first | default('') }}"
-    new_value: "{{ pg_config_changes[item.name] | default('') }}"
+    label: "{{ item.key }}"
+  when: pg_config_changes | length > 0
 
 - name: Запись протокольного файла
   ansible.builtin.copy:
@@ -16,4 +22,4 @@
     mode: '0777'
     owner: "{{ pg_os_user }}"
     group: "{{ pg_os_user }}"
-  when: report_lines is defined
+  when: report_lines is defined and report_lines | length > 0
