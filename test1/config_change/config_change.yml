@@ -1,0 +1,35 @@
+---
+# =============================================================================
+# Playbook: config_change.yml
+# Назначение: Автоматизация изменения конфигурационных параметров PostgreSQL
+# через AWX с проверкой значений, резервным копированием и протоколированием.
+#
+# Размещение: test1/config_change/config_change.yml
+# (в репозитории может называться playbook_config_change.yml)
+#
+# Переменные, передаваемые из AWX (Survey / Extra Vars):
+#   pg_data_dir       - каталог данных PostgreSQL (по умолчанию /data/pg_data)
+#   pg_config_changes - словарь изменяемых параметров:
+#                       { "max_connections": "200", "shared_buffers": "2GB" }
+# =============================================================================
+
+- name: Изменение конфигурационных параметров PostgreSQL
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # Значение по умолчанию для pg_data_dir.
+    # В AWX переопределяется через Survey (Extra Vars).
+    pg_data_dir: "/data/pg_data"
+
+    # Список изменяемых параметров.
+    # В AWX задаётся в переменных (например, через Survey типа Textarea в JSON).
+    # Пример:
+    # pg_config_changes:
+    #   max_connections: "200"
+    #   shared_buffers: "2GB"
+    pg_config_changes: {}
+
+  roles:
+    - postgresql_config
