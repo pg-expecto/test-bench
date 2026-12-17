@@ -1,0 +1,6 @@
+---
+- name: Restart PostgreSQL cluster
+  ansible.builtin.systemd:
+    name: "{{ pg_systemd_service }}"
+    state: restarted
+  listen: restart_postgresql
