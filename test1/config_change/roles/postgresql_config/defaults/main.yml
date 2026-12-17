@@ -1,0 +1,19 @@
+---
+# Значение по умолчанию (может быть переопределено в Survey AWX)
+pg_data_dir: "/data/pg_data"
+
+# Имя systemd-юнита для управления кластером (как в образце test_install)
+pg_systemd_service: "postgresql-custom.service"
+
+# Пользователь ОС, от которого выполняется управление СУБД
+pg_os_user: "postgres"
+
+# Параметры подключения к PostgreSQL (для локального подключения)
+pg_login_user: "postgres"
+pg_login_db: "postgres"
+pg_login_unix_socket: "/var/run/postgresql"
+
+# Список изменяемых параметров.
+# Ожидается словарь вида: { "max_connections": "200", "shared_buffers": "2GB" }
+# Значение задаётся в переменных AWX (например, через Survey типа "textarea" в JSON/YAML).
+pg_config_changes: {}
