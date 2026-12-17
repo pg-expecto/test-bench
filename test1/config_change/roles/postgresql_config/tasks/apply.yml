@@ -8,7 +8,6 @@
     value: "{{ item.value }}"
   loop: "{{ pg_config_changes | dict2items }}"
   register: alter_results
-  notify: restart_postgresql
   become: true
   become_user: "{{ pg_os_user }}"
   when:
@@ -19,3 +18,31 @@
        | selectattr('name', 'equalto', item.key)
        | map(attribute='setting')
        | first | default('')) | string
+
+- name: Определить, нужен ли рестарт кластера
+  ansible.builtin.set_fact:
+    pg_restart_required_flag: >-
+      {{ (alter_results.results | default([])
+          | selectattr('restart_required', 'defined')
+          | selectattr('restart_required')
+          | list | length) > 0 }}
+
+- name: Перезапустить PostgreSQL через pg_ctl (только если restart_required)
+  ansible.builtin.command: >-
+    {{ pg_ctl_bin }} -D {{ pg_data_dir }} -l {{ pg_logfile }} -m fast -w restart
+  become: true
+  become_user: "{{ pg_os_user }}"
+  when: pg_restart_required_flag | bool
+
+- name: Дождаться готовности PostgreSQL после рестарта
+  community.postgresql.postgresql_ping:
+    login_user: "{{ pg_login_user }}"
+    login_db: "{{ pg_login_db }}"
+    login_unix_socket: "{{ pg_login_unix_socket }}"
+  become: true
+  become_user: "{{ pg_os_user }}"
+  register: pg_ping_after
+  retries: 15
+  delay: 3
+  until: pg_ping_after.is_available | default(false)
+  when: pg_restart_required_flag | bool
