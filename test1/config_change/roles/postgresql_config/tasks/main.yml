@@ -1,0 +1,12 @@
+---
+- name: Проверка корректности задаваемых параметров
+  ansible.builtin.include_tasks: validate.yml
+
+- name: Резервное копирование файлов конфигурации
+  ansible.builtin.include_tasks: backup.yml
+
+- name: Применение изменений через ALTER SYSTEM SET
+  ansible.builtin.include_tasks: apply.yml
+
+- name: Формирование протокольного файла
+  ansible.builtin.include_tasks: report.yml
