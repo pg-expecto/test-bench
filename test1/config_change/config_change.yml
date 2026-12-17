@@ -3,7 +3,8 @@
 # Playbook: config_change.yml
 # Читает pg_config_changes из Inventory "NEW_CONFIG" через AWX REST API.
 # awx_host и awx_token приходят из Custom Credential "AWX API (NEW_CONFIG)".
-# Поле Variables Job Template остаётся пустым.
+# Задачи с delegate_to: localhost выполняются на Execution Environment поде,
+# поэтому для них явно указано become: false (sudo в EE отсутствует).
 # =============================================================================
 
 - name: Изменение конфигурационных параметров PostgreSQL
@@ -12,7 +13,6 @@
   gather_facts: true
 
   vars:
-    # pg_data_dir приходит из Inventory / Survey / defaults роли
     new_config_inventory_name: "NEW_CONFIG"
     awx_validate_certs: false
 
@@ -34,6 +34,7 @@
 
     # -------------------------------------------------------------------------
     # 2. Проверка доступности AWX API из Execution Environment
+    #    ВАЖНО: become: false — sudo в EE-поде отсутствует.
     # -------------------------------------------------------------------------
     - name: Проверка доступности AWX API из Execution Environment
       ansible.builtin.uri:
@@ -44,6 +45,7 @@
         timeout: 10
       register: awx_ping
       delegate_to: localhost
+      become: false
       run_once: true
       failed_when: false
       changed_when: false
@@ -55,9 +57,10 @@
           - awx_ping.status == 200
         fail_msg: >-
           AWX API {{ awx_host }} недоступен из Execution Environment.
+          status={{ awx_ping.status | default('n/a') }},
           msg={{ awx_ping.msg | default('нет ответа') }}.
-          Проверьте, что EE запускается в namespace awx, или используйте
-          NodePort http://192.168.0.111:32264.
+          Проверьте, что EE запускается в namespace awx,
+          или используйте NodePort http://192.168.0.111:32264.
       run_once: true
 
     # -------------------------------------------------------------------------
@@ -71,8 +74,10 @@
           Authorization: "Bearer {{ awx_token }}"
         validate_certs: "{{ awx_validate_certs }}"
         status_code: 200
+        timeout: 10
       register: awx_inv_query
       delegate_to: localhost
+      become: false
       run_once: true
       no_log: true
 
@@ -96,8 +101,10 @@
           Authorization: "Bearer {{ awx_token }}"
         validate_certs: "{{ awx_validate_certs }}"
         status_code: 200
+        timeout: 10
       register: awx_inv_details
       delegate_to: localhost
+      become: false
       run_once: true
       no_log: true
 
