@@ -9,6 +9,13 @@
   loop: "{{ pg_config_changes | dict2items }}"
   register: alter_results
   notify: restart_postgresql
+  become: true
+  become_user: "{{ pg_os_user }}"
   when:
     - pg_config_changes | length > 0
-    - item.value | string != (pg_settings_info.query_result | selectattr('name', 'equalto', item.key) | map(attribute='setting') | first | default('')) | string
+    - >-
+      (item.value | string) !=
+      (pg_settings_info.query_result
+       | selectattr('name', 'equalto', item.key)
+       | map(attribute='setting')
+       | first | default('')) | string
