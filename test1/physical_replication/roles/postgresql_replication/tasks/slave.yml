@@ -1,0 +1,128 @@
+---
+# Этап 3. Инициализация slave-узла (standby) из master
+
+- name: Проверить состояние каталога данных slave
+  ansible.builtin.stat:
+    path: "{{ pg_data_dir }}/PG_VERSION"
+  register: pg_slave_pgversion
+
+- name: Проверить наличие standby.signal на slave
+  ansible.builtin.stat:
+    path: "{{ pg_data_dir }}/standby.signal"
+  register: pg_slave_signal
+
+- name: Определить исходное состояние slave
+  ansible.builtin.set_fact:
+    pg_slave_ready: "{{ pg_slave_pgversion.stat.exists and pg_slave_signal.stat.exists }}"
+
+- name: Диагностика — на slave обнаружен кластер без standby.signal
+  ansible.builtin.fail:
+    msg: >-
+      На {{ inventory_hostname }} в {{ pg_data_dir }} существует кластер без
+      standby.signal (возможно, действующий master). Переинициализация
+      уничтожит данные. Для согласия задайте pg_reinit_slave: true
+      (Extra Variables Job Template) и повторите запуск.
+  when:
+    - pg_slave_pgversion.stat.exists
+    - not pg_slave_signal.stat.exists
+    - not pg_reinit_slave | bool
+
+- name: Блок переинициализации slave
+  when:
+    - pg_slave_pgversion.stat.exists
+    - not pg_slave_signal.stat.exists
+    - pg_reinit_slave | bool
+  block:
+    - name: Остановить кластер на slave перед переинициализацией
+      ansible.builtin.command: >-
+        {{ pg_bin_dir }}/pg_ctl stop -D {{ pg_data_dir }} -m fast
+      failed_when: false
+      changed_when: true
+      become_user: "{{ pg_os_user }}"
+
+    - name: Удалить PGDATA slave
+      ansible.builtin.file:
+        path: "{{ pg_data_dir }}"
+        state: absent
+
+    - name: Удалить каталог WAL slave
+      ansible.builtin.file:
+        path: "{{ pg_wal_dir }}"
+        state: absent
+
+    - name: Пересоздать PGDATA с правами postgres
+      ansible.builtin.file:
+        path: "{{ pg_data_dir }}"
+        state: directory
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0700"
+
+    - name: Пересоздать каталог WAL с правами postgres
+      ansible.builtin.file:
+        path: "{{ pg_wal_dir }}"
+        state: directory
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0700"
+
+- name: Обеспечить наличие .pgpass на slave
+  ansible.builtin.copy:
+    dest: "{{ pg_os_user_home }}/.pgpass"
+    content: "*:{{ pg_port }}:replication:{{ pg_replication_user }}:{{ pg_replication_password }}\n"
+    owner: "{{ pg_os_user }}"
+    group: "{{ pg_os_user }}"
+    mode: "0600"
+  no_log: true
+
+- name: Выполнить pg_basebackup с master на slave
+  ansible.builtin.command: >-
+    {{ pg_bin_dir }}/pg_basebackup
+    -h {{ master_node }}
+    -p {{ pg_port }}
+    -U {{ pg_replication_user }}
+    -D {{ pg_data_dir }}
+    -X stream
+    -c fast
+    -P
+    -R
+    {{ '-S ' + pg_replication_slot if pg_create_replication_slot | bool else '' }}
+  when: not pg_slave_ready | bool
+  environment:
+    PGPASSFILE: "{{ pg_os_user_home }}/.pgpass"
+  become_user: "{{ pg_os_user }}"
+
+- name: Проверить наличие standby.signal после pg_basebackup
+  ansible.builtin.stat:
+    path: "{{ pg_data_dir }}/standby.signal"
+  register: pg_slave_signal_after
+
+- name: Утверждение — standby.signal создан
+  ansible.builtin.assert:
+    that: pg_slave_signal_after.stat.exists
+    fail_msg: pg_basebackup не создал standby.signal — проверьте вывод задания.
+    quiet: true
+
+- name: Проверить состояние кластера на slave
+  ansible.builtin.command: >-
+    {{ pg_bin_dir }}/pg_ctl status -D {{ pg_data_dir }}
+  register: pg_slave_status
+  failed_when: false
+  changed_when: false
+  become_user: "{{ pg_os_user }}"
+
+- name: Запустить кластер на slave как standby
+  ansible.builtin.command: >-
+    {{ pg_bin_dir }}/pg_ctl start -D {{ pg_data_dir }}
+    -l {{ pg_log_dir }}/pg_ctl_start.log
+  when: pg_slave_status.rc != 0
+  become_user: "{{ pg_os_user }}"
+
+- name: Ожидание готовности slave
+  community.postgresql.postgresql_ping:
+    login_db: postgres
+  register: pg_slave_ping
+  until: pg_slave_ping.is_available | bool
+  retries: 30
+  delay: 2
+  become_user: "{{ pg_os_user }}"
