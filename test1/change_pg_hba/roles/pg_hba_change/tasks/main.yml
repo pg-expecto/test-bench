@@ -104,6 +104,9 @@
     src: "{{ hba_path }}"
     dest: "{{ hba_path }}.bak"
     remote_src: true
+    owner: postgres
+    group: postgres
+    mode: preserve
   become: true
   when: not hba_bak_stat.stat.exists
 
