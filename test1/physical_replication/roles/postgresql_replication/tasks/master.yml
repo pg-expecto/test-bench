@@ -80,5 +80,5 @@
       - "{{ pg_replication_slot }}"
   when:
     - pg_create_replication_slot | bool
-    - pg_master_slots.rows | selectattr('slot_name', 'equalto', pg_replication_slot) | list | length == 0
+    - pg_master_slots.query_result | selectattr('slot_name', 'equalto', pg_replication_slot) | list | length == 0
   become_user: "{{ pg_os_user }}"
