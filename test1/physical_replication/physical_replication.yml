@@ -13,7 +13,7 @@
 #     (replication_role); наличие и корректность проверяются на master_node.
 
 - name: Physical streaming replication master -> slave
-  hosts: psql-nodes
+  hosts: psql_nodes
   become: true
   gather_facts: true
 
