@@ -7,10 +7,10 @@
   roles:
     - role: pg_new_roles
 
-  # ---------- Шаг 5. Итог в stdout джобы ----------
-- name: Итоги выполнения
-  ansible.builtin.debug:
-    msg: >-
-      Создано/изменено ролей: {{ new_roles_report_lines | length }};
-      протокол: /tmp/new_roles.txt (0777, владелец postgres)
-  when: new_roles_report_lines | length > 0
+  post_tasks:
+    - name: Итоги выполнения
+      ansible.builtin.debug:
+        msg: >-
+          Создано/изменено ролей: {{ new_roles_report_lines | default([]) | length }};
+          протокол: /tmp/new_roles.txt (0777, владелец postgres)
+      when: (new_roles_report_lines | default([])) | length > 0
