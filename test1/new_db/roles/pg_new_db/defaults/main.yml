@@ -1,0 +1,44 @@
+---
+# Тип каждой опции CREATE DATABASE — определяет экранирование значения.
+# identifier — квотируется как идентификатор ("значение")
+# literal    — квотируется как строковый литерал ('значение')
+# boolean    — только true/false
+# integer    — только неотрицательное целое
+pg_db_option_specs:
+  OWNER: identifier
+  TEMPLATE: identifier
+  ENCODING: literal
+  STRATEGY: identifier
+  LOCALE: literal
+  LC_COLLATE: literal
+  LC_CTYPE: literal
+  BUILTIN_LOCALE: literal
+  ICU_LOCALE: literal
+  ICU_RULES: literal
+  LOCALE_PROVIDER: identifier
+  COLLATION_VERSION: literal
+  TABLESPACE: identifier
+  ALLOW_CONNECTIONS: boolean
+  CONNECTION LIMIT: integer
+  IS_TEMPLATE: boolean
+  OID: integer
+
+# Порядок опций в генерируемом SQL (для читаемости протокола)
+pg_db_options_order:
+  - OWNER
+  - TEMPLATE
+  - ENCODING
+  - STRATEGY
+  - LOCALE
+  - LC_COLLATE
+  - LC_CTYPE
+  - BUILTIN_LOCALE
+  - ICU_LOCALE
+  - ICU_RULES
+  - LOCALE_PROVIDER
+  - COLLATION_VERSION
+  - TABLESPACE
+  - ALLOW_CONNECTIONS
+  - CONNECTION LIMIT
+  - IS_TEMPLATE
+  - OID
