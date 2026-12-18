@@ -1,0 +1,22 @@
+---
+# Допустимые типы записей pg_hba.conf (первое поле строки)
+pg_hba_allowed_types:
+  - local
+  - host
+  - hostssl
+  - hostnossl
+
+# Допустимые методы аутентификации (последнее поле строки)
+pg_hba_allowed_methods:
+  - trust
+  - reject
+  - scram-sha-256
+  - md5
+  - peer
+  - ident
+  - radius
+  - cert
+  - gss
+  - sspi
+  - pam
+  - ldap
