@@ -71,9 +71,9 @@
     dest: "{{ pg_os_user_home }}/.pgpass"
     content: >-
       *:{{ pg_port }}:replication:{{ pg_replication_user }}:{{ hostvars[master_node].pg_replication_password }}
-  owner: "{{ pg_os_user }}"
-  group: "{{ pg_os_user }}"
-  mode: "0600"
+    owner: "{{ pg_os_user }}"
+    group: "{{ pg_os_user }}"
+    mode: "0600"
   no_log: true
 
 - name: Выполнить pg_basebackup с master на slave
