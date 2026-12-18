@@ -1,9 +1,9 @@
 ---
 # defaults/main.yml роли postgresql_replication
-# Пути и параметры соответствуют стенду из роли test_install:
-# PGDATA=/data/pg_data, WAL=/wal/pg_wal, логи=/log/pg_log
+# Значения ниже — запасные (fallback): в AWX они переопределяются
+# переменными Survey с теми же именами и указанными значениями по умолчанию.
 
-# --- Пути кластера (должны совпадать с test_install) ---
+# --- Пути кластера (соответствуют роли test_install) ---
 pg_data_dir: /data/pg_data                 # каталог данных кластера (PGDATA)
 pg_wal_dir: /wal/pg_wal                    # каталог WAL (симлинк из PGDATA)
 pg_log_dir: /log/pg_log                    # каталог журналов кластера
@@ -15,16 +15,19 @@ pg_port: 5432                              # порт PostgreSQL
 # --- Пользователь репликации ---
 # Имя должно совпадать с ролью, создаваемой playbook new_roles
 # (replication_role): атрибуты REPLICATION + LOGIN.
-# Пароль задаётся через AWX (Extra Variables Job Template), НЕ коммитить в Git.
 pg_replication_user: replication_role
-pg_replication_password: ""
+
+# --- Секрет ---
+# Пароль роли репликации хранится на master_node в файле секрета,
+# формируемом playbook new_roles. В Survey и Extra Variables не задаётся,
+# в Git не коммитится.
+pg_secrets_file: /etc/pg-roles-secrets/new_roles.pwd
 
 # --- Репликация ---
 # synchronous_commit задаётся из Survey: on | off (по умолчанию) | local | remote_apply
 pg_synchronous_commit: "off"
 
 # Физический replication slot на master: удерживает WAL для slave.
-# Имя слота: только латиница в нижнем регистре, цифры и подчёркивания.
 pg_create_replication_slot: true
 pg_replication_slot: standby_slot
 
@@ -32,8 +35,6 @@ pg_replication_slot: standby_slot
 pg_replication_auth_method: scram-sha-256
 
 # Полная переинициализация slave (удаление PGDATA + pg_basebackup заново).
-# false — если на slave обнаружен кластер без standby.signal, роль завершится
-# с диагностикой; true — разрешить остановку и переинициализацию slave.
 pg_reinit_slave: false
 
 # Ожидание появления slave в состоянии streaming на master
