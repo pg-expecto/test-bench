@@ -1,0 +1,91 @@
+---
+# Этап 1. Предпроверки и контроль replication_role на master_node
+
+- name: Проверить обязательные переменные роли
+  ansible.builtin.assert:
+    that:
+      - pg_replication_user | length > 0
+      - pg_replication_password | length > 0
+      - pg_synchronous_commit in ['on', 'off', 'local', 'remote_apply']
+    fail_msg: >-
+      Требуется задать pg_replication_user и pg_replication_password
+      (должны совпадать с ролью replication_role из playbook new_roles) и
+      pg_synchronous_commit из множества on|off|local|remote_apply.
+    quiet: true
+
+- name: Проверить готовность кластера на master
+  community.postgresql.postgresql_ping:
+    login_db: postgres
+  register: pg_master_ping
+  become_user: "{{ pg_os_user }}"
+
+- name: Утверждение — кластер на master доступен
+  ansible.builtin.assert:
+    that: pg_master_ping.is_available | bool
+    fail_msg: >-
+      Кластер PostgreSQL на {{ inventory_hostname }} недоступен.
+      Проверьте запуск кластера: {{ pg_bin_dir }}/pg_ctl status -D {{ pg_data_dir }}.
+    quiet: true
+
+- name: Прочитать параметры master-кластера из pg_settings
+  community.postgresql.postgresql_query:
+    login_db: postgres
+    query: >-
+      SELECT name, setting
+      FROM pg_settings
+      WHERE name IN ('wal_level', 'max_wal_senders', 'data_directory')
+  register: pg_master_settings
+  become_user: "{{ pg_os_user }}"
+
+- name: Извлечь значения параметров master-кластера
+  ansible.builtin.set_fact:
+    pg_wal_level: "{{ (pg_master_settings.rows | selectattr('name', 'equalto', 'wal_level') | list | first).setting }}"
+    pg_max_wal_senders: "{{ (pg_master_settings.rows | selectattr('name', 'equalto', 'max_wal_senders') | list | first).setting | int }}"
+    pg_data_dir_actual: "{{ (pg_master_settings.rows | selectattr('name', 'equalto', 'data_directory') | list | first).setting }}"
+
+- name: Проверить wal_level на master
+  ansible.builtin.assert:
+    that: pg_wal_level in ['replica', 'logical']
+    fail_msg: >-
+      wal_level={{ pg_wal_level }} — физическая потоковая репликация требует
+      wal_level=replica. Выполните playbook config_change (параметр требует
+      рестарта кластера) и повторите запуск.
+    quiet: true
+
+- name: Проверить max_wal_senders на master
+  ansible.builtin.assert:
+    that: pg_max_wal_senders >= 1
+    fail_msg: max_wal_senders={{ pg_max_wal_senders }} — должно быть не меньше 1.
+    quiet: true
+
+- name: Сверить фактический каталог данных с ожидаемым
+  ansible.builtin.assert:
+    that: pg_data_dir_actual == pg_data_dir
+    fail_msg: >-
+      data_directory={{ pg_data_dir_actual }} не совпадает с
+      pg_data_dir={{ pg_data_dir }} — проверьте defaults роли.
+    quiet: true
+
+- name: Проверить наличие роли репликации на master
+  community.postgresql.postgresql_query:
+    login_db: postgres
+    query: >-
+      SELECT rolname, rolcanlogin, rolreplication
+      FROM pg_roles
+      WHERE rolname = %s
+    positional_args:
+      - "{{ pg_replication_user }}"
+  register: pg_replication_role
+  become_user: "{{ pg_os_user }}"
+
+- name: Проверить корректность роли репликации
+  ansible.builtin.assert:
+    that:
+      - pg_replication_role.rows | length == 1
+      - pg_replication_role.rows[0].rolcanlogin | bool
+      - pg_replication_role.rows[0].rolreplication | bool
+    fail_msg: >-
+      Роль {{ pg_replication_user }} на master отсутствует или не имеет
+      атрибутов REPLICATION + LOGIN. Выполните playbook new_roles
+      (replication_role) и повторите запуск.
+    quiet: true
