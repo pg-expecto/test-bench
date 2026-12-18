@@ -1,0 +1,84 @@
+---
+# Этап 2. Настройка master-узла под репликацию
+
+- name: Определить IP-адрес slave-узла
+  ansible.builtin.set_fact:
+    pg_slave_ip: "{{ hostvars[slave_node]['ansible_default_ipv4']['address'] | default('') }}"
+
+- name: Проверить доступность IP-адреса slave
+  ansible.builtin.assert:
+    that: pg_slave_ip | length > 0
+    fail_msg: >-
+      Не удалось получить IP-адрес узла {{ slave_node }}.
+      Проверьте разрешение имени узла и gather_facts.
+    quiet: true
+
+- name: Применить synchronous_commit на master
+  community.postgresql.postgresql_alter_system:
+    login_db: postgres
+    name: synchronous_commit
+    value: "{{ pg_synchronous_commit }}"
+  register: pg_sync_commit
+  become_user: "{{ pg_os_user }}"
+
+- name: Перечитать конфигурацию master (pg_ctl reload)
+  ansible.builtin.command: >-
+    {{ pg_bin_dir }}/pg_ctl reload -D {{ pg_data_dir }}
+  when: pg_sync_commit is changed
+  changed_when: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Проверить готовность master после reload
+  community.postgresql.postgresql_ping:
+    login_db: postgres
+  register: pg_master_ping_after
+  until: pg_master_ping_after.is_available | bool
+  retries: 5
+  delay: 2
+  become_user: "{{ pg_os_user }}"
+
+- name: Разрешить репликационное подключение с slave в pg_hba.conf
+  community.postgresql.postgresql_pg_hba:
+    dest: "{{ pg_data_dir }}/pg_hba.conf"
+    contype: host
+    databases: replication
+    users: "{{ pg_replication_user }}"
+    address: "{{ pg_slave_ip }}/32"
+    method: "{{ pg_replication_auth_method }}"
+    state: present
+  register: pg_hba_replication
+  become_user: "{{ pg_os_user }}"
+
+- name: Перечитать pg_hba.conf после изменения
+  ansible.builtin.command: >-
+    {{ pg_bin_dir }}/pg_ctl reload -D {{ pg_data_dir }}
+  when: pg_hba_replication is changed
+  changed_when: true
+  become_user: "{{ pg_os_user }}"
+
+- name: Проверить корректность имени replication slot
+  ansible.builtin.assert:
+    that: pg_replication_slot is match('^[a-z0-9_]+$')
+    fail_msg: >-
+      Имя replication slot "{{ pg_replication_slot }}" некорректно:
+      допустимы только латиница в нижнем регистре, цифры и подчёркивания.
+    quiet: true
+  when: pg_create_replication_slot | bool
+
+- name: Получить список replication slots на master
+  community.postgresql.postgresql_query:
+    login_db: postgres
+    query: SELECT slot_name FROM pg_replication_slots
+  register: pg_master_slots
+  become_user: "{{ pg_os_user }}"
+
+- name: Создать физический replication slot, если отсутствует
+  community.postgresql.postgresql_query:
+    login_db: postgres
+    query: SELECT pg_create_physical_replication_slot(%s)
+    positional_args:
+      - "{{ pg_replication_slot }}"
+  when:
+    - pg_create_replication_slot | bool
+    - pg_master_slots.rows | selectattr('slot_name', 'equalto', pg_replication_slot) | list | length == 0
+  become_user: "{{ pg_os_user }}"
