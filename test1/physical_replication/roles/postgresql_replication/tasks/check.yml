@@ -1,17 +1,35 @@
 ---
-# Этап 1. Предпроверки и контроль replication_role на master_node
+# Этап 1. Предпроверки, контроль replication_role, чтение секрета
 
-- name: Проверить обязательные переменные роли
+- name: Проверить параметры репликации
   ansible.builtin.assert:
     that:
       - pg_replication_user | length > 0
-      - pg_replication_password | length > 0
       - pg_synchronous_commit in ['on', 'off', 'local', 'remote_apply']
     fail_msg: >-
-      Требуется задать pg_replication_user и pg_replication_password
-      (должны совпадать с ролью replication_role из playbook new_roles) и
-      pg_synchronous_commit из множества on|off|local|remote_apply.
+      Требуется задать pg_replication_user (имя роли replication_role из
+      playbook new_roles) и pg_synchronous_commit из множества
+      on|off|local|remote_apply.
     quiet: true
+
+- name: Прочитать файл секрета с паролем роли репликации
+  ansible.builtin.slurp:
+    src: "{{ pg_secrets_file }}"
+  register: pg_secret_slurp
+
+- name: Декодировать пароль роли репликации
+  ansible.builtin.set_fact:
+    pg_replication_password: "{{ pg_secret_slurp.content | b64decode | trim }}"
+  no_log: true
+
+- name: Проверить, что пароль репликации получен
+  ansible.builtin.assert:
+    that: pg_replication_password | length > 0
+    fail_msg: >-
+      Файл секрета {{ pg_secrets_file }} на {{ inventory_hostname }} пуст или
+      не читается. Файл формируется playbook new_roles (replication_role).
+    quiet: true
+  no_log: true
 
 - name: Проверить готовность кластера на master
   community.postgresql.postgresql_ping:
@@ -39,9 +57,9 @@
 
 - name: Извлечь значения параметров master-кластера
   ansible.builtin.set_fact:
-    pg_wal_level: "{{ (pg_master_settings.rows | selectattr('name', 'equalto', 'wal_level') | list | first).setting }}"
-    pg_max_wal_senders: "{{ (pg_master_settings.rows | selectattr('name', 'equalto', 'max_wal_senders') | list | first).setting | int }}"
-    pg_data_dir_actual: "{{ (pg_master_settings.rows | selectattr('name', 'equalto', 'data_directory') | list | first).setting }}"
+    pg_wal_level: "{{ (pg_master_settings.query_result | selectattr('name', 'equalto', 'wal_level') | list | first).setting }}"
+    pg_max_wal_senders: "{{ (pg_master_settings.query_result | selectattr('name', 'equalto', 'max_wal_senders') | list | first).setting | int }}"
+    pg_data_dir_actual: "{{ (pg_master_settings.query_result | selectattr('name', 'equalto', 'data_directory') | list | first).setting }}"
 
 - name: Проверить wal_level на master
   ansible.builtin.assert:
@@ -63,7 +81,7 @@
     that: pg_data_dir_actual == pg_data_dir
     fail_msg: >-
       data_directory={{ pg_data_dir_actual }} не совпадает с
-      pg_data_dir={{ pg_data_dir }} — проверьте defaults роли.
+      pg_data_dir={{ pg_data_dir }} — проверьте значение Survey.
     quiet: true
 
 - name: Проверить наличие роли репликации на master
@@ -81,9 +99,9 @@
 - name: Проверить корректность роли репликации
   ansible.builtin.assert:
     that:
-      - pg_replication_role.rows | length == 1
-      - pg_replication_role.rows[0].rolcanlogin | bool
-      - pg_replication_role.rows[0].rolreplication | bool
+      - pg_replication_role.query_result | length == 1
+      - pg_replication_role.query_result[0].rolcanlogin | bool
+      - pg_replication_role.query_result[0].rolreplication | bool
     fail_msg: >-
       Роль {{ pg_replication_user }} на master отсутствует или не имеет
       атрибутов REPLICATION + LOGIN. Выполните playbook new_roles
