@@ -73,8 +73,7 @@
 - name: Проверить max_wal_senders на master
   ansible.builtin.assert:
     that: pg_max_wal_senders | int >= 1
-    fail_msg: max_wal_senders={{ pg_max_wal_senders }} — должно быть не меньше 1.
-    quiet: true
+
 
 - name: Сверить фактический каталог данных с ожидаемым
   ansible.builtin.assert:
