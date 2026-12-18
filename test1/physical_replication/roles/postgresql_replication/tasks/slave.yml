@@ -66,18 +66,6 @@
         group: "{{ pg_os_user }}"
         mode: "0700"
 
-- name: Определить IP-адрес master-узла
-  ansible.builtin.set_fact:
-    pg_master_ip: "{{ hostvars[master_node]['ansible_default_ipv4']['address'] | default('') }}"
-
-- name: Проверить доступность IP-адреса master
-  ansible.builtin.assert:
-    that: pg_master_ip | length > 0
-    fail_msg: >-
-      Не удалось получить IP-адрес узла {{ master_node }}.
-      Проверьте разрешение имени узла и gather_facts.
-    quiet: true
-
 - name: Обеспечить наличие .pgpass на slave
   ansible.builtin.copy:
     dest: "{{ pg_os_user_home }}/.pgpass"
@@ -91,7 +79,7 @@
 - name: Выполнить pg_basebackup с master на slave
   ansible.builtin.command: >-
     {{ pg_bin_dir }}/pg_basebackup
-    -h {{ pg_master_ip }}
+    -h {{ master_node }}
     -p {{ pg_port }}
     -U {{ pg_replication_user }}
     -D {{ pg_data_dir }}
