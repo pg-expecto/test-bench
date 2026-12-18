@@ -69,10 +69,8 @@
 - name: Обеспечить наличие .pgpass на slave
   ansible.builtin.copy:
     dest: "{{ pg_os_user_home }}/.pgpass"
-    content: "*:{{ pg_port }}:replication:{{ pg_replication_user }}:{{ pg_replication_password }}\n"
-    owner: "{{ pg_os_user }}"
-    group: "{{ pg_os_user }}"
-    mode: "0600"
+    content: >-
+      *:{{ pg_port }}:replication:{{ pg_replication_user }}:{{ hostvars[master_node].pg_replication_password }}
   no_log: true
 
 - name: Выполнить pg_basebackup с master на slave
@@ -91,6 +89,7 @@
   environment:
     PGPASSFILE: "{{ pg_os_user_home }}/.pgpass"
   become_user: "{{ pg_os_user }}"
+  no_log: true
 
 - name: Проверить наличие standby.signal после pg_basebackup
   ansible.builtin.stat:
