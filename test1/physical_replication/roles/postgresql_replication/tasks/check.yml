@@ -58,7 +58,7 @@
 - name: Извлечь значения параметров master-кластера
   ansible.builtin.set_fact:
     pg_wal_level: "{{ (pg_master_settings.query_result | selectattr('name', 'equalto', 'wal_level') | list | first).setting }}"
-    pg_max_wal_senders: "{{ (pg_master_settings.query_result | selectattr('name', 'equalto', 'max_wal_senders') | list | first).setting | int }}"
+    pg_max_wal_senders: "{{ (pg_master_settings.query_result | selectattr('name', 'equalto', 'max_wal_senders') | list | first).setting }}"
     pg_data_dir_actual: "{{ (pg_master_settings.query_result | selectattr('name', 'equalto', 'data_directory') | list | first).setting }}"
 
 - name: Проверить wal_level на master
@@ -73,7 +73,8 @@
 - name: Проверить max_wal_senders на master
   ansible.builtin.assert:
     that: pg_max_wal_senders | int >= 1
-
+    fail_msg: max_wal_senders={{ pg_max_wal_senders }} — должно быть не меньше 1.
+    quiet: true
 
 - name: Сверить фактический каталог данных с ожидаемым
   ansible.builtin.assert:
