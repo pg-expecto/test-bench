@@ -1,14 +1,14 @@
 ---
 # ============================================================
-# Источник ролей и атрибутов: Inventory NEW_ROLES (pg_user_roles,
-# приходит из pre_tasks playbook через AWX API).
-# Источник паролей: /etc/pg-roles-secrets/new_roles.pwd (0600, root)
-# на целевом хосте — не покидает таргет.
-# Эталон для сверки: /etc/pg-roles-secrets/new_roles.txt (0600, root).
+# Единственный источник ролей и атрибутов:
+#   /etc/pg-roles-secrets/new_roles.txt (0600, root) — список ролей
+#   /etc/pg-roles-secrets/new_roles.pwd (0600, root) — пароли LOGIN-ролей
+# Оба файла раскладываются оператором до запуска job'а.
+# AWX не получает ни паролей, ни списка ролей.
 # ============================================================
 
 # ---------- Шаг 0. Проверка файлов на таргете ----------
-- name: Проверить наличие эталонного списка ролей
+- name: Проверить наличие списка ролей
   ansible.builtin.stat:
     path: /etc/pg-roles-secrets/new_roles.txt
   register: roles_file_stat
@@ -31,16 +31,16 @@
       Ожидаются /etc/pg-roles-secrets/new_roles.txt и new_roles.pwd
       с правами 0600 и владельцем root. См. инструкцию оператора.
 
-# ---------- Шаг 1. Сверка эталона с Inventory ----------
-- name: Прочитать эталонный список ролей с таргета
+# ---------- Шаг 1. Разбор списка ролей ----------
+- name: Прочитать список ролей с таргета
   ansible.builtin.slurp:
     src: /etc/pg-roles-secrets/new_roles.txt
   become: true
   register: roles_raw
 
-- name: Разобрать эталонный список в словарь
+- name: Разобрать список ролей в словарь pg_user_roles
   ansible.builtin.set_fact:
-    pg_user_roles_file: >-
+    pg_user_roles: >-
       {%- set parsed = {} -%}
       {%- for line in (roles_raw.content | b64decode).splitlines() -%}
       {%-   set t = line | trim -%}
@@ -51,17 +51,17 @@
       {%- endfor -%}
       {{ parsed }}
 
-- name: Сверить эталон на таргете со списком из Inventory
+- name: Утвердить корректность списка ролей из файла
   ansible.builtin.assert:
     that:
-      - pg_user_roles_file == pg_user_roles
+      - pg_user_roles is mapping
+      - pg_user_roles | length > 0
     fail_msg: >-
-      Список ролей в /etc/pg-roles-secrets/new_roles.txt не совпадает
-      с pg_user_roles из Inventory {{ pg_roles_inventory_name }}.
-      Приведите оба источника к одному виду.
+      Файл /etc/pg-roles-secrets/new_roles.txt пуст или имеет
+      неверный формат. Ожидается "имя_роли = 'АТРИБУТЫ'".
 
 # ---------- Шаг 2. Создание/актуализация ролей ----------
-- name: Создать роли СУБД (атрибуты из Inventory)
+- name: Создать роли СУБД (атрибуты из файла на таргете)
   community.postgresql.postgresql_user:
     name: "{{ item.key }}"
     role_attr_flags: "{{ item.value }}"
