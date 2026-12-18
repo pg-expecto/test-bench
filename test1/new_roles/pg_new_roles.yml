@@ -1,0 +1,81 @@
+---
+- name: Создание ролей СУБД PostgreSQL на целевых серверах
+  hosts: psql-nodes
+  become: true
+  gather_facts: true
+
+  vars:
+    pg_roles_inventory_name: NEW_ROLES
+
+  pre_tasks:
+    - name: Проверить наличие awx_host / awx_token (Credential AWX API NEW_CONFIG)
+      ansible.builtin.assert:
+        that:
+          - awx_host | default('') | length > 0
+          - awx_token | default('') | length > 0
+        fail_msg: >-
+          Отсутствуют awx_host / awx_token. Проверьте привязку Credential
+          типа AWX API (NEW_CONFIG) к Job Template и её injectors.extra_vars.
+
+    - name: Найти Inventory {{ pg_roles_inventory_name }} через REST API AWX
+      ansible.builtin.uri:
+        url: "{{ awx_host }}/api/v2/inventories/?name={{ pg_roles_inventory_name }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ awx_token }}"
+        return_content: true
+        status_code: 200
+      register: inv_search
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Утвердить, что Inventory найден однозначно
+      ansible.builtin.assert:
+        that:
+          - inv_search.json.results | length == 1
+        fail_msg: >-
+          Inventory {{ pg_roles_inventory_name }} не найден или найден
+          более одного раза. Проверьте имя инвентаря в AWX.
+
+    - name: Определить идентификатор Inventory {{ pg_roles_inventory_name }}
+      ansible.builtin.set_fact:
+        pg_roles_inv_id: "{{ inv_search.json.results | map(attribute='id') | first }}"
+
+    - name: Прочитать переменные Inventory через REST API AWX
+      ansible.builtin.uri:
+        url: "{{ awx_host }}/api/v2/inventories/{{ pg_roles_inv_id }}/"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ awx_token }}"
+        return_content: true
+        status_code: 200
+      register: inv_data
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Распространить pg_user_roles на целевые хосты
+      ansible.builtin.set_fact:
+        pg_user_roles: "{{ (inv_data.json.variables | from_yaml).pg_user_roles }}"
+
+    - name: Утвердить корректность списка ролей из Inventory
+      ansible.builtin.assert:
+        that:
+          - pg_user_roles is mapping
+          - pg_user_roles | length > 0
+        fail_msg: >-
+          В Inventory {{ pg_roles_inventory_name }} ожидается словарь
+          pg_user_roles с атрибутами ролей (например, replication_role:
+          "LOGIN,REPLICATION").
+
+  roles:
+    - role: pg_new_roles
+
+  post_tasks:
+    - name: Итоги выполнения
+      ansible.builtin.debug:
+        msg: >-
+          Создано/изменено ролей: {{ new_roles_report_lines | default([]) | length }};
+          протокол: /tmp/new_roles.txt (0777, владелец postgres)
+      when: (new_roles_report_lines | default([])) | length > 0
