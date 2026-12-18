@@ -60,35 +60,49 @@
       Файл /etc/pg-roles-secrets/new_roles.txt пуст или имеет
       неверный формат. Ожидается "имя_роли = 'АТРИБУТЫ'".
 
-# ---------- Шаг 2. Создание/актуализация ролей ----------
-- name: Создать роли СУБД (атрибуты из файла на таргете)
+# ---------- Шаг 2. Разбор файла паролей ----------
+- name: Прочитать файл паролей с таргета
+  ansible.builtin.slurp:
+    src: /etc/pg-roles-secrets/new_roles.pwd
+  become: true
+  register: pwd_raw
+  no_log: true
+
+- name: Разобрать файл паролей в словарь pg_role_passwords
+  ansible.builtin.set_fact:
+    pg_role_passwords: >-
+      {%- set parsed = {} -%}
+      {%- for line in (pwd_raw.content | b64decode).splitlines() -%}
+      {%-   set t = line | trim -%}
+      {%-   if t | length > 0 and not t.startswith('#') -%}
+      {%-     set kv = t.split('=', 1) -%}
+      {%-     set _ = parsed.update({(kv[0] | trim): (kv[1] | trim).strip("'")}) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ parsed }}
+  no_log: true
+
+- name: Утвердить наличие паролей для всех LOGIN-ролей
+  ansible.builtin.assert:
+    that:
+      - item.key in pg_role_passwords
+    fail_msg: >-
+      Для LOGIN-роли {{ item.key }} нет записи в
+      /etc/pg-roles-secrets/new_roles.pwd.
+  loop: "{{ pg_user_roles | dict2items }}"
+  when: "'LOGIN' in item.value"
+
+# ---------- Шаг 3. Создание ролей и установка паролей ----------
+- name: Создать роли СУБД и установить пароли (атрибуты из файла на таргете)
   community.postgresql.postgresql_user:
     name: "{{ item.key }}"
-    role_attr_flags: "{{ item.value }}"
+    role_attr_flags: "{{ item.value if item.value | length > 0 else 'NOLOGIN' }}"
+    password: "{{ pg_role_passwords[item.key] if 'LOGIN' in item.value else omit }}"
   loop: "{{ pg_user_roles | dict2items }}"
   become: true
   become_user: postgres
-  register: roles_applied
-
-# ---------- Шаг 3. Пароли для LOGIN-ролей ----------
-- name: Установить пароли из файла на таргете (только LOGIN-роли)
-  become: true
-  ansible.builtin.shell: |
-    set -o pipefail
-    PW="$(sed -n "s/^{{ item.key }}[[:space:]]*=[[:space:]]*'\(.*\)'$/\1/p" /etc/pg-roles-secrets/new_roles.pwd)"
-    if [ -z "$PW" ]; then
-      echo "ERROR: нет записи для роли {{ item.key }} в new_roles.pwd" >&2
-      exit 1
-    fi
-    runuser -u postgres -- psql -X -At -v ON_ERROR_STOP=1 -v pw="$PW" \
-      -c "ALTER ROLE {{ item.key }} PASSWORD :'pw';"
-  args:
-    executable: /bin/bash
-  loop: "{{ pg_user_roles | dict2items }}"
-  when: "'LOGIN' in item.value"
-  register: pw_applied
-  changed_when: "'ALTER ROLE' in pw_applied.stdout"
   no_log: true
+  register: roles_applied
 
 # ---------- Шаг 4. Протокол созданных ролей ----------
 - name: Инициализировать список строк протокола
@@ -101,7 +115,8 @@
   vars:
     role_changed: "{{ (roles_applied.results | selectattr('item.key', 'equalto', item.key) | list | first).changed }}"
     report_line: >-
-      {{ item.key }} HAS BEEN CREATED WITH ATTRIBUTES "{{ item.value }}"
+      {{ item.key }} HAS BEEN CREATED WITH ATTRIBUTES
+      "{{ item.value if item.value | length > 0 else 'NOLOGIN' }}"
       PASSWORD "{{ 'SET' if 'LOGIN' in item.value else 'SKIPPED (NOLOGIN)' }}"
   loop: "{{ pg_user_roles | dict2items }}"
   when: role_changed | bool
