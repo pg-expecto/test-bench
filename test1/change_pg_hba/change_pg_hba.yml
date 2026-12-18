@@ -1,0 +1,15 @@
+---
+- name: Добавление правил подключения в pg_hba.conf на целевых серверах
+  hosts: psql_nodes
+  become: true
+  gather_facts: true
+
+  roles:
+    - role: pg_hba_change
+
+  post_tasks:
+    - name: Итоги выполнения
+      ansible.builtin.debug:
+        msg: >-
+          Добавлено правил: {{ pg_hba_lines_count | default(0) }};
+          pg_reload_conf: {{ pg_hba_reload_result | default('не выполнялась') }}
