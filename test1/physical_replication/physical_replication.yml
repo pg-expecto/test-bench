@@ -1,0 +1,66 @@
+---
+# Развёртывание физической потоковой репликации PostgreSQL: master -> slave
+# Репозиторий: pg-expecto/test-bench, каталог test1/physical_replication
+#
+# Входные параметры (Survey AWX):
+#   master_node        - имя master-узла из Inventory psql-nodes
+#   slave_node         - имя slave-узла из Inventory psql-nodes
+#   synchronous_commit - off (по умолчанию) | on | local | remote_apply
+#
+# Предварительные условия:
+#   - Кластеры PostgreSQL установлены ролью test_install на обоих узлах.
+#   - Роль репликации (REPLICATION + LOGIN) создана playbook new_roles
+#     (replication_role); наличие и корректность проверяются на master_node.
+
+- name: Physical streaming replication master -> slave
+  hosts: psql-nodes
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Проверить входные параметры Survey
+      ansible.builtin.assert:
+        that:
+          - master_node is defined
+          - slave_node is defined
+          - master_node | length > 0
+          - slave_node | length > 0
+          - master_node != slave_node
+        fail_msg: >-
+          Обязательные параметры Survey: master_node и slave_node (имена узлов
+          из Inventory psql-nodes), узлы должны различаться.
+        quiet: true
+
+    - name: Проверить наличие узлов в Inventory psql-nodes
+      ansible.builtin.assert:
+        that:
+          - master_node in ansible_play_hosts_all
+          - slave_node in ansible_play_hosts_all
+        fail_msg: >-
+          Узлы master_node={{ master_node }} и/или slave_node={{ slave_node }}
+          отсутствуют в Inventory psql-nodes.
+        quiet: true
+
+  tasks:
+    - name: Этап 1. Предпроверки и контроль replication_role на master
+      ansible.builtin.import_role:
+        name: postgresql_replication
+        tasks_from: check.yml
+      when: inventory_hostname == master_node
+
+    - name: Этап 2. Настройка master-узла
+      ansible.builtin.import_role:
+        name: postgresql_replication
+        tasks_from: master.yml
+      when: inventory_hostname == master_node
+
+    - name: Этап 3. Инициализация slave-узла
+      ansible.builtin.import_role:
+        name: postgresql_replication
+        tasks_from: slave.yml
+      when: inventory_hostname == slave_node
+
+    - name: Этап 4. Контроль корректного старта репликации
+      ansible.builtin.import_role:
+        name: postgresql_replication
+        tasks_from: verify.yml
