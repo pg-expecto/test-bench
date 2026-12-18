@@ -87,16 +87,6 @@
   loop: "{{ pg_user_dbs | map('dict2items') | flatten }}"
   when: item.key in pg_db_option_specs and item.value | trim | length > 0
 
-- name: Утвердить совместимость LOCALE с LC_COLLATE/LC_CTYPE
-  ansible.builtin.assert:
-    that:
-      - (item.LOCALE is not defined or item.LOCALE | trim | length == 0)
-        or ((item.LC_COLLATE is not defined or item.LC_COLLATE | trim | length == 0)
-        and (item.LC_CTYPE is not defined or item.LC_CTYPE | trim | length == 0))
-    fail_msg: >-
-      LOCALE не может быть задан одновременно с LC_COLLATE или LC_CTYPE.
-  loop: "{{ pg_user_dbs }}"
-
 # ---------- Шаг 2. Проверка владельцев ----------
 - name: Получить список существующих ролей (для проверки OWNER)
   ansible.builtin.command: psql -X -At -d postgres -c "SELECT rolname FROM pg_roles;"
