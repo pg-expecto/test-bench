@@ -1,0 +1,41 @@
+---
+# defaults/main.yml роли postgresql_replication
+# Пути и параметры соответствуют стенду из роли test_install:
+# PGDATA=/data/pg_data, WAL=/wal/pg_wal, логи=/log/pg_log
+
+# --- Пути кластера (должны совпадать с test_install) ---
+pg_data_dir: /data/pg_data                 # каталог данных кластера (PGDATA)
+pg_wal_dir: /wal/pg_wal                    # каталог WAL (симлинк из PGDATA)
+pg_log_dir: /log/pg_log                    # каталог журналов кластера
+pg_bin_dir: /usr/lib/postgresql/17/bin     # утилиты PostgreSQL (pg_ctl, pg_basebackup)
+pg_os_user: postgres                       # ОС-пользователь кластера
+pg_os_user_home: /var/lib/postgresql       # домашний каталог пользователя (.pgpass)
+pg_port: 5432                              # порт PostgreSQL
+
+# --- Пользователь репликации ---
+# Имя должно совпадать с ролью, создаваемой playbook new_roles
+# (replication_role): атрибуты REPLICATION + LOGIN.
+# Пароль задаётся через AWX (Extra Variables Job Template), НЕ коммитить в Git.
+pg_replication_user: replication_role
+pg_replication_password: ""
+
+# --- Репликация ---
+# synchronous_commit задаётся из Survey: on | off (по умолчанию) | local | remote_apply
+pg_synchronous_commit: "off"
+
+# Физический replication slot на master: удерживает WAL для slave.
+# Имя слота: только латиница в нижнем регистре, цифры и подчёркивания.
+pg_create_replication_slot: true
+pg_replication_slot: standby_slot
+
+# Метод аутентификации в pg_hba.conf для репликационного подключения
+pg_replication_auth_method: scram-sha-256
+
+# Полная переинициализация slave (удаление PGDATA + pg_basebackup заново).
+# false — если на slave обнаружен кластер без standby.signal, роль завершится
+# с диагностикой; true — разрешить остановку и переинициализацию slave.
+pg_reinit_slave: false
+
+# Ожидание появления slave в состоянии streaming на master
+pg_replication_wait_retries: 15   # число попыток
+pg_replication_wait_delay: 2      # секунд между попытками
