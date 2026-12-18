@@ -108,7 +108,7 @@
 # ---------- Шаг 3. Формирование SQL ----------
 - name: Сформировать SQL для создания баз данных
   ansible.builtin.set_fact:
-    pg_db_sql: "{{ pg_db_sql | default([]) + [item_sql] }}"
+    pg_db_sql: "{{ pg_db_sql | default([]) + [{'name': item['__name__'], 'sql': item_sql}] }}"
   vars:
     opts: >-
       {%- set fragments = [] -%}
