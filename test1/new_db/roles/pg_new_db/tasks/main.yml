@@ -7,6 +7,8 @@
 # допускает пустое значение — опция просто не включается в SQL.
 # Значения записываются БЕЗ кавычек — квотирование делает роль.
 # Строки, начинающиеся с '#' или '-', игнорируются.
+# Опции CREATE DATABASE разделяются ПРОБЕЛАМИ (не запятыми).
+# SQL передаётся в psql списком аргументов, чтобы сохранить кавычки.
 # ============================================================
 
 # ---------- Шаг 0. Проверка файла на таргете ----------
@@ -128,7 +130,7 @@
       {%-   endif -%}
       {%- endfor -%}
       {%- if fragments | length > 0 -%}
-      {{ 'WITH ' ~ (fragments | join(', ')) }}
+      {{ 'WITH ' ~ (fragments | join(' ')) }}
       {%- endif -%}
     item_sql: >-
       CREATE DATABASE "{{ (item['__name__'] | replace('"', '""')) }}"
@@ -145,7 +147,17 @@
 
 # ---------- Шаг 5. Создание баз ----------
 - name: Создать базы данных (параметры из файла на таргете)
-  ansible.builtin.command: psql -X -At -v ON_ERROR_STOP=1 -d postgres -c "{{ item.sql }}"
+  ansible.builtin.command:
+    cmd:
+      - psql
+      - -X
+      - -At
+      - -v
+      - ON_ERROR_STOP=1
+      - -d
+      - postgres
+      - -c
+      - "{{ item.sql }}"
   loop: "{{ pg_db_sql }}"
   when: item.name not in existing_dbs.stdout_lines
   become: true
