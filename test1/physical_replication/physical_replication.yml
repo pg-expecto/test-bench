@@ -24,7 +24,7 @@
 #     наличие и корректность проверяются на master_node.
 
 - name: Physical streaming replication master -> slave
-  hosts: psql_nodes
+  hosts: psql-nodes
   become: true
   gather_facts: true
 
@@ -62,6 +62,11 @@
         quiet: true
 
   tasks:
+    - name: Этап 0. Синхронизация записей /etc/hosts на узлах
+      ansible.builtin.import_role:
+        name: postgresql_replication
+        tasks_from: hosts.yml
+
     - name: Этап 1. Предпроверки, контроль replication_role и чтение секрета
       ansible.builtin.import_role:
         name: postgresql_replication
