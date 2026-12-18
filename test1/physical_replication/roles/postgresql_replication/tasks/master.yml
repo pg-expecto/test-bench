@@ -16,7 +16,7 @@
 - name: Применить synchronous_commit на master
   community.postgresql.postgresql_alter_system:
     login_db: postgres
-    name: synchronous_commit
+    param: synchronous_commit
     value: "{{ pg_synchronous_commit }}"
   register: pg_sync_commit
   become_user: "{{ pg_os_user }}"
