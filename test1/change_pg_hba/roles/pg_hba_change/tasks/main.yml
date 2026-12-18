@@ -1,0 +1,149 @@
+---
+# ============================================================
+# Единственный источник правил подключения:
+#   /etc/pg-hba_conf-secrets/new_pg_hba_conf.txt (0600, root)
+# Формат строк соответствует pg_hba.conf
+# (см. https://postgrespro.ru/docs/postgresql/17/auth-pg-hba-conf).
+# Строки, начинающиеся с '#' или '-', игнорируются.
+# Блок правил вставляется в конец файла между служебными
+# комментариями-маркерами (blockinfile): повторный запуск
+# обновляет блок идемпотентно, резервная копия .bak создаётся
+# только один раз — при первом прогоне.
+# ============================================================
+
+# ---------- Шаг 1. Определение пути к pg_hba.conf ----------
+- name: Определить расположение pg_hba.conf (SHOW hba_file)
+  ansible.builtin.command: psql -X -At -d postgres -c "SHOW hba_file;"
+  become: true
+  become_user: postgres
+  register: hba_path_out
+  changed_when: false
+
+- name: Утвердить, что путь получен
+  ansible.builtin.assert:
+    that:
+      - hba_path_out.stdout | trim | length > 0
+    fail_msg: >-
+      SHOW hba_file не вернул путь. Проверьте доступность кластера
+      от имени postgres.
+
+- name: Запомнить путь к pg_hba.conf
+  ansible.builtin.set_fact:
+    hba_path: "{{ hba_path_out.stdout | trim }}"
+
+# ---------- Шаг 2. Проверка файла правил на таргете ----------
+- name: Проверить наличие файла правил подключения
+  ansible.builtin.stat:
+    path: /etc/pg-hba_conf-secrets/new_pg_hba_conf.txt
+  register: hba_file_stat
+
+- name: Утвердить права и владельца файла правил
+  ansible.builtin.assert:
+    that:
+      - hba_file_stat.stat.exists
+      - hba_file_stat.stat.mode == '0600'
+      - hba_file_stat.stat.uid == 0
+    fail_msg: >-
+      Ожидается /etc/pg-hba_conf-secrets/new_pg_hba_conf.txt с правами
+      0600 и владельцем root. См. инструкцию оператора.
+
+# ---------- Шаг 3. Разбор и валидация правил ----------
+- name: Прочитать файл правил с таргета
+  ansible.builtin.slurp:
+    src: /etc/pg-hba_conf-secrets/new_pg_hba_conf.txt
+  become: true
+  register: hba_raw
+
+- name: Отобрать строки правил (без комментариев и пустых)
+  ansible.builtin.set_fact:
+    pg_hba_new_lines: >-
+      {%- set ns = namespace(lines=[]) -%}
+      {%- for line in (hba_raw.content | b64decode).splitlines() -%}
+      {%-   set t = line | trim -%}
+      {%-   if t | length > 0 and not t.startswith('#') and not t.startswith('-') -%}
+      {%-     set _ = ns.lines.append(t) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ ns.lines }}
+
+- name: Запомнить количество правил
+  ansible.builtin.set_fact:
+    pg_hba_lines_count: "{{ pg_hba_new_lines | length }}"
+
+- name: Утвердить, что файл содержит хотя бы одно правило
+  ansible.builtin.assert:
+    that:
+      - pg_hba_new_lines | length > 0
+    fail_msg: >-
+      Файл /etc/pg-hba_conf-secrets/new_pg_hba_conf.txt не содержит
+      ни одного правила подключения.
+
+- name: Утвердить структуру каждого правила
+  ansible.builtin.assert:
+    that:
+      - item.split() | first in pg_hba_allowed_types
+      - (item.split() | first == 'local' and item.split() | length == 4)
+        or (item.split() | first != 'local' and item.split() | length == 5)
+      - item.split() | last in pg_hba_allowed_methods
+    fail_msg: >-
+      Строка не соответствует формату pg_hba.conf: "{{ item }}". Ожидается
+      5 полей для host/hostssl/hostnossl (тип, база, пользователь, адрес,
+      метод) и 4 поля для local (тип, база, пользователь, метод);
+      тип — из перечня pg_hba_allowed_types, метод — из
+      pg_hba_allowed_methods (defaults/main.yml).
+  loop: "{{ pg_hba_new_lines }}"
+
+# ---------- Шаг 4. Резервная копия (однократно) ----------
+- name: Проверить наличие резервной копии pg_hba.conf.bak
+  ansible.builtin.stat:
+    path: "{{ hba_path }}.bak"
+  register: hba_bak_stat
+
+- name: Создать резервную копию (только если её ещё нет)
+  ansible.builtin.copy:
+    src: "{{ hba_path }}"
+    dest: "{{ hba_path }}.bak"
+    remote_src: true
+  become: true
+  when: not hba_bak_stat.stat.exists
+
+# ---------- Шаг 5. Вставка управляемого блока ----------
+- name: Добавить правила подключения в pg_hba.conf (блок с маркером)
+  ansible.builtin.blockinfile:
+    path: "{{ hba_path }}"
+    marker: "# {mark} MANAGED BY change_pg_hba (AWX)"
+    block: "{{ pg_hba_new_lines | join('\n') }}"
+  become: true
+  register: hba_block_result
+
+# ---------- Шаг 6. Применение изменений ----------
+- name: Применить изменения (pg_reload_conf)
+  ansible.builtin.command: psql -X -At -d postgres -c "SELECT pg_reload_conf();"
+  become: true
+  become_user: postgres
+  register: reload_out
+  changed_when: false
+
+- name: Утвердить успешную перезагрузку конфигурации
+  ansible.builtin.assert:
+    that:
+      - reload_out.stdout | trim == 't'
+    fail_msg: >-
+      pg_reload_conf вернула не 't' — конфигурация не принята,
+      проверьте лог PostgreSQL-сервера.
+
+- name: Запомнить результат перезагрузки
+  ansible.builtin.set_fact:
+    pg_hba_reload_result: "{{ reload_out.stdout | trim }}"
+
+# ---------- Шаг 7. Протокол в Output ----------
+- name: Извлечь управляемый блок из pg_hba.conf для протокола
+  ansible.builtin.command: >-
+    sed -n '/# BEGIN MANAGED BY change_pg_hba (AWX)/,/# END MANAGED BY change_pg_hba (AWX)/p' "{{ hba_path }}"
+  become: true
+  register: managed_block_out
+  changed_when: false
+
+- name: Показать управляемый блок в Output джобы
+  ansible.builtin.debug:
+    var: managed_block_out.stdout_lines
