@@ -1,6 +1,6 @@
 ---
 - name: Создание ролей СУБД PostgreSQL на целевых серверах
-  hosts: psql-nodes
+  hosts: psql_nodes
   become: true
   gather_facts: true
 
