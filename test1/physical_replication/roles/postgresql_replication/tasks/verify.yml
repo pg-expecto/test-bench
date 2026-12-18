@@ -9,7 +9,7 @@
       FROM pg_stat_replication
   register: pg_stat_repl
   until: >-
-    pg_stat_repl.rows | selectattr('state', 'defined')
+    pg_stat_repl.query_result | selectattr('state', 'defined')
     | selectattr('state', 'equalto', 'streaming') | list | length > 0
   retries: "{{ pg_replication_wait_retries }}"
   delay: "{{ pg_replication_wait_delay }}"
@@ -19,14 +19,14 @@
 - name: Утверждение — slave в состоянии streaming
   ansible.builtin.assert:
     that: >-
-      pg_stat_repl.rows | selectattr('state', 'defined')
+      pg_stat_repl.query_result | selectattr('state', 'defined')
       | selectattr('state', 'equalto', 'streaming') | list | length > 0
     fail_msg: >-
       Репликация не установлена: pg_stat_replication пуста или slave не в
       состоянии streaming. Проверьте лог slave
       ({{ pg_log_dir }}/pg_ctl_start.log) и pg_hba.conf на master.
     success_msg: >-
-      Репликация установлена: {{ pg_stat_repl.rows }}
+      Репликация установлена: {{ pg_stat_repl.query_result }}
     quiet: true
   when: inventory_hostname == master_node
 
@@ -42,10 +42,10 @@
 
 - name: Утверждение — slave находится в recovery
   ansible.builtin.assert:
-    that: pg_slave_recovery.rows[0].in_recovery | bool
+    that: pg_slave_recovery.query_result[0].in_recovery | bool
     fail_msg: Кластер на {{ inventory_hostname }} не находится в режиме standby.
     success_msg: >-
-      Slave в режиме standby, replay_lsn={{ pg_slave_recovery.rows[0].replay_lsn }}
+      Slave в режиме standby, replay_lsn={{ pg_slave_recovery.query_result[0].replay_lsn }}
     quiet: true
   when: inventory_hostname == slave_node
 
@@ -59,9 +59,9 @@
 
 - name: Утверждение — synchronous_commit соответствует Survey
   ansible.builtin.assert:
-    that: pg_sync_actual.rows[0].setting == pg_synchronous_commit
+    that: pg_sync_actual.query_result[0].setting == pg_synchronous_commit
     fail_msg: >-
-      synchronous_commit={{ pg_sync_actual.rows[0].setting }} не совпадает
+      synchronous_commit={{ pg_sync_actual.query_result[0].setting }} не совпадает
       со значением Survey {{ pg_synchronous_commit }}.
     quiet: true
   when: inventory_hostname == master_node
