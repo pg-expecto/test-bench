@@ -1,0 +1,189 @@
+---
+# ============================================================
+# Единственный источник описания баз данных:
+#   /etc/pg-db-secrets/new_db.txt (0600, root)
+# Формат полей соответствует CREATE DATABASE
+# (см. документацию PostgreSQL). Любое поле, кроме DB_NAME_*,
+# допускает пустое значение — опция просто не включается в SQL.
+# Значения записываются БЕЗ кавычек — квотирование делает роль.
+# Строки, начинающиеся с '#' или '-', игнорируются.
+# ============================================================
+
+# ---------- Шаг 0. Проверка файла на таргете ----------
+- name: Проверить наличие файла описания баз
+  ansible.builtin.stat:
+    path: /etc/pg-db-secrets/new_db.txt
+  register: db_file_stat
+
+- name: Утвердить права и владельца файла
+  ansible.builtin.assert:
+    that:
+      - db_file_stat.stat.exists
+      - db_file_stat.stat.mode == '0600'
+      - db_file_stat.stat.uid == 0
+    fail_msg: >-
+      Ожидается /etc/pg-db-secrets/new_db.txt с правами 0600 и
+      владельцем root. См. инструкцию оператора.
+
+# ---------- Шаг 1. Разбор файла ----------
+- name: Прочитать файл описания баз с таргета
+  ansible.builtin.slurp:
+    src: /etc/pg-db-secrets/new_db.txt
+  become: true
+  register: dbs_raw
+
+- name: Разобрать файл в список pg_user_dbs
+  ansible.builtin.set_fact:
+    pg_user_dbs: >-
+      {%- set ns = namespace(cur={}, dbs=[]) -%}
+      {%- for line in (dbs_raw.content | b64decode).splitlines() -%}
+      {%-   set t = line | trim -%}
+      {%-   if t | length > 0 and not t.startswith('#') and not t.startswith('-') -%}
+      {%-     if t.startswith('DB_NAME_') -%}
+      {%-       if ns.cur | length > 0 -%}
+      {%-         set _ = ns.dbs.append(ns.cur) -%}
+      {%-       endif -%}
+      {%-       set ns.cur = {} -%}
+      {%-       set kv = t.split('=', 1) -%}
+      {%-       set _ = ns.cur.update({'__name__': kv[1] | trim}) -%}
+      {%-     else -%}
+      {%-       set kv = t.split('=', 1) -%}
+      {%-       set _ = ns.cur.update({(kv[0] | trim): kv[1] | trim}) -%}
+      {%-     endif -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {%- if ns.cur | length > 0 -%}
+      {%-   set _ = ns.dbs.append(ns.cur) -%}
+      {%- endif -%}
+      {{ ns.dbs }}
+
+- name: Утвердить корректность списка баз из файла
+  ansible.builtin.assert:
+    that:
+      - pg_user_dbs | length > 0
+      - pg_user_dbs | length == (pg_user_dbs | map(attribute='__name__') | unique | list | length)
+    fail_msg: >-
+      Файл /etc/pg-db-secrets/new_db.txt пуст, не содержит записей
+      DB_NAME_* или содержит дубликаты имён баз.
+
+- name: Утвердить известность всех ключей файла
+  ansible.builtin.assert:
+    that:
+      - item.key == '__name__' or item.key in pg_db_option_specs
+    fail_msg: >-
+      Неизвестная опция "{{ item.key }}". Допустимые опции см. в
+      roles/pg_new_db/defaults/main.yml (pg_db_option_specs).
+  loop: "{{ pg_user_dbs | map('dict2items') | flatten }}"
+
+- name: Утвердить типы непустых значений опций
+  ansible.builtin.assert:
+    that:
+      - (pg_db_option_specs[item.key] == 'boolean' and item.value | lower in ['true', 'false'])
+        or (pg_db_option_specs[item.key] == 'integer' and item.value is match('^[0-9]+$'))
+        or (pg_db_option_specs[item.key] in ['identifier', 'literal'])
+    fail_msg: >-
+      Некорректное значение "{{ item.key }} = {{ item.value }}":
+      для boolean ожидается true/false, для integer — целое число.
+  loop: "{{ pg_user_dbs | map('dict2items') | flatten }}"
+  when: item.key in pg_db_option_specs and item.value | trim | length > 0
+
+- name: Утвердить совместимость LOCALE с LC_COLLATE/LC_CTYPE
+  ansible.builtin.assert:
+    that:
+      - (item.LOCALE is not defined or item.LOCALE | trim | length == 0)
+        or ((item.LC_COLLATE is not defined or item.LC_COLLATE | trim | length == 0)
+        and (item.LC_CTYPE is not defined or item.LC_CTYPE | trim | length == 0))
+    fail_msg: >-
+      LOCALE не может быть задан одновременно с LC_COLLATE или LC_CTYPE.
+  loop: "{{ pg_user_dbs }}"
+
+# ---------- Шаг 2. Проверка владельцев ----------
+- name: Получить список существующих ролей (для проверки OWNER)
+  ansible.builtin.command: psql -X -At -d postgres -c "SELECT rolname FROM pg_roles;"
+  become: true
+  become_user: postgres
+  register: pg_roles_list
+  changed_when: false
+
+- name: Утвердить существование владельцев баз
+  ansible.builtin.assert:
+    that:
+      - item.value in pg_roles_list.stdout_lines
+    fail_msg: >-
+      Роль-владелец "{{ item.value }}" не существует в кластере.
+      Создайте её до запуска (например, ролью pg_new_roles).
+  loop: "{{ pg_user_dbs | map('dict2items') | flatten }}"
+  when: item.key == 'OWNER' and item.value | trim | length > 0
+
+# ---------- Шаг 3. Формирование SQL ----------
+- name: Сформировать SQL для создания баз данных
+  ansible.builtin.set_fact:
+    pg_db_sql: "{{ pg_db_sql | default([]) + [item_sql] }}"
+  vars:
+    opts: >-
+      {%- set fragments = [] -%}
+      {%- for key in pg_db_options_order -%}
+      {%-   set val = (item.get(key, '') | string) | trim -%}
+      {%-   if val | length > 0 -%}
+      {%-     set spec = pg_db_option_specs[key] -%}
+      {%-     if spec == 'identifier' -%}
+      {%-       set _ = fragments.append(key ~ ' = "' ~ (val | replace('"', '""')) ~ '"') -%}
+      {%-     elif spec == 'literal' -%}
+      {%-       set _ = fragments.append(key ~ " = '" ~ (val | replace("'", "''")) ~ "'") -%}
+      {%-     elif spec == 'boolean' -%}
+      {%-       set _ = fragments.append(key ~ ' = ' ~ (val | lower)) -%}
+      {%-     elif spec == 'integer' -%}
+      {%-       set _ = fragments.append(key ~ ' = ' ~ val) -%}
+      {%-     endif -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {%- if fragments | length > 0 -%}
+      {{ 'WITH ' ~ (fragments | join(', ')) }}
+      {%- endif -%}
+    item_sql: >-
+      CREATE DATABASE "{{ (item['__name__'] | replace('"', '""')) }}"
+      {{- ' ' ~ opts if opts | trim | length > 0 else '' }};
+  loop: "{{ pg_user_dbs }}"
+
+# ---------- Шаг 4. Список существующих баз (идемпотентность) ----------
+- name: Получить список существующих баз данных
+  ansible.builtin.command: psql -X -At -d postgres -c "SELECT datname FROM pg_database;"
+  become: true
+  become_user: postgres
+  register: existing_dbs
+  changed_when: false
+
+# ---------- Шаг 5. Создание баз ----------
+- name: Создать базы данных (параметры из файла на таргете)
+  ansible.builtin.command: psql -X -At -v ON_ERROR_STOP=1 -d postgres -c "{{ item.sql }}"
+  loop: "{{ pg_db_sql }}"
+  when: item.name not in existing_dbs.stdout_lines
+  become: true
+  become_user: postgres
+  register: dbs_created
+  changed_when: dbs_created.rc == 0
+
+- name: Подсчитать фактически созданные базы
+  ansible.builtin.set_fact:
+    pg_dbs_created_count: "{{ dbs_created.results | selectattr('changed') | list | length }}"
+
+# ---------- Шаг 6. Вывод \l в Output и в файл ----------
+- name: Получить вывод \l
+  ansible.builtin.command: psql -X -c '\l'
+  become: true
+  become_user: postgres
+  register: l_output
+  changed_when: false
+
+- name: Показать вывод \l в Output джобы
+  ansible.builtin.debug:
+    var: l_output.stdout
+
+- name: Записать вывод \l в /tmp/new_db.txt (0777)
+  ansible.builtin.copy:
+    content: "{{ l_output.stdout }}\n"
+    dest: /tmp/new_db.txt
+    owner: postgres
+    group: postgres
+    mode: '0777'
+  become: true
