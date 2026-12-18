@@ -2,18 +2,29 @@
 # Развёртывание физической потоковой репликации PostgreSQL: master -> slave
 # Репозиторий: pg-expecto/test-bench, каталог test1/physical_replication
 #
-# Входные параметры (Survey AWX):
+# Входные параметры Survey (AWX):
 #   master_node        - имя master-узла из Inventory psql-nodes
 #   slave_node         - имя slave-узла из Inventory psql-nodes
 #   synchronous_commit - off (по умолчанию) | on | local | remote_apply
+#   pg_data_dir        - каталог данных кластера (PGDATA), по умолчанию /data/pg_data
+#   pg_wal_dir         - каталог WAL (симлинк из PGDATA), по умолчанию /wal/pg_wal
+#   pg_log_dir         - каталог журналов кластера, по умолчанию /log/pg_log
+#   pg_bin_dir         - утилиты PostgreSQL, по умолчанию /usr/lib/postgresql/17/bin
+#   pg_os_user         - ОС-пользователь кластера, по умолчанию postgres
+#   pg_os_user_home    - домашний каталог пользователя (.pgpass), по умолчанию /var/lib/postgresql
+#   pg_port            - порт PostgreSQL, по умолчанию 5432
+#
+# Пароль роли репликации НЕ задаётся через Survey: роль читает его из
+# файла секрета /etc/pg-roles-secrets/new_roles.pwd на master_node
+# (формируется playbook new_roles, роль replication_role).
 #
 # Предварительные условия:
 #   - Кластеры PostgreSQL установлены ролью test_install на обоих узлах.
-#   - Роль репликации (REPLICATION + LOGIN) создана playbook new_roles
-#     (replication_role); наличие и корректность проверяются на master_node.
+#   - Роль репликации (REPLICATION + LOGIN) создана playbook new_roles;
+#     наличие и корректность проверяются на master_node.
 
 - name: Physical streaming replication master -> slave
-  hosts: psql_nodes
+  hosts: psql-nodes
   become: true
   gather_facts: true
 
@@ -21,14 +32,23 @@
     - name: Проверить входные параметры Survey
       ansible.builtin.assert:
         that:
-          - master_node is defined
-          - slave_node is defined
-          - master_node | length > 0
-          - slave_node | length > 0
+          - master_node is defined and master_node | length > 0
+          - slave_node is defined and slave_node | length > 0
           - master_node != slave_node
+          - synchronous_commit is defined
+            and synchronous_commit in ['on', 'off', 'local', 'remote_apply']
+          - pg_data_dir is defined and pg_data_dir | length > 0
+          - pg_wal_dir is defined and pg_wal_dir | length > 0
+          - pg_log_dir is defined and pg_log_dir | length > 0
+          - pg_bin_dir is defined and pg_bin_dir | length > 0
+          - pg_os_user is defined and pg_os_user | length > 0
+          - pg_os_user_home is defined and pg_os_user_home | length > 0
+          - pg_port is defined and pg_port | int > 0
         fail_msg: >-
-          Обязательные параметры Survey: master_node и slave_node (имена узлов
-          из Inventory psql-nodes), узлы должны различаться.
+          Обязательные параметры Survey: master_node, slave_node (имена узлов
+          из Inventory psql-nodes, узлы различаются), synchronous_commit
+          (on|off|local|remote_apply), pg_data_dir, pg_wal_dir, pg_log_dir,
+          pg_bin_dir, pg_os_user, pg_os_user_home, pg_port.
         quiet: true
 
     - name: Проверить наличие узлов в Inventory psql-nodes
@@ -42,7 +62,7 @@
         quiet: true
 
   tasks:
-    - name: Этап 1. Предпроверки и контроль replication_role на master
+    - name: Этап 1. Предпроверки, контроль replication_role и чтение секрета
       ansible.builtin.import_role:
         name: postgresql_replication
         tasks_from: check.yml
