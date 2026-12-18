@@ -12,6 +12,12 @@ pg_os_user: postgres                       # ОС-пользователь кл�
 pg_os_user_home: /var/lib/postgresql       # домашний каталог пользователя (.pgpass)
 pg_port: 5432                              # порт PostgreSQL
 
+# --- Резолв узлов ---
+# Поддержание блока записей в /etc/hosts на каждом узле (IP из фактов
+# gather_facts). Используйте false, если в стенде работает DNS с резолвом
+# коротких имён и /etc/hosts менять не нужно.
+pg_manage_etc_hosts: true
+
 # --- Пользователь репликации ---
 # Имя должно совпадать с ролью, создаваемой playbook new_roles
 # (replication_role): атрибуты REPLICATION + LOGIN.
