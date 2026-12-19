@@ -66,3 +66,16 @@ pg_conf_params_to_comment:
 pg_extensions: []
 pg_checksum_opt: "--no-data-checksums"
 pg_initdb_opts_effective: ""
+
+# Конфигурационные файлы каталога данных: копируются в бэкап (backup.yml)
+# и обрабатываются в новом кластере (upgrade.yml): репликационные и
+# восстановительные параметры комментируются перед pg_upgrade.
+# Имена файлов без путей — пути собираются задачами фаз.
+pg_data_conf_files:
+  - postgresql.conf
+  - pg_hba.conf
+  - pg_ident.conf
+  - postgresql.auto.conf
+  - pg_ctl.conf
+  - start.conf
+
