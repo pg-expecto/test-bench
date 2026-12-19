@@ -172,6 +172,7 @@
         -b {{ pg_old_bindir }} -B {{ pg_new_bindir }}
         -d {{ pg_data }}_{{ pg_old_version }} -D {{ pg_data }}
         -p {{ pg_port }} -P {{ pg_port }}
+        -s /var/run/postgresql
       args:
         chdir: "{{ pg_backup }}/{{ WORKDIR }}"
       register: pg_upgrade_check
@@ -182,7 +183,8 @@
         that: pg_upgrade_check.rc == 0
         fail_msg: >-
           pg_upgrade --check вернул rc={{ pg_upgrade_check.rc }} —
-          подробности в {{ pg_backup }}/{{ WORKDIR }}/pg_upgrade_check.log и выводе джобы.
+          подробности в выводе джобы и в {{ pg_data }}/pg_upgrade_output.d/
+          (при сбое копия сохраняется в {{ pg_backup }}/{{ WORKDIR }}/pg_upgrade_diagnostics_*).
 
     # --------------------------------------------------------------------------
     # 5. Секция 16a — доустановка сторонних расширений новой версии
@@ -231,6 +233,7 @@
         -d {{ pg_data }}_{{ pg_old_version }} -D {{ pg_data }}
         -p {{ pg_port }} -P {{ pg_port }}
         --jobs {{ pg_parallel_jobs }}
+        -s /var/run/postgresql
       args:
         chdir: "{{ pg_backup }}/{{ WORKDIR }}"
       async: "{{ pg_upgrade_timeout }}"
@@ -327,6 +330,13 @@
             exit 1
           fi
 
+          # 2a. Сохранить диагностические логи pg_upgrade до удаления нового каталога
+          if [ -d "$DATA/pg_upgrade_output.d" ]; then
+            cp -r "$DATA/pg_upgrade_output.d" \
+              "{{ pg_backup }}/{{ WORKDIR }}/pg_upgrade_diagnostics_$TS" || true
+            echo "diagnostics saved: pg_upgrade_diagnostics_$TS" >> "{{ pg_backup }}/{{ WORKDIR }}/rollback.log"
+          fi          
+
           # 3. Убрать недостроенный новый кластер и вернуть старый каталог на место
           if [ "$CUR_OLD" != "$DATA" ]; then
             if [ -e "$DATA" ]; then
@@ -386,5 +396,5 @@
         msg: >-
           Критический участок завершился ошибкой, откат выполнен успешно:
           стенд работает на версии {{ pg_old_version }}.
-          Лог сбоя — {{ pg_backup }}/{{ WORKDIR }}/pg_upgrade_internal.log,
+          Логи сбоя — в pg_upgrade_diagnostics_* в {{ pg_backup }}/{{ WORKDIR }},
           лог отката — {{ pg_backup }}/{{ WORKDIR }}/rollback.log.
