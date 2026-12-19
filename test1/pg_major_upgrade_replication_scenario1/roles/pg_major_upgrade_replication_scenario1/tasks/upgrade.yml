@@ -168,7 +168,7 @@
         set -uo pipefail
         find {{ pg_data }}_{{ pg_old_version }} -type f \( -name '*.conf' -o -name '*.conf.*' \) -print0 |
           xargs -0 -r sed -ri \
-            's|^([[:space:]]*(data_directory|hba_file|ident_file|external_pid_file)[[:space:]]*=.*)$|# \1|'
+            's@^([[:space:]]*(data_directory|hba_file|ident_file|external_pid_file)[[:space:]]*=.*)$@# \1@'
       register: pg_old_path_params_commented
       changed_when: true
           
