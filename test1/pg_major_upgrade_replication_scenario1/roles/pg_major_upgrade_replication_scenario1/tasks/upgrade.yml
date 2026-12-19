@@ -209,7 +209,7 @@
           [ -e "$so" ] || continue
           name="$(basename "$so")"
           if [ ! -e "$NEW_LIB/$name" ]; then
-            pkg="postgresql-{{ pg_new_version }}-${name%.so}"
+            pkg="postgresql-{{ pg_new_version }}-$(echo "${name%.so}" | tr '_' '-')"
             echo "missing: $name -> $pkg" | tee -a "$LOG"
             if apt-get install -y "$pkg" >>"$LOG" 2>&1; then
               echo "installed: $pkg" | tee -a "$LOG"
