@@ -177,7 +177,7 @@
       loop: "{{ pg_ext_databases.stdout_lines }}"
       loop_control:
         label: "db={{ item }}"
-      changed_when: pg_ext_update_run.stdout is search('updated: ')
+      changed_when: "pg_ext_update_run.stdout is search('updated: ')"
 
     # --------------------------------------------------------------------------
     # 5. Верификация: фактические версии совпадают с доступными
