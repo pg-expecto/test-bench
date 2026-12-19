@@ -1,169 +1,136 @@
 ---
 # ============================================================================
-# Фаза: systemd — юнит systemd для новой версии (оба узла)
+# Фаза: systemd — регистрация юнита новой версии PostgreSQL (оба узла)
 #
-# Предусловие: кластер остановлен (фаза stop_cluster.yml), пакеты новой
-# версии установлены (фаза install_new.yml).
+# Предусловие: пакеты новой версии установлены (install_new.yml).
 # Результат фазы:
-#   - юнит postgresql-{{ pg_new_version }}.service создан на узле и указывает
-#     на каталоги новой раскладки (pg_data, pg_log, бинарники новой версии);
-#   - конфигурация systemd перечитана;
-#   - юнит enabled, но НЕ запущен — старт выполняют фазы start_verify.yml
-#     и standby_rebuild.yml;
-#   - юниты и автокластеры старой версии не активированы на автозапуск.
+#   - юнит postgresql-{{ pg_new_version }}.service зарегистрирован на узле;
+#   - юнит ОТКЛЮЧЁН от автозапуска (enabled = false);
+#   - юнит старой версии (если есть) также не в автозапуске;
+#   - кластер по-прежнему остановлен.
 #
-# Управление кластером на стенде — через pg_ctl (раскладка test_install),
-# поэтому юнит строится вокруг pg_ctl start/stop, а не вокруг pg_ctlcluster.
+# Почему автозапуск отключён: запуск кластера в сценарии выполняется
+# вручную (pg_ctl в start_verify.yml и standby_rebuild.yml) — это часть
+# управляемой последовательности фаз. Юнит служит удобной точкой остановки
+# и старта после апгрейда (systemctl start/stop), но не должен поднимать
+# кластер при перезагрузке узла в обход логики роли.
+#
+# ВАЖНО: юнит не запускается и не рестартует этой фазой — критический
+# участок ещё не начат, кластер должен оставаться остановленным.
 # ============================================================================
-- name: Контроль: кластер по-прежнему остановлен перед работой с systemd
+- name: Контроль — кластер по-прежнему остановлен перед работой с systemd
   command: "{{ pg_old_bindir }}/pg_isready -p {{ pg_port }}"
-  register: pg_systemd_isready_guard
+  register: pg_isready_systemd_guard
   changed_when: false
-  failed_when: pg_systemd_isready_guard.rc == 0
+  failed_when: pg_isready_systemd_guard.rc == 0
 
-- name: Бинарники новой версии доступны (предусловие фазы)
-  stat:
-    path: "{{ pg_new_bindir }}/pg_ctl"
-  register: pg_systemd_new_ctl
-
-- name: pg_ctl новой версии на месте
-  assert:
-    that: pg_systemd_new_ctl.stat.exists
-    fail_msg: >-
-      {{ pg_new_bindir }}/pg_ctl не найден на {{ inventory_hostname }} —
-      фаза install_new.yml завершилась некорректно.
+- name: Каталог для логов кластера существует
+  file:
+    path: "{{ pg_log }}"
+    state: directory
+    owner: "{{ pg_os_user }}"
+    group: "{{ pg_os_user }}"
+    mode: "0750"
 
 # ----------------------------------------------------------------------------
-# 1. Юнит новой версии: pg_ctl start/stop/restart вокруг каталога данных
+# Юнит новой версии: копия эталонного юнита, приведённая к путям
+# {{ pg_new_bindir }} и {{ pg_data }}. Содержимое формируется inline —
+# роль не зависит от шаблонов вне репозитория.
 # ----------------------------------------------------------------------------
-- name: Юнит systemd для кластера новой версии
+- name: Юнит новой версии PostgreSQL установлен
   copy:
     dest: "/etc/systemd/system/postgresql-{{ pg_new_version }}.service"
     owner: root
     group: root
     mode: "0644"
     content: |
-      # Managed by Ansible role pg_major_upgrade_replication_scenario1
-      # Do not edit manually — changes will be overwritten on next run.
       [Unit]
-      Description=PostgreSQL cluster {{ pg_new_version }} (pg_ctl-managed, PGDATA={{ pg_data }})
-      Documentation=https://www.postgresql.org/docs/{{ pg_new_version }}/app-pgctl.html
+      Description=PostgreSQL {{ pg_new_version }} cluster (stand bench)
+      Documentation=man:postgres(1)
       After=network.target
-      ConditionPathExists={{ pg_data }}/PG_VERSION
 
       [Service]
       Type=forking
       User={{ pg_os_user }}
       Group={{ pg_os_user }}
       Environment=PGDATA={{ pg_data }}
-      ExecStart={{ pg_new_bindir }}/pg_ctl start -D {{ pg_data }} -l {{ pg_log }}/pg_new_version.log -w -t {{ pg_start_stop_timeout }}
-      ExecStop={{ pg_new_bindir }}/pg_ctl stop -D {{ pg_data }} -m fast -t {{ pg_start_stop_timeout }} -w
+      Environment=PGLOG={{ pg_log }}
+      ExecStart={{ pg_new_bindir }}/pg_ctl start -D {{ pg_data }} -l {{ pg_log }}/pg_cluster.log -w -t {{ pg_start_stop_timeout }}
+      ExecStop={{ pg_new_bindir }}/pg_ctl stop -D {{ pg_data }} -m fast -w -t {{ pg_start_stop_timeout }}
       ExecReload={{ pg_new_bindir }}/pg_ctl reload -D {{ pg_data }}
-      Restart=on-failure
-      RestartSec=10
       TimeoutStartSec={{ pg_start_stop_timeout }}
       TimeoutStopSec={{ pg_start_stop_timeout }}
+      KillMode=mixed
+      Restart=no
 
       [Install]
       WantedBy=multi-user.target
-  register: pg_unit_written
+  register: pg_systemd_unit_written
 
-- name: Юнит новой версии создан или обновлён
+- name: Юнит новой версии в автозапуске отсутствует
+  systemd:
+    name: "postgresql-{{ pg_new_version }}"
+    enabled: false
+  register: pg_systemd_unit_disabled
+
+- name: Юнит новой версии отключён штатно
   assert:
-    that: pg_unit_written is succeeded
+    that:
+      - pg_systemd_unit_written is succeeded
+      - pg_systemd_unit_disabled is succeeded
     fail_msg: >-
-      Не удалось записать юнит postgresql-{{ pg_new_version }}.service
-      на {{ inventory_hostname }} — проверьте права записи в /etc/systemd/system.
+      Не удалось зарегистрировать или отключить юнит
+      postgresql-{{ pg_new_version }} на {{ inventory_hostname }} —
+      проверьте вывод задач в логе джобы AWX.
 
 # ----------------------------------------------------------------------------
-# 2. Старые юниты: снятие с автозапуска (при наличии)
+# Юнит старой версии (если существует): гарантируем отсутствие автозапуска.
+# Сам файл юнита удаляется только фазой cleanup (по тегу) — здесь лишь
+# защита от того, что старый кластер поднимется при перезагрузке узла.
 # ----------------------------------------------------------------------------
-- name: Проверка наличия юнита старой версии
+- name: Юнит старой версии существует
   stat:
     path: "/etc/systemd/system/postgresql-{{ pg_old_version }}.service"
-  register: pg_old_unit_stat
+  register: pg_systemd_old_unit_stat
 
-- name: Снятие юнита старой версии с автозапуска
-  when: pg_old_unit_stat.stat.exists
-  systemd_service:
-    name: "postgresql-{{ pg_old_version }}.service"
+- name: Юнит старой версии исключён из автозапуска
+  when: pg_systemd_old_unit_stat.stat.exists
+  systemd:
+    name: "postgresql-{{ pg_old_version }}"
     enabled: false
-  register: pg_old_unit_disabled
 
-- name: Снятие старого юнита с автозапуска прошло штатно
-  when: pg_old_unit_stat.stat.exists
+- name: Состояние автозапуска юнитов подтверждено
+  command: "systemctl is-enabled postgresql-{{ pg_new_version }}.service"
+  register: pg_systemd_enabled_state
+  changed_when: false
+  failed_when: false
+
+- name: Юнит новой версии не в автозапуске (is-enabled вернул 1)
   assert:
-    that: pg_old_unit_disabled is succeeded
+    that: pg_systemd_enabled_state.rc == 1
     fail_msg: >-
-      Не удалось снять юнит postgresql-{{ pg_old_version }}.service
-      с автозапуска на {{ inventory_hostname }} — риск автозапуска старого
-      кластера после перезагрузки узла.
+      Юнит postgresql-{{ pg_new_version }} на {{ inventory_hostname }} находится
+      в автозапуске (is-enabled вернул {{ pg_systemd_enabled_state.stdout | trim }}).
+      Отключите автозапуск до продолжения: кластер должен стартовать
+      только фазами роли.
 
-# ----------------------------------------------------------------------------
-# 3. Перечитывание конфигурации и включение юнита новой версии
-# ----------------------------------------------------------------------------
 - name: Перезагрузка конфигурации systemd
   systemd:
     daemon_reload: true
 
-- name: Юнит новой версии включён в автозапуск (без запуска)
-  systemd_service:
-    name: "postgresql-{{ pg_new_version }}.service"
-    enabled: true
-    state: stopped
-  register: pg_new_unit_enabled
-
-- name: Управление юнитом новой версии прошло штатно
-  assert:
-    that: pg_new_unit_enabled is succeeded
-    fail_msg: >-
-      Не удалось включить юнит postgresql-{{ pg_new_version }}.service
-      на {{ inventory_hostname }} — проверьте вывод systemctl.
-
 # ----------------------------------------------------------------------------
-# 4. Верификация: юнит виден systemd, кластер на нём не запущен
+# Верификация: кластер по-прежнему остановлен после работы с systemd
 # ----------------------------------------------------------------------------
-- name: Юнит новой версии известен systemd
-  command: systemctl list-unit-files --type=service --no-legend
-  register: pg_unit_files
+- name: Кластер остановлен после фазы systemd
+  command: "{{ pg_old_bindir }}/pg_isready -p {{ pg_port }}"
+  register: pg_isready_systemd_after
   changed_when: false
-
-- name: Юнит новой версии присутствует в списке
-  assert:
-    that: >-
-      pg_unit_files.stdout_lines
-      | select('search', '^postgresql-' ~ pg_new_version ~ '\.service')
-      | list | length == 1
-    fail_msg: >-
-      Юнит postgresql-{{ pg_new_version }}.service не найден в systemd
-      на {{ inventory_hostname }} после daemon_reload —
-      проверьте путь и формат файла юнита.
-
-- name: Юнит в состоянии inactive/dead (кластер ещё не запускается)
-  command: systemctl is-active postgresql-{{ pg_new_version }}.service
-  register: pg_new_unit_active
-  changed_when: false
-  failed_when: false
-
-- name: Кластер новой версии не запущен этой фазой
-  assert:
-    that: pg_new_unit_active.stdout | trim in ['inactive', 'failed', 'unknown', '']
-    fail_msg: >-
-      Юнит postgresql-{{ pg_new_version }}.service в состоянии
-      {{ pg_new_unit_active.stdout | trim }} на {{ inventory_hostname }} —
-      кластер должен запускаться фазами start_verify.yml (primary)
-      и standby_rebuild.yml (standby), а не фазой systemd.yml.
-
-- name: Ссылки pg-wrapper новой версии не применяются (pg_use_pg_wrapper = false)
-  assert:
-    that: not (pg_use_pg_wrapper | default(false) | bool)
-    fail_msg: >-
-      Переменная pg_use_pg_wrapper = true недопустима в сценарии 1:
-      стенд развёрнут на стандартном Debian (pg_ctl-раскладка), pg-wrapper
-      не используется. Для Postgres Pro применим отдельный сценарий.
+  failed_when: pg_isready_systemd_after.rc == 0
 
 - name: Фиксация итога фазы systemd
   set_fact:
     pg_systemd_result: >-
-      node={{ inventory_hostname }}, unit=postgresql-{{ pg_new_version }}.service,
-      enabled=true, state=stopped, old_unit_disabled={{ pg_old_unit_stat.stat.exists | bool }}
+      node={{ inventory_hostname }},
+      unit=postgresql-{{ pg_new_version }}.service registered,
+      enabled=false, old_unit_present={{ pg_systemd_old_unit_stat.stat.exists }},
+      cluster_stopped=true
