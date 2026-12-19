@@ -5,6 +5,9 @@
 # Предусловие: кластер остановлен фазой stop_cluster.yml (оба узла).
 # Результат фазы:
 #   - пакеты PostgreSQL {{ pg_new_version }} установлены на обоих узлах;
+#   - пакеты расширений из pg_extensions установлены на обоих узлах
+#     (shared_preload_libraries восстанавливается в start_verify —
+#     к этому моменту библиотеки новой версии должны быть на месте);
 #   - пакеты старой версии сохранены (нужны pg_upgrade на primary);
 #   - автокластер Debian для новой версии удалён (конфликт порта 5432);
 #   - порт {{ pg_port }} свободен на обоих узлах;
@@ -39,6 +42,32 @@
       Установка пакетов postgresql-{{ pg_new_version }} на {{ inventory_hostname }}
       завершилась с ошибкой. Проверьте состояние репозиториев и вывод apt
       в логе джобы AWX до повторного запуска.
+
+# ----------------------------------------------------------------------------
+# Расширения новой версии: pg_extensions содержит имена БЕЗ префикса версии;
+# имя пакета собирается как postgresql-{{ pg_new_version }}-{{ item }}.
+# Список задаётся в defaults/main.yml (pg_extensions) и выполняется на обоих
+# узлах: standby наследует конфиг primary и требует те же библиотеки.
+# FATAL "could not access file pg_wait_sampling" (джоба 1408) закрывается
+# именно здесь — НЕ правкой конфига и НЕ отказом от расширения.
+# ----------------------------------------------------------------------------
+- name: Установка пакетов расширений новой версии
+  when: pg_extensions | length > 0
+  apt:
+    name: "{{ pg_extensions
+      | map('regex_replace', '^', 'postgresql-' ~ pg_new_version ~ '-')
+      | list }}"
+    state: present
+  register: pg_extensions_install
+
+- name: Установка пакетов расширений завершена успешно
+  when: pg_extensions | length > 0
+  assert:
+    that: pg_extensions_install is succeeded
+    fail_msg: >-
+      Установка пакетов расширений версии {{ pg_new_version }} на
+      {{ inventory_hostname }} завершилась с ошибкой. Проверьте доступность
+      пакетов в репозитории pgdg и вывод apt в логе джобы AWX.
 
 # ----------------------------------------------------------------------------
 # Пакеты старой версии: pg_upgrade требует бинарники ОБЕИХ версий.
@@ -173,5 +202,6 @@
   set_fact:
     pg_install_result: >-
       node={{ inventory_hostname }}, new_packages=postgresql-{{ pg_new_version }},
+      extensions={{ pg_extensions | join(',') if pg_extensions | length > 0 else 'none' }},
       old_packages_kept=true, debian_cluster_dropped={{ pg_debian_cluster_exists | bool }},
       port_free=true
