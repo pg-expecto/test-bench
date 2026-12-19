@@ -193,42 +193,7 @@
           pg_upgrade --check вернул rc={{ pg_upgrade_check.rc }} —
           подробности в выводе джобы и в {{ pg_data }}/pg_upgrade_output.d/
           (при сбое копия сохраняется в {{ pg_backup }}/{{ WORKDIR }}/pg_upgrade_diagnostics_*).
-
-    # --------------------------------------------------------------------------
-    # 5. Секция 16a — доустановка сторонних расширений новой версии
-    # --------------------------------------------------------------------------
-    - name: Сравнение составов libdir и доустановка расширений
-      shell: |
-        set -uo pipefail
-        OLD_LIB="{{ pg_old_bindir }}/../lib"
-        NEW_LIB="{{ pg_new_bindir }}/../lib"
-        LOG="{{ pg_backup }}/{{ WORKDIR }}/extensions_install.log"
-        : > "$LOG"
-        FAIL=0
-        for so in "$OLD_LIB"/*.so; do
-          [ -e "$so" ] || continue
-          name="$(basename "$so")"
-          if [ ! -e "$NEW_LIB/$name" ]; then
-            pkg="postgresql-{{ pg_new_version }}-$(echo "${name%.so}" | tr '_' '-')"
-            echo "missing: $name -> $pkg" | tee -a "$LOG"
-            if apt-get install -y "$pkg" >>"$LOG" 2>&1; then
-              echo "installed: $pkg" | tee -a "$LOG"
-            else
-              echo "FAILED: $pkg" | tee -a "$LOG"
-              FAIL=1
-            fi
-          fi
-        done
-        for so in "$OLD_LIB"/*.so; do
-          [ -e "$so" ] || continue
-          if [ ! -e "$NEW_LIB/$(basename "$so")" ]; then
-            echo "STILL MISSING: $(basename "$so")" | tee -a "$LOG"
-            FAIL=1
-          fi
-        done
-        exit $FAIL
-      register: pg_ext_install
-      changed_when: "pg_ext_install.stdout is search('installed: ')"
+  
 
     # --------------------------------------------------------------------------
     # 6. pg_upgrade --link (критическая точка)
