@@ -1,0 +1,112 @@
+---
+# ============================================================================
+# Фаза: initdb_params — определение параметров initdb из старого кластера
+# Выполняется ТОЛЬКО на primary: standby уничтожается и пересоздаётся
+# через pg_basebackup от нового primary, поэтому параметры initdb ему
+# не нужны — он их унаследует от источника базовой копии.
+# Кластер на этот момент ещё работает (фаза идёт до stop_cluster).
+# ============================================================================
+- name: Фаза initdb_params выполняется только на primary
+  when: not pg_is_standby
+  block:
+
+    # --------------------------------------------------------------------------
+    # 1. Контрольные суммы страниц — по pg_controldata старого кластера
+    # --------------------------------------------------------------------------
+    - name: Чтение pg_controldata старого кластера
+      become_user: "{{ pg_os_user }}"
+      command: "{{ pg_old_bindir }}/pg_controldata {{ pg_data }}"
+      register: pg_controldata_out
+      changed_when: false
+
+    - name: Извлечение версии контрольных сумм страниц
+      set_fact:
+        pg_checksum_version: >-
+          {{ pg_controldata_out.stdout
+             | select('match', '^Data page checksum version:')
+             | first | default('Data page checksum version: unknown')
+             | regex_replace('^Data page checksum version:\\s*', '') | trim }}
+
+    - name: Версия контрольных сумм определена однозначно
+      assert:
+        that: pg_checksum_version in ['0', '1']
+        fail_msg: >-
+          Не удалось определить версию контрольных сумм из pg_controldata
+          (получено: {{ pg_checksum_version }}). Проверьте вывод команды
+          {{ pg_old_bindir }}/pg_controldata {{ pg_data }} вручную.
+
+    - name: Формирование опции контрольных сумм для initdb
+      set_fact:
+        pg_checksum_opt: "{{ '--data-checksums' if pg_checksum_version == '1' else '--no-data-checksums' }}"
+
+    # --------------------------------------------------------------------------
+    # 2. Кодировка, коллатор и провайдер локали — по template1 старого кластера
+    # --------------------------------------------------------------------------
+    - name: Чтение параметров локализации из template1
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -d template1 -p {{ pg_port }} -F '|' -c
+        "SELECT pg_encoding_to_char(encoding), datcollate, datlocprovider FROM pg_database WHERE datname = 'template1'"
+      register: pg_template1_locale
+      changed_when: false
+
+    - name: Параметры локализации получены в ожидаемом формате
+      assert:
+        that: pg_template1_locale.stdout_lines | length == 1
+        fail_msg: >-
+          Ожидается одна строка с параметрами template1, получено
+          {{ pg_template1_locale.stdout_lines | length }}. Проверьте состояние
+          каталога pg_database на {{ inventory_hostname }}.
+
+    - name: Разбор параметров локализации
+      set_fact:
+        pg_old_encoding: "{{ (pg_template1_locale.stdout | trim).split('|')[0] | trim }}"
+        pg_old_collate: "{{ (pg_template1_locale.stdout | trim).split('|')[1] | trim }}"
+        pg_old_locprovider: "{{ (pg_template1_locale.stdout | trim).split('|')[2] | trim }}"
+
+    - name: Кодировка и коллатор определены
+      assert:
+        that:
+          - pg_old_encoding | length > 0
+          - pg_old_collate | length > 0
+        fail_msg: >-
+          Пустая кодировка или коллатор template1 на {{ inventory_hostname }}:
+          encoding='{{ pg_old_encoding }}', collate='{{ pg_old_collate }}'.
+
+    # --------------------------------------------------------------------------
+    # 3. Формирование эффективных параметров initdb
+    #    Явные значения из Survey (pg_initdb_encoding / pg_initdb_locale)
+    #    имеют приоритет над значениями старого кластера.
+    # --------------------------------------------------------------------------
+    - name: Эффективная кодировка нового кластера
+      set_fact:
+        pg_initdb_encoding_effective: "{{ pg_initdb_encoding if pg_initdb_encoding | length > 0 else pg_old_encoding }}"
+
+    - name: Эффективная локаль нового кластера
+      set_fact:
+        pg_initdb_locale_effective: "{{ pg_initdb_locale if pg_initdb_locale | length > 0 else pg_old_collate }}"
+
+    - name: Базовый набор опций initdb
+      set_fact:
+        pg_initdb_opts_effective: >-
+          {{ [ pg_checksum_opt,
+               '--encoding=' ~ pg_initdb_encoding_effective,
+               '--locale=' ~ pg_initdb_locale_effective ]
+             + (['--locale-provider=' ~ pg_old_locprovider]
+                if pg_old_locprovider in ['icu', 'b'] else [])
+             + (pg_initdb_extra_opts | split if pg_initdb_extra_opts | length > 0 else [])
+             | select('!=', '') | list }}
+
+    - name: Контроль итогового набора опций initdb
+      assert:
+        that: pg_initdb_opts_effective | length >= 3
+        fail_msg: >-
+          Набор опций initdb сформирован некорректно:
+          {{ pg_initdb_opts_effective | join(' ') }}.
+
+    - name: Фиксация итога фазы initdb_params
+      set_fact:
+        pg_initdb_params_result: >-
+          checksums={{ pg_checksum_opt }}, encoding={{ pg_initdb_encoding_effective }},
+          locale={{ pg_initdb_locale_effective }}, provider={{ pg_old_locprovider }},
+          opts={{ pg_initdb_opts_effective | join(' ') }}
