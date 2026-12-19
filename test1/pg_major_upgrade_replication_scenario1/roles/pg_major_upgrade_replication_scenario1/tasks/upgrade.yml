@@ -334,8 +334,10 @@
           if [ -d "$DATA/pg_upgrade_output.d" ]; then
             cp -r "$DATA/pg_upgrade_output.d" \
               "{{ pg_backup }}/{{ WORKDIR }}/pg_upgrade_diagnostics_$TS" || true
+            chown -R {{ pg_os_user }}:{{ pg_os_user }} \
+              "{{ pg_backup }}/{{ WORKDIR }}/pg_upgrade_diagnostics_$TS" || true
             echo "diagnostics saved: pg_upgrade_diagnostics_$TS" >> "{{ pg_backup }}/{{ WORKDIR }}/rollback.log"
-          fi          
+          fi         
 
           # 3. Убрать недостроенный новый кластер и вернуть старый каталог на место
           if [ "$CUR_OLD" != "$DATA" ]; then
@@ -351,11 +353,17 @@
 
           # 4. Восстановить WAL-раскладку старого кластера
           if [ -d "$DATA/pg_wal" ] && [ ! -L "$DATA/pg_wal" ]; then
-            if [ -d "$WAL" ] && [ -z "$(ls -A "$WAL")" ]; then
-              rm -rf "$WAL"
-              mv "$DATA/pg_wal" "$WAL"
-              chown -R {{ pg_os_user }}:{{ pg_os_user }} "$WAL"
+            # Внешний WAL в этот момент — пустой каталог или WAL отбрасываемого
+            # нового кластера; в обоих случаях подлежит очистке перед возвратом
+            if [ -e "$WAL" ] && [ -n "$(ls -A "$WAL")" ]; then
+              echo "WARNING: внешний $WAL не пуст (WAL недостроенного нового кластера) — удаляется"
             fi
+            rm -rf "$WAL"
+            mv "$DATA/pg_wal" "$WAL"
+            chown -R {{ pg_os_user }}:{{ pg_os_user }} "$WAL"
+            ln -s "$WAL" "$DATA/pg_wal"
+          elif [ ! -e "$DATA/pg_wal" ] && [ -d "$WAL" ] && [ -n "$(ls -A "$WAL")" ]; then
+            # Сбой до переноса WAL внутрь: симлинк удалён, WAL ещё снаружи — восстановить симлинк
             ln -s "$WAL" "$DATA/pg_wal"
           fi
 
@@ -366,7 +374,8 @@
             -w -t {{ pg_start_stop_timeout }}
 
           # 6. Контроль доступности
-          {{ pg_old_bindir }}/pg_isready -p {{ pg_port }} || {
+          runuser -u {{ pg_os_user }} -- \
+            {{ pg_old_bindir }}/pg_isready -p {{ pg_port }} || {
             echo "ROLLBACK_FAIL: старый кластер запущен, но не отвечает"
             exit 1
           }
