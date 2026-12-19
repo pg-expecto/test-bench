@@ -1,0 +1,179 @@
+---
+# ============================================================================
+# Фаза: install_new — установка пакетов новой версии PostgreSQL (оба узла)
+#
+# Предусловие: кластер остановлен фазой stop_cluster.yml (оба узла).
+# Результат фазы:
+#   - пакеты PostgreSQL {{ pg_new_version }} установлены на обоих узлах;
+#   - пакеты старой версии сохранены (нужны pg_upgrade на primary);
+#   - автокластер Debian для новой версии удалён (конфликт порта 5432);
+#   - порт {{ pg_port }} свободен на обоих узлах;
+#   - бинарники новой версии и pg_upgrade на месте.
+# Каталоги данных на этой фазе не изменяются: переименование и initdb
+# выполняются в upgrade.yml (primary) и standby_rebuild.yml (standby).
+# ============================================================================
+- name: Контроль: кластер действительно остановлен перед установкой пакетов
+  command: "{{ pg_old_bindir }}/pg_isready -p {{ pg_port }}"
+  register: pg_isready_install_guard
+  changed_when: false
+  failed_when: pg_isready_install_guard.rc == 0
+
+- name: Обновление кэша apt
+  apt:
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Установка пакетов новой версии PostgreSQL
+  apt:
+    name:
+      - postgresql-{{ pg_new_version }}
+      - postgresql-client-{{ pg_new_version }}
+      - postgresql-contrib-{{ pg_new_version }}
+    state: present
+  register: pg_new_packages_install
+
+- name: Установка пакетов новой версии завершена успешно
+  assert:
+    that: pg_new_packages_install is succeeded
+    fail_msg: >-
+      Установка пакетов postgresql-{{ pg_new_version }} на {{ inventory_hostname }}
+      завершилась с ошибкой. Проверьте состояние репозиториев и вывод apt
+      в логе джобы AWX до повторного запуска.
+
+# ----------------------------------------------------------------------------
+# Пакеты старой версии: pg_upgrade требует бинарники ОБЕИХ версий.
+# apt не удаляет их при установке новой, но проверка обязательна —
+# удаление старых пакетов вручную делает pg_upgrade невозможным.
+# ----------------------------------------------------------------------------
+- name: Проверка наличия пакетов старой версии
+  command: >-
+    dpkg-query -W -f='${Status}' postgresql-{{ pg_old_version }}
+  register: pg_old_packages_status
+  changed_when: false
+  failed_when: false
+
+- name: Доустановка пакетов старой версии (если отсутствуют)
+  when: pg_old_packages_status.rc != 0 or 'install ok installed' not in pg_old_packages_status.stdout
+  apt:
+    name:
+      - postgresql-{{ pg_old_version }}
+      - postgresql-client-{{ pg_old_version }}
+      - postgresql-contrib-{{ pg_old_version }}
+    state: present
+  register: pg_old_packages_install
+
+- name: Пакеты старой версии на месте (необходимы для pg_upgrade)
+  assert:
+    that: >-
+      (pg_old_packages_status.rc == 0 and 'install ok installed' in pg_old_packages_status.stdout)
+      or (pg_old_packages_install is defined and pg_old_packages_install is succeeded)
+    fail_msg: >-
+      Пакеты PostgreSQL {{ pg_old_version }} отсутствуют на {{ inventory_hostname }}
+      и не удалось их доустановить. pg_upgrade требует бинарники обеих версий.
+
+# ----------------------------------------------------------------------------
+# Автокластер Debian: установка postgresql-{{ pg_new_version }} создаёт
+# кластер {{ pg_debian_cluster }} с конфигурацией по умолчанию и портом 5432.
+# Он должен быть удалён до запуска нового кластера — иначе конфликт порта.
+# ----------------------------------------------------------------------------
+- name: Список автокластеров Debian
+  command: pg_lsclusters --no-header
+  register: pg_lsclusters_out
+  changed_when: false
+  failed_when: false
+
+- name: Автокластер новой версии присутствует
+  set_fact:
+    pg_debian_cluster_exists: >-
+      {{ pg_lsclusters_out.stdout_lines
+         | select('search', '^' ~ pg_new_version ~ '\\s+' ~ pg_debian_cluster ~ '\\s')
+         | list | length > 0 }}
+
+- name: Удаление автокластера Debian новой версии
+  when: pg_debian_cluster_exists | bool
+  command: >-
+    pg_dropcluster {{ pg_new_version }} {{ pg_debian_cluster }} --stop
+  register: pg_dropcluster_out
+
+- name: Автокластер новой версии удалён штатно
+  when: pg_debian_cluster_exists | bool
+  assert:
+    that: pg_dropcluster_out.rc == 0
+    fail_msg: >-
+      pg_dropcluster вернул rc={{ pg_dropcluster_out.rc }} на {{ inventory_hostname }}:
+      {{ pg_dropcluster_out.stderr | default('без diagnostics') }}.
+
+- name: Автокластеров новой версии не осталось
+  command: pg_lsclusters --no-header
+  register: pg_lsclusters_after
+  changed_when: false
+
+- name: Контроль отсутствия автокластера новой версии
+  assert:
+    that: >-
+      pg_lsclusters_after.stdout_lines
+      | select('search', '^' ~ pg_new_version ~ '\\s+' ~ pg_debian_cluster ~ '\\s')
+      | list | length == 0
+    fail_msg: >-
+      Автокластер {{ pg_new_version }}/{{ pg_debian_cluster }} не удалён
+      на {{ inventory_hostname }} — возможен конфликт порта {{ pg_port }}.
+
+- name: Перезагрузка конфигурации systemd после установки пакетов
+  systemd:
+    daemon_reload: true
+
+# ----------------------------------------------------------------------------
+# Верификация результатов установки
+# ----------------------------------------------------------------------------
+- name: Каталог бинарников новой версии существует
+  stat:
+    path: "{{ pg_new_bindir }}/pg_ctl"
+  register: pg_new_bindir_check
+
+- name: Бинарники новой версии на месте
+  assert:
+    that: pg_new_bindir_check.stat.exists
+    fail_msg: >-
+      {{ pg_new_bindir }}/pg_ctl не найден на {{ inventory_hostname }} —
+      пакеты postgresql-{{ pg_new_version }} установлены некорректно.
+
+- name: Утилита pg_upgrade новой версии доступна
+  stat:
+    path: "{{ pg_new_bindir }}/pg_upgrade"
+  register: pg_upgrade_binary_check
+
+- name: pg_upgrade на месте
+  assert:
+    that: pg_upgrade_binary_check.stat.exists
+    fail_msg: >-
+      {{ pg_new_bindir }}/pg_upgrade не найден на {{ inventory_hostname }} —
+      проверьте состав пакета postgresql-{{ pg_new_version }}.
+
+- name: Утилита pg_basebackup новой версии доступна
+  stat:
+    path: "{{ pg_new_bindir }}/pg_basebackup"
+  register: pg_basebackup_binary_check
+
+- name: pg_basebackup на месте
+  assert:
+    that: pg_basebackup_binary_check.stat.exists
+    fail_msg: >-
+      {{ pg_new_bindir }}/pg_basebackup не найден на {{ inventory_hostname }} —
+      без него невозможно пересоздание standby.
+
+- name: Порт {{ pg_port }} свободен на узле
+  wait_for:
+    host: 127.0.0.1
+    port: "{{ pg_port }}"
+    state: stopped
+    timeout: 10
+    msg: >-
+      Порт {{ pg_port }} на {{ inventory_hostname }} занят после установки пакетов —
+      проверьте pg_lsclusters и процессы postgres.
+
+- name: Фиксация итога фазы install_new
+  set_fact:
+    pg_install_result: >-
+      node={{ inventory_hostname }}, new_packages=postgresql-{{ pg_new_version }},
+      old_packages_kept=true, debian_cluster_dropped={{ pg_debian_cluster_exists | bool }},
+      port_free=true
