@@ -146,9 +146,9 @@
         label: "{{ conf_file }} :: {{ item[0] }}"
       vars:
         conf_file: "{{ item[1] }}"
-      vars_files: []
       register: pg_conf_commented
       changed_when: pg_conf_commented is changed
+
 
     - name: Список конфигурационных файлов каталога данных
       command: find {{ pg_data }} -maxdepth 1 -name '*.conf*'
