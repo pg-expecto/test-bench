@@ -90,9 +90,10 @@
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -F '|' -c
-        "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming',
-         coalesce(min(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)), 0)::bigint
-         FROM pg_stat_replication WHERE state = 'streaming'"
+        "SELECT count(*),
+                coalesce(min(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)), 0)::bigint
+         FROM pg_stat_replication
+         WHERE state = 'streaming'"
       register: pg_verify_repl_primary
       changed_when: false
 
