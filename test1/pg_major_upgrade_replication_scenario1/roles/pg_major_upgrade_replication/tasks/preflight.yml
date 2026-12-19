@@ -1,6 +1,7 @@
 ---
 # ============================================================================
 # Фаза: preflight — проверки перед апгрейдом (кластер работает на обоих узлах)
+# Роль: pg_major_upgrade_replication_scenario1
 # ============================================================================
 - name: Контроль входных переменных
   assert:
@@ -60,10 +61,10 @@
 - name: Автоопределение ролей узлов
   set_fact:
     pg_master_detected: >-
-      {{ dict(groups['psql-nodes'] | zip(groups['psql-nodes'] | map('extract', hostvars, 'pg_is_standby')))
+      {{ dict(groups['psql_nodes'] | zip(groups['psql_nodes'] | map('extract', hostvars, 'pg_is_standby')))
          | dict2items | selectattr('value', 'equalto', false) | map(attribute='key') | first }}
     pg_slave_detected: >-
-      {{ dict(groups['psql-nodes'] | zip(groups['psql-nodes'] | map('extract', hostvars, 'pg_is_standby')))
+      {{ dict(groups['psql_nodes'] | zip(groups['psql_nodes'] | map('extract', hostvars, 'pg_is_standby')))
          | dict2items | selectattr('value', 'equalto', true) | map(attribute='key') | first }}
 
 - name: Эффективные роли узлов (с учётом Survey-переопределений)
@@ -74,7 +75,7 @@
 - name: Состав кластера — ровно один primary и один standby
   assert:
     that:
-      - groups['psql-nodes'] | length == 2
+      - groups['psql_nodes'] | length == 2
       - pg_master_detected | length > 0
       - pg_slave_detected | length > 0
       - pg_master_node == pg_master_detected
@@ -189,8 +190,105 @@
     that: pg_resolve_master.rc == 0
     fail_msg: "{{ pg_master_node }} не резолвится на {{ inventory_hostname }} — проверьте /etc/hosts."
 
+# ----------------------------------------------------------------------------
+# Проверки бэкапа. Выполняются на primary: бэкап снимается с него,
+# и его состояние определяет безопасность апгрейда.
+# ----------------------------------------------------------------------------
+- name: Скрипт бэкапа присутствует (is_need_backup = true)
+  when:
+    - not pg_is_standby
+    - is_need_backup | bool
+  stat:
+    path: "{{ pg_backup_script }}"
+  register: pg_backup_script_stat
+
+- name: Скрипт бэкапа доступен и исполняем
+  when:
+    - not pg_is_standby
+    - is_need_backup | bool
+  assert:
+    that:
+      - pg_backup_script_stat.stat.exists
+      - pg_backup_script_stat.stat.executable
+    fail_msg: >-
+      {{ pg_backup_script }} не найден или не исполняем на {{ inventory_hostname }}.
+      Настройте резервное копирование ролью incremental_backup
+      или установите is_need_backup = false при осознанном отказе от бэкапа.
+
+- name: Каталог скриптов бэкапа существует (is_need_backup = true)
+  when:
+    - not pg_is_standby
+    - is_need_backup | bool
+  stat:
+    path: "{{ pg_backup_script | dirname }}"
+  register: pg_backup_scripts_dir
+
+- name: Каталог скриптов бэкапа на месте
+  when:
+    - not pg_is_standby
+    - is_need_backup | bool
+  assert:
+    that: pg_backup_scripts_dir.stat.exists
+    fail_msg: "Каталог {{ pg_backup_script | dirname }} не найден — настройка резервного копирования не выполнена."
+
 - name: Свежесть последнего бэкапа (is_need_backup = false)
   when:
     - not pg_is_standby
     - not is_need_backup | bool
     - not pg_allow_no_backup | bool
+  stat:
+    path: "{{ pg_backup_log_file }}"
+  register: pg_backup_log_stat
+
+- name: Лог бэкапа существует (is_need_backup = false)
+  when:
+    - not pg_is_standby
+    - not is_need_backup | bool
+    - not pg_allow_no_backup | bool
+  assert:
+    that: pg_backup_log_stat.stat.exists
+    fail_msg: >-
+      Файл {{ pg_backup_log_file }} не найден, а запуск без бэкапа запрещён
+      (pg_allow_no_backup = false). Выполните бэкап скриптом {{ pg_backup_script }}
+      или явно подтвердите отказ от него (pg_allow_no_backup = true).
+
+- name: Возраст последнего бэкапа (is_need_backup = false)
+  when:
+    - not pg_is_standby
+    - not is_need_backup | bool
+    - not pg_allow_no_backup | bool
+  command: stat -c %Y {{ pg_backup_log_file }}
+  register: pg_backup_log_mtime
+  changed_when: false
+
+- name: Вычисление возраста последнего бэкапа
+  when:
+    - not pg_is_standby
+    - not is_need_backup | bool
+    - not pg_allow_no_backup | bool
+  set_fact:
+    pg_backup_age_hours: >-
+      {{ ((ansible_date_time.epoch | int) - (pg_backup_log_mtime.stdout | int)) // 3600 }}
+
+- name: Последний бэкап достаточно свежий (is_need_backup = false)
+  when:
+    - not pg_is_standby
+    - not is_need_backup | bool
+    - not pg_allow_no_backup | bool
+  assert:
+    that: pg_backup_age_hours | int <= pg_backup_max_age_hours | int
+    fail_msg: >-
+      Возраст последнего бэкапа ({{ pg_backup_age_hours }} ч по {{ pg_backup_log_file }})
+      превышает pg_backup_max_age_hours = {{ pg_backup_max_age_hours }} ч.
+      Выполните свежий бэкап или явно подтвердите запуск без него
+      (pg_allow_no_backup = true).
+
+# ----------------------------------------------------------------------------
+# Итог предпроверок: фиксируем стартовое состояние для сводки (summary.yml)
+# ----------------------------------------------------------------------------
+- name: Фиксация итога предпроверок
+  set_fact:
+    pg_preflight_result: >-
+      primary={{ pg_master_node }}, standby={{ pg_slave_node }},
+      old_version={{ pg_pgversion_now.stdout | trim }}, extensions={{ pg_extensions | join(',') }},
+      backup_mode={{ 'script' if is_need_backup | bool else 'existing' }}
