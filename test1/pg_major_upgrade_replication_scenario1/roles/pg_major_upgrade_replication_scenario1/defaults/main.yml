@@ -76,7 +76,8 @@ pg_conf_params_to_comment:
   - external_pid_file
 
 # Служебные факты (заполняются ролями, не редактируются вручную)
-pg_extensions: []
+pg_extensions:
+  - pg-wait-sampling
 pg_checksum_opt: "--no-data-checksums"
 pg_initdb_opts_effective: ""
 
