@@ -1,0 +1,222 @@
+---
+# ============================================================================
+# Фаза: backup — резервное копирование (только primary, кластер работает)
+#
+# Два уровня:
+#   1) Системный бэкап (is_need_backup = true) — вызов /postgres/scripts/backup.sh
+#      с логом в /postgres/scripts/backup.cron.log. Настройка выполнена заранее
+#      ролью incremental_backup (test1/incremental_backup).
+#   2) Страховочные дампы и артефакты — выполняются ВСЕГДА (при любом значении
+#      is_need_backup): конфигурация, .pgpass, crontab, метаданные кластера,
+#      информация о дисках, pg_dumpall --globals-only и полный дамп.
+# Ошибка дампа останавливает роль — до остановки кластера (fail-fast).
+# ============================================================================
+- name: Фаза backup выполняется только на primary
+  when: not pg_is_standby
+  block:
+
+    # --------------------------------------------------------------------------
+    # 1. Системный бэкап (is_need_backup = true)
+    # --------------------------------------------------------------------------
+    - name: Рабочий каталог бэкапа
+      file:
+        path: "{{ pg_backup }}/{{ WORKDIR }}"
+        state: directory
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0750"
+
+    - name: Запуск системного бэкапа (backup.sh)
+      when: is_need_backup | bool
+      become_user: "{{ pg_os_user }}"
+      shell: "{{ pg_backup_script }} >> {{ pg_backup_log_file }} 2>&1"
+      register: pg_backup_script_run
+      changed_when: true
+
+    - name: Лог системного бэкапа создан или обновлён
+      when: is_need_backup | bool
+      stat:
+        path: "{{ pg_backup_log_file }}"
+      register: pg_backup_log_after
+
+    - name: Системный бэкап оставил след в логе
+      when: is_need_backup | bool
+      assert:
+        that: pg_backup_log_after.stat.exists
+        fail_msg: >-
+          Скрипт {{ pg_backup_script }} завершился (rc={{ pg_backup_script_run.rc | default('n/a') }}),
+          но {{ pg_backup_log_file }} не найден — проверьте настройку резервного
+          копирования (роль incremental_backup).
+
+    # --------------------------------------------------------------------------
+    # 2. Страховочные дампы и артефакты (всегда, при любом is_need_backup)
+    # --------------------------------------------------------------------------
+    - name: Метка времени запуска
+      set_fact:
+        pg_backup_stamp: "{{ ansible_date_time.date }}_{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}"
+
+    - name: Конфигурационные файлы каталога данных
+      command: find {{ pg_data }} -maxdepth 1 -name '*.conf*'
+      register: pg_conf_files
+      changed_when: false
+
+    - name: Копирование конфигурационных файлов в каталог бэкапа
+      copy:
+        src: "{{ item }}"
+        dest: "{{ pg_backup }}/{{ WORKDIR }}/"
+        remote_src: true
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0600"
+      loop: "{{ pg_conf_files.stdout_lines | default([]) }}"
+
+    - name: Наличие .pgpass пользователя postgres
+      stat:
+        path: "{{ pg_os_user_home }}/.pgpass"
+      register: pg_pgpass_stat
+      no_log: true
+
+    - name: Копирование .pgpass в каталог бэкапа
+      when: pg_pgpass_stat.stat.exists
+      copy:
+        src: "{{ pg_os_user_home }}/.pgpass"
+        dest: "{{ pg_backup }}/{{ WORKDIR }}/.pgpass"
+        remote_src: true
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0600"
+      no_log: true
+
+    - name: Сохранение crontab пользователя postgres
+      shell: "crontab -u {{ pg_os_user }} -l > {{ pg_backup }}/{{ WORKDIR }}/crontab.{{ pg_os_user }}.txt 2>&1"
+      failed_when: false
+      changed_when: false
+
+    - name: Метаданные — базы данных (\l+)
+      become_user: "{{ pg_os_user }}"
+      shell: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_port }} -c '\l+'
+        > {{ pg_backup }}/{{ WORKDIR }}/databases.txt
+      changed_when: false
+
+    - name: Метаданные — роли (\du+)
+      become_user: "{{ pg_os_user }}"
+      shell: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_port }} -c '\du+'
+        > {{ pg_backup }}/{{ WORKDIR }}/roles.txt
+      changed_when: false
+
+    - name: Метаданные — табличные пространства (\db+)
+      become_user: "{{ pg_os_user }}"
+      shell: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_port }} -c '\db+'
+        > {{ pg_backup }}/{{ WORKDIR }}/tablespaces.txt
+      changed_when: false
+
+    - name: Метаданные — расширения (\dx)
+      become_user: "{{ pg_os_user }}"
+      shell: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_port }} -c '\dx'
+        > {{ pg_backup }}/{{ WORKDIR }}/extensions.txt
+      changed_when: false
+
+    - name: Информация о дисках — lsblk
+      command: lsblk
+      register: pg_lsblk_out
+      changed_when: false
+
+    - name: Сохранение вывода lsblk
+      copy:
+        content: "{{ pg_lsblk_out.stdout }}\n"
+        dest: "{{ pg_backup }}/{{ WORKDIR }}/storage_lsblk.txt"
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0600"
+
+    - name: Информация о дисках — df -h
+      command: df -h
+      register: pg_df_out
+      changed_when: false
+
+    - name: Сохранение вывода df -h
+      copy:
+        content: "{{ pg_df_out.stdout }}\n"
+        dest: "{{ pg_backup }}/{{ WORKDIR }}/storage_df.txt"
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0600"
+
+    - name: Сохранение /etc/fstab
+      copy:
+        src: /etc/fstab
+        dest: "{{ pg_backup }}/{{ WORKDIR }}/fstab"
+        remote_src: true
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0600"
+
+    - name: Дамп глобальных объектов (pg_dumpall --globals-only)
+      become_user: "{{ pg_os_user }}"
+      shell: >-
+        {{ pg_old_bindir }}/pg_dumpall --globals-only
+        > {{ pg_backup }}/{{ WORKDIR }}/globals.sql
+      register: pg_globals_dump
+      changed_when: true
+
+    - name: Полный дамп кластера (pg_dumpall)
+      become_user: "{{ pg_os_user }}"
+      shell: >-
+        {{ pg_old_bindir }}/pg_dumpall
+        > {{ pg_backup }}/{{ WORKDIR }}/full_dump.sql
+      register: pg_full_dump
+      changed_when: true
+
+    - name: Проверка размера полного дампа
+      stat:
+        path: "{{ pg_backup }}/{{ WORKDIR }}/full_dump.sql"
+        get_checksum: false
+      register: pg_full_dump_stat
+
+    - name: Полный дамп не пуст
+      assert:
+        that: pg_full_dump_stat.stat.exists and pg_full_dump_stat.stat.size | int > 0
+        fail_msg: >-
+          Полный дамп {{ pg_backup }}/{{ WORKDIR }}/full_dump.sql отсутствует или пуст
+          — запуск апгрейда без валидного дампа запрещён.
+
+    - name: Проверка размера дампа глобальных объектов
+      stat:
+        path: "{{ pg_backup }}/{{ WORKDIR }}/globals.sql"
+        get_checksum: false
+      register: pg_globals_stat
+
+    - name: Дамп глобальных объектов не пуст
+      assert:
+        that: pg_globals_stat.stat.exists and pg_globals_stat.stat.size | int > 0
+        fail_msg: "Дамп глобальных объектов {{ pg_backup }}/{{ WORKDIR }}/globals.sql отсутствует или пуст."
+
+    - name: Карточка бэкапа
+      copy:
+        content: |
+          host:            {{ inventory_hostname }}
+          node_role:       primary
+          created:         {{ ansible_date_time.iso8601 }}
+          old_version:     {{ pg_pgversion_now.stdout | trim }}
+          target_version:  {{ pg_new_version }}
+          extensions:      {{ pg_extensions | join(',') }}
+          backup_mode:     {{ 'script' if is_need_backup | bool else 'existing' }}
+          backup_script:   {{ pg_backup_script }} (rc={{ pg_backup_script_run.rc | default('skipped') }})
+          backup_log:      {{ pg_backup_log_file }}
+          globals_dump:    {{ pg_backup }}/{{ WORKDIR }}/globals.sql
+          full_dump:       {{ pg_backup }}/{{ WORKDIR }}/full_dump.sql
+        dest: "{{ pg_backup }}/{{ WORKDIR }}/backup.info"
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0600"
+
+    - name: Фиксация итога фазы backup
+      set_fact:
+        pg_backup_result: >-
+          workdir={{ pg_backup }}/{{ WORKDIR }},
+          script_mode={{ is_need_backup | bool }},
+          full_dump_size={{ pg_full_dump_stat.stat.size | int }} bytes
