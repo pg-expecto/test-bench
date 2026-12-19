@@ -22,10 +22,9 @@
     - name: Извлечение версии контрольных сумм страниц
       set_fact:
         pg_checksum_version: >-
-          {{ pg_controldata_out.stdout_lines
-             | select('match', '^Data page checksum version:')
-             | first | default('Data page checksum version: unknown')
-             | regex_replace('^Data page checksum version:\\s*', '') | trim }}
+          {{ (pg_controldata_out.stdout_lines
+              | select('match', '^Data page checksum version:')
+              | first | default('')) | regex_replace('^Data page checksum version:', '') | trim }}
 
     - name: Версия контрольных сумм определена однозначно
       assert:
