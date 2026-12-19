@@ -78,8 +78,10 @@ pg_data_conf_files:
   - postgresql.auto.conf
   - pg_ctl.conf
   - start.conf
+
+pg_conf_params_to_comment:
+  # ... существующие репликационные параметры (primary_conninfo, restore_command, ...) ...
   - data_directory
   - hba_file
   - ident_file
   - external_pid_file
-
