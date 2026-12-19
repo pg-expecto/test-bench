@@ -8,7 +8,7 @@
 #   - пакеты старой версии сохранены (нужны pg_upgrade на primary);
 #   - автокластер Debian для новой версии удалён (конфликт порта 5432);
 #   - порт {{ pg_port }} свободен на обоих узлах;
-#   - бинарники новой версии и pg_upgrade на месте.
+#   - бинарники новой версии, pg_upgrade и pg_basebackup на месте.
 # Каталоги данных на этой фазе не изменяются: переименование и initdb
 # выполняются в upgrade.yml (primary) и standby_rebuild.yml (standby).
 # ============================================================================
@@ -46,8 +46,7 @@
 # удаление старых пакетов вручную делает pg_upgrade невозможным.
 # ----------------------------------------------------------------------------
 - name: Проверка наличия пакетов старой версии
-  command: >-
-    dpkg-query -W -f='${Status}' postgresql-{{ pg_old_version }}
+  command: "dpkg-query -W -f='${Status}' postgresql-{{ pg_old_version }}"
   register: pg_old_packages_status
   changed_when: false
   failed_when: false
@@ -91,8 +90,7 @@
 
 - name: Удаление автокластера Debian новой версии
   when: pg_debian_cluster_exists | bool
-  command: >-
-    pg_dropcluster {{ pg_new_version }} {{ pg_debian_cluster }} --stop
+  command: "pg_dropcluster {{ pg_new_version }} {{ pg_debian_cluster }} --stop"
   register: pg_dropcluster_out
 
 - name: Автокластер новой версии удалён штатно
