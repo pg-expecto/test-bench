@@ -218,7 +218,7 @@
         done
         exit $FAIL
       register: pg_ext_install
-      changed_when: pg_ext_install.stdout is search('installed: ')
+      changed_when: "pg_ext_install.stdout is search('installed: ')"
 
     # --------------------------------------------------------------------------
     # 6. pg_upgrade --link (критическая точка)
