@@ -1,8 +1,0 @@
-- name: Автоопределение ролей узлов
-  set_fact:
-    pg_master_detected: >-
-      {{ dict(groups['psql_nodes'] | zip(groups['psql_nodes'] | map('extract', hostvars, 'pg_is_standby')))
-         | dict2items | selectattr('value', 'equalto', false) | map(attribute='key') | first }}
-    pg_slave_detected: >-
-      {{ dict(groups['psql_nodes'] | zip(groups['psql_nodes'] | map('extract', hostvars, 'pg_is_standby')))
-         | dict2items | selectattr('value', 'equalto', true) | map(attribute='key') | first }}
