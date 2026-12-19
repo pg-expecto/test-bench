@@ -1,0 +1,131 @@
+---
+# ============================================================================
+# Фаза: install_extensions — установка пакетов расширений новой версии
+# (оба узла; позиция в main.yml — сразу после upgrade.yml, до start_verify)
+#
+# Источник списка — extensions.txt, сохранённый preflight'ом
+# («Список расширений (до апгрейда)» / «Сохранение списка расширений»),
+# дополненный ручным списком pg_extensions (defaults/main.yml).
+#
+# Почему не в install_new: имена пакетов не совпадают с именами расширений
+# (pg_wait_sampling → pg-wait-sampling), а часть расширений не требует
+# отдельного пакета: plpgsql входит в ядро, pg_stat_statements и прочий
+# contrib — в postgresql-contrib-{{ pg_new_version }} (джоба 1413:
+# "No package matching 'postgresql-18-pg_stat_statements' is available").
+#
+# Логика: решение о пакете принимается по факту наличия .so в каталоге
+# библиотек новой версии. Отсутствующий .so → попытка пакета
+# postgresql-{{ pg_new_version }}-{{ имя с _ → - }}; неудача пакета —
+# WARNING (репозиторий может не иметь пакета под это имя). Финальный
+# assert требует лишь наличия .so — единственного, что нужно постмастеру.
+#
+# Фаза выполняется ПОСЛЕ pg_upgrade: откат здесь невозможен и не нужен,
+# данные уже перенесены --link. Нехватка библиотеки блокирует start_verify
+# (shared_preload_libraries восстанавливается там) — поэтому проверка
+# на месте, до запуска кластера.
+# ============================================================================
+- name: Каталог библиотек новой версии
+  set_fact:
+    pg_libdir: "{{ pg_new_bindir | dirname }}/lib"
+
+- name: Чтение сохранённого списка расширений
+  command: "cat {{ pg_backup }}/{{ WORKDIR }}/extensions.txt"
+  register: pg_ext_list_file
+  changed_when: false
+  failed_when: false
+
+- name: Список расширений из preflight
+  set_fact:
+    pg_extensions_db: >-
+      {{ pg_ext_list_file.stdout_lines | default([])
+         | map('trim')
+         | reject('equalto', '')
+         | select('match', '^[a-zA-Z_][a-zA-Z0-9_]*$')
+         | reject('match', '(?i)^(extname|\\(\\d+ rows?\\)|-+)$')
+         | list | unique }}
+
+- name: Итоговый список расширений (из БД + ручной список)
+  set_fact:
+    pg_extensions_effective: "{{ (pg_extensions_db + (pg_extensions | default([]))) | unique }}"
+
+- name: Список расширений к обеспечению библиотеками
+  debug:
+    msg: "{{ pg_extensions_effective | join(', ') }}"
+
+# ----------------------------------------------------------------------------
+# Первичная проверка: какие .so уже есть в библиотеках новой версии
+# (поставлены ядром, contrib или ранее установленными пакетами).
+# ----------------------------------------------------------------------------
+- name: Проверка библиотек расширений новой версии
+  stat:
+    path: "{{ pg_libdir }}/{{ item }}.so"
+  loop: "{{ pg_extensions_effective }}"
+  loop_control:
+    label: "{{ item }}"
+  register: pg_ext_so_before
+
+- name: Расширения, требующие установки пакета
+  set_fact:
+    pg_extensions_to_install: >-
+      {{ pg_extensions_effective
+         | zip(pg_ext_so_before.results)
+         | selectattr('1.stat.exists', 'equalto', false)
+         | map(attribute='0') | list }}
+
+- name: Расширения, требующие установки пакета (перечень)
+  when: pg_extensions_to_install | length > 0
+  debug:
+    msg: >-
+      Требуется установка: {{ pg_extensions_to_install | join(', ') }}
+      ({{ pg_extensions_effective | length - pg_extensions_to_install | length }}
+      уже обеспечены).
+
+# ----------------------------------------------------------------------------
+# Установка пакетов: по одному, с допуском отсутствия пакета в репозитории.
+# Подчёркивания в имени расширения → дефисы в имени пакета
+# (pg_wait_sampling → pg-wait-sampling).
+# ----------------------------------------------------------------------------
+- name: Установка пакетов расширений новой версии
+  when: pg_extensions_to_install | length > 0
+  apt:
+    name: "postgresql-{{ pg_new_version }}-{{ item | replace('_', '-') }}"
+    state: present
+  loop: "{{ pg_extensions_to_install }}"
+  loop_control:
+    label: "{{ item }}"
+  register: pg_ext_pkg_install
+  ignore_errors: true
+
+- name: Итог попыток установки пакетов
+  when: pg_extensions_to_install | length > 0
+  debug:
+    msg: >-
+      {% for r in pg_ext_pkg_install.results %}
+      {{ r.item }}: {% if r is succeeded %}пакет установлен{% else %}пакет не найден
+      ({{ r.msg | default('нет данных') }}) — потребуется ручное решение{% endif %}
+      {% endfor %}
+
+# ----------------------------------------------------------------------------
+# Финальная проверка: после попыток установки каждый .so должен быть на месте.
+# ----------------------------------------------------------------------------
+- name: Повторная проверка библиотек расширений
+  stat:
+    path: "{{ pg_libdir }}/{{ item }}.so"
+  loop: "{{ pg_extensions_effective }}"
+  loop_control:
+    label: "{{ item }}"
+  register: pg_ext_so_after
+
+- name: Все библиотеки расширений новой версии на месте
+  assert:
+    that: >-
+      {{ pg_ext_so_after.results
+         | selectattr('stat.exists', 'equalto', false) | list | length == 0 }}
+    fail_msg: >-
+      Библиотеки отсутствуют в {{ pg_libdir }}:
+      {% for r in pg_ext_so_after.results if not r.stat.exists %}{{ r.item }}.so {% endfor %}—
+      расширения не будут работать после апгрейда, а start_verify упадёт на
+      восстановлении shared_preload_libraries. Проверьте имена пакетов в
+      репозитории pgdg (имя может отличаться от имени расширения) и либо
+      добавьте корректное имя в pg_extensions, либо установите пакет вручную.
+      Апгрейд данных при этом уже завершён успешно — откат не выполняется.
