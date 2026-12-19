@@ -162,6 +162,17 @@
           В {{ pg_data }} не найдено ни одного конфигурационного файла после
           копирования — проверьте исходное состояние старого каталога.
 
+    - name: Комментирование путевых параметров в конфигурации старого кластера
+      become_user: "{{ pg_os_user }}"
+      shell: |
+        set -uo pipefail
+        find {{ pg_data }}_{{ pg_old_version }} -type f \( -name '*.conf' -o -name '*.conf.*' \) -print0 |
+          xargs -0 -r sed -ri \
+            's|^([[:space:]]*(data_directory|hba_file|ident_file|external_pid_file)[[:space:]]*=.*)$|# \1|'
+      register: pg_old_path_params_commented
+      changed_when: true
+          
+    
     # --------------------------------------------------------------------------
     # 4. Предварительная проверка pg_upgrade --check
     # --------------------------------------------------------------------------
