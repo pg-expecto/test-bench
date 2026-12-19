@@ -78,4 +78,8 @@ pg_data_conf_files:
   - postgresql.auto.conf
   - pg_ctl.conf
   - start.conf
+  - data_directory
+  - hba_file
+  - ident_file
+  - external_pid_file
 
