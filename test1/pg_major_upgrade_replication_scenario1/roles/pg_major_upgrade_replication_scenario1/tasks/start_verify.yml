@@ -1,21 +1,31 @@
 ---
 # ============================================================================
-# Фаза: start_verify — запуск нового primary и подготовка к пересозданию standby
+# Фаза: start_verify — запуск нового primary и верификация (только primary)
 #
-# Предусловия:
-#   - критический участок завершён (upgrade.yml), каталог данных содержит
-#     кластер версии {{ pg_new_version }};
-#   - раскладка WAL восстановлена (pg_data/pg_wal — симлинк на {{ pg_wal }});
-#   - юнит systemd зарегистрирован (systemd.yml), но кластер этой фазой
-#     запускается напрямую через pg_ctl.
+# Предусловия: upgrade.yml отработал штатно (--link выполнен, PG_VERSION = 18,
+# WAL возвращён во внешний каталог, симлинк восстановлен, старый каталог
+# pg_data_17 под маркером «не запускать»).
+#
 # Результат фазы:
-#   - новый primary запущен и подтверждённо отвечает на порту {{ pg_port }};
-#   - версия СУБД соответствует целевой, узел не в recovery;
-#   - параметры репликации активны (wal_level, max_wal_senders, slots);
-#   - в pg_hba.conf есть правило репликации для standby;
-#   - роль репликации существует и имеет нужные атрибуты;
-#   - пароль роли репликации доступен для фазы standby_rebuild;
-#   - физический слот {{ pg_replication_slot }} создан.
+#   - комментированные при upgrade параметры восстановлены в конфигурации
+#     нового кластера (кроме путевых: data_directory, hba_file, ident_file,
+#     external_pid_file — пути нового кластера задаёт -D, восстанавливать
+#     их нельзя — именно это вызвало FATAL «initialized by version 18»);
+#   - primary запущен и отвечает на порту {{ pg_port }};
+#   - версия подтверждена через SQL (PostgreSQL {{ pg_new_version }});
+#   - primary не в recovery;
+#   - shared_preload_libraries активен (библиотеки установлены фазой
+#     install_extensions ДО pg_upgrade — требование --check, джоба 1418);
+#   - слот репликации {{ pg_replication_slot }} создан (standby его
+#     подхватит в standby_rebuild).
+#
+# Урок джобы 1423: запуск выполняется pg_ctl с -w и -l, результат
+# контролируется assert'ом по rc и stderr, затем wait_for на порт.
+# Формальный «ok» задачи запуска без контроля rc — недопустим.
+#
+# Сбой фазы происходит после успешного --link: откат возможен, но не
+# выполняется автоматически (данные уже перенесены). Диагностика —
+# pg_ctl status, {{ pg_log }}/pg_cluster.log.
 # ============================================================================
 - name: Фаза start_verify выполняется только на primary
   when: not pg_is_standby
@@ -24,39 +34,208 @@
     # --------------------------------------------------------------------------
     # 0. Предусловия фазы (fail-fast)
     # --------------------------------------------------------------------------
-    - name: PG_VERSION каталога данных соответствует целевой версии
+    - name: Чтение PG_VERSION нового кластера
       command: cat {{ pg_data }}/PG_VERSION
-      register: pg_start_pgversion
+      register: pg_new_version_actual
       changed_when: false
 
-    - name: Версия нового кластера подтверждена
+    - name: Новый кластер действительно версии {{ pg_new_version }}
       assert:
-        that: pg_start_pgversion.stdout | trim == pg_new_version | string
+        that: pg_new_version_actual.stdout | trim == pg_new_version | string
         fail_msg: >-
-          В {{ pg_data }}/PG_VERSION записано {{ pg_start_pgversion.stdout | trim }},
-          ожидается {{ pg_new_version }} — фаза upgrade.yml не завершилась штатно.
+          PG_VERSION = {{ pg_new_version_actual.stdout | trim }},
+          ожидалась {{ pg_new_version }}. Фаза upgrade не завершена штатно —
+          разберите состояние вручную, запуск кластера запрещён.
 
-    - name: Кластер на входе в фазу остановлен
-      command: "{{ pg_new_bindir }}/pg_isready -p {{ pg_port }}"
-      register: pg_start_isready_guard
-      changed_when: false
-      failed_when: pg_start_isready_guard.rc == 0
-
-    - name: Симлинк WAL на месте перед запуском
+    - name: Каталог старого кластера под маркером «не запускать»
       stat:
-        path: "{{ pg_data }}/pg_wal"
-      register: pg_start_wal_link
+        path: "{{ pg_data }}_{{ pg_old_version }}/DO_NOT_START_UPGRADED_VIA_LINK"
+      register: pg_old_dir_marker
 
-    - name: Раскладка WAL соответствует эталону
+    - name: Маркер старого кластера на месте
       assert:
-        that:
-          - pg_start_wal_link.stat.islnk
-          - pg_start_wal_link.stat.lnk_source == (pg_wal | realpath)
+        that: pg_old_dir_marker.stat.exists
         fail_msg: >-
-          {{ pg_data }}/pg_wal не является симлинком на {{ pg_wal }} —
-          фаза upgrade.yml не восстановила раскладку. Запуск отменён.
+          Маркер DO_NOT_START_UPGRADED_VIA_LINK не найден в
+          {{ pg_data }}_{{ pg_old_version }} — состояние не соответствует
+          успешно завершённому upgrade. Разберите состояние вручную.
 
-    - name: Каталог логов существует
-      file:
-        path: "{{ pg_log }}"
-        state: directory
+    - name: Отсутствие standby.signal на primary
+      stat:
+        path: "{{ pg_data }}/standby.signal"
+      register: pg_primary_signal_check
+
+    - name: standby.signal на primary отсутствует
+      assert:
+        that: not pg_primary_signal_check.stat.exists
+        fail_msg: >-
+          standby.signal найден в {{ pg_data }} — узел уйдёт в recovery
+          при запуске. Удалите сигнал только если точно известно, что это
+          артефакт, иначе разберите состояние вручную.
+
+    - name: Primary действительно остановлен перед запуском
+      command: "{{ pg_new_bindir }}/pg_isready -p {{ pg_port }}"
+      register: pg_primary_start_guard
+      changed_when: false
+      failed_when: pg_primary_start_guard.rc == 0
+
+    # --------------------------------------------------------------------------
+    # 1. Восстановление комментированных параметров (кроме путевых)
+    #
+    # Список строится из pg_conf_params_to_comment (defaults) минус путевые —
+    # новые переменные в defaults не требуются.
+    # Регулярка матчит только строки с пробелом после '#':
+    # ровно так комментирует их sed фазы upgrade. Штатные закомментированные
+    # примеры postgresql.conf (вид "#param = ''" без пробела) не затрагиваются.
+    # --------------------------------------------------------------------------
+    - name: Список параметров для восстановления (без путевых)
+      set_fact:
+        pg_conf_params_to_restore: >-
+          {{ pg_conf_params_to_comment
+             | difference(['data_directory', 'hba_file', 'ident_file', 'external_pid_file']) }}
+
+    - name: Восстановление параметров в конфигурации нового кластера
+      become_user: "{{ pg_os_user }}"
+      shell: |
+        set -uo pipefail
+        find {{ pg_data }} -maxdepth 1 -type f \( -name '*.conf' -o -name '*.conf.*' \) -print0 |
+          xargs -0 -r sed -ri \
+            's@^#[[:space:]]*({{ pg_conf_params_to_restore | join("|") }})[[:space:]]*=@\1=@'
+      register: pg_conf_params_restored
+      changed_when: true
+
+    - name: Активные строки восстановленных параметров
+      become_user: "{{ pg_os_user }}"
+      shell: >-
+        grep -hE '^[[:space:]]*({{ pg_conf_params_to_restore | join("|") }})[[:space:]]*='
+        {{ pg_data }}/*.conf {{ pg_data }}/*.conf.* 2>/dev/null || true
+      register: pg_restored_lines
+      changed_when: false
+
+    - name: Перечень восстановленных строк (контроль глазами)
+      debug:
+        var: pg_restored_lines.stdout_lines
+
+    # --------------------------------------------------------------------------
+    # 2. Запуск primary — правка сбоя 1423
+    # --------------------------------------------------------------------------
+    - name: Запуск нового primary (pg_ctl с ожиданием готовности)
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/pg_ctl start -D {{ pg_data }} -w
+        -t {{ pg_start_stop_timeout }} -l {{ pg_log }}/pg_cluster.log
+      register: pg_primary_start
+      changed_when: true
+
+    - name: Primary запущен штатно
+      assert:
+        that: pg_primary_start.rc == 0
+        fail_msg: >-
+          pg_ctl start вернул rc={{ pg_primary_start.rc }}:
+          {{ pg_primary_start.stderr | default('без diagnostics') }}.
+          Лог сервера: {{ pg_log }}/pg_cluster.log.
+
+    - name: Ожидание готовности primary на порту {{ pg_port }}
+      wait_for:
+        host: 127.0.0.1
+        port: "{{ pg_port }}"
+        state: started
+        timeout: 60
+        msg: >-
+          Порт {{ pg_port }} не открылся за 60 с после pg_ctl start.
+          Лог сервера: {{ pg_log }}/pg_cluster.log.
+
+    # --------------------------------------------------------------------------
+    # 3. Верификация запуска через SQL
+    # --------------------------------------------------------------------------
+    - name: Версия сервера через SQL
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c "SELECT version()"
+      register: pg_server_version_sql
+      changed_when: false
+
+    - name: Версия подтверждена как {{ pg_new_version }}
+      assert:
+        that: "'PostgreSQL {{ pg_new_version }}' in pg_server_version_sql.stdout"
+        fail_msg: >-
+          version() вернул {{ pg_server_version_sql.stdout | trim }},
+          ожидался PostgreSQL {{ pg_new_version }}.
+
+    - name: Primary не в recovery
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c "SELECT pg_is_in_recovery()"
+      register: pg_recovery_check
+      changed_when: false
+
+    - name: Primary в состоянии primary (не recovery)
+      assert:
+        that: (pg_recovery_check.stdout | trim) == 'f'
+        fail_msg: >-
+          pg_is_in_recovery() вернул {{ pg_recovery_check.stdout | trim }} —
+          узел не в роли primary.
+
+    - name: shared_preload_libraries активен
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c "SHOW shared_preload_libraries"
+      register: pg_spl_check
+      changed_when: false
+
+    - name: Список shared_preload_libraries не пуст
+      assert:
+        that: (pg_spl_check.stdout | trim) | length > 0
+        fail_msg: >-
+          shared_preload_libraries пуст после восстановления параметров.
+          Проверьте строки «восстановленных параметров» выше в логе джобы:
+          если список пуст — sed не нашёл активных строк для восстановления,
+          пришлите вывод задачи «Перечень восстановленных строк» и
+          grep по конфигам нового кластера.
+
+    # --------------------------------------------------------------------------
+    # 4. Слот репликации для будущего standby (standby_rebuild)
+    # --------------------------------------------------------------------------
+    - name: Проверка наличия слота репликации
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
+        "SELECT slot_name FROM pg_replication_slots WHERE slot_name = '{{ pg_replication_slot }}'"
+      register: pg_slot_list
+      changed_when: false
+
+    - name: Создание слота репликации
+      when: (pg_slot_list.stdout | trim) == ''
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
+        "SELECT pg_create_physical_replication_slot('{{ pg_replication_slot }}')"
+      register: pg_slot_created
+      changed_when: true
+
+    - name: Слот репликации на месте
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
+        "SELECT slot_name FROM pg_replication_slots WHERE slot_name = '{{ pg_replication_slot }}'"
+      register: pg_slot_final
+      changed_when: false
+
+    - name: Слот {{ pg_replication_slot }} существует
+      assert:
+        that: (pg_slot_final.stdout | trim) == pg_replication_slot
+        fail_msg: >-
+          Слот {{ pg_replication_slot }} не создан:
+          {{ pg_slot_created.stderr | default('без diagnostics') }}.
+          Без слота standby_rebuild не сможет поднять репликацию с
+          primary_slot_name.
+
+    # --------------------------------------------------------------------------
+    # 5. Фиксация итога фазы
+    # --------------------------------------------------------------------------
+    - name: Фиксация итога фазы start_verify
+      set_fact:
+        pg_start_verify_result: >-
+          primary={{ inventory_hostname }}, version={{ pg_server_version_sql.stdout | trim | regex_replace('^PostgreSQL ([0-9.]+).*$', '\1') }},
+          slot={{ pg_replication_slot }} created={{ pg_slot_created is defined and pg_slot_created.changed | default(false) }},
+          shared_preload={{ pg_spl_check.stdout | trim }}
