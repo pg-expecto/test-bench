@@ -1,0 +1,172 @@
+---
+# ============================================================================
+# Фаза: summary — сводка результатов всех фаз
+#
+# Принципы:
+#   - каждый узел сначала фиксирует СВОЮ локальную сводку (факты фаз
+#     распределены по узлам: часть задана только на primary, часть
+#     только на standby);
+#   - затем на primary (run_once) факты обоих узлов агрегируются в единый
+#     отчёт, который сохраняется в {{ pg_backup }}/{{ WORKDIR }}/summary.info
+#     и выводится в лог джобы AWX;
+#   - наличие сводки верифицируется: если критический факт отсутствует
+#     или верификация не подтверждена, фаза завершается ошибкой — сводка
+#     не может напечатать ложное «успешно».
+#
+# Предусловие: все фазы диспетчера до этой завершились успешно
+# (любой assert на предыдущих фазах остановил бы роль раньше).
+# ============================================================================
+- name: Локальная сводка узла (факты фаз, выполненных на нём)
+  set_fact:
+    pg_summary_local:
+      node: "{{ inventory_hostname }}"
+      role: "{{ 'standby' if pg_is_standby | bool else 'primary' }}"
+      old_version: "{{ pg_pgversion_now.stdout | trim | default('n/a') }}"
+      new_version: "{{ pg_new_version }}"
+      preflight: >-
+        {{ (pg_preflight_result | default('') | trim) | regex_replace('\s+', ' ') or '-' }}
+      backup: >-
+        {{ (pg_backup_result | default('') | trim) | regex_replace('\s+', ' ')
+           if not pg_is_standby | bool else 'n/a (фаза на primary)' }}
+      initdb_params: >-
+        {{ (pg_initdb_params_result | default('') | trim) | regex_replace('\s+', ' ')
+           if not pg_is_standby | bool else 'n/a (фаза на primary)' }}
+      stop_cluster: >-
+        {{ (pg_stop_result | default('') | trim) | regex_replace('\s+', ' ') or '-' }}
+      install_new: >-
+        {{ (pg_install_result | default('') | trim) | regex_replace('\s+', ' ') or '-' }}
+      systemd: >-
+        {{ (pg_systemd_result | default('') | trim) | regex_replace('\s+', ' ') or '-' }}
+      upgrade: >-
+        {{ (pg_upgrade_result | default('') | trim) | regex_replace('\s+', ' ')
+           if not pg_is_standby | bool else 'n/a (фаза на primary)' }}
+      start_verify: >-
+        {{ (pg_start_result | default('') | trim) | regex_replace('\s+', ' ')
+           if not pg_is_standby | bool else 'n/a (фаза на primary)' }}
+      maintenance: >-
+        {{ (pg_maintenance_result | default('') | trim) | regex_replace('\s+', ' ')
+           if not pg_is_standby | bool else 'n/a (фаза на primary)' }}
+      extensions: >-
+        {{ (pg_extensions_result | default('') | trim) | regex_replace('\s+', ' ')
+           if not pg_is_standby | bool else 'n/a (фаза на primary)' }}
+      standby_rebuild: >-
+        {{ (pg_standby_rebuild_result | default('') | trim) | regex_replace('\s+', ' ')
+           if pg_is_standby | bool else 'n/a (фаза на standby)' }}
+      verify: >-
+        {{ (pg_verify_result | default('') | trim) | regex_replace('\s+', ' ') or '-' }}
+
+- name: Агрегация фактов узлов на primary
+  run_once: true
+  when: not pg_is_standby | bool
+  set_fact:
+    pg_summary_nodes: >-
+      {{ dict(groups['psql_nodes']
+              | zip(groups['psql_nodes']
+                    | map('extract', hostvars, 'pg_summary_local'))) }}
+
+- name: Контроль целостности сводки — все ключевые факты присутствуют
+  run_once: true
+  when: not pg_is_standby | bool
+  assert:
+    that:
+      - pg_summary_nodes | length == 2
+      - pg_summary_nodes[pg_master_node] is defined
+      - pg_summary_nodes[pg_slave_node] is defined
+      - pg_verify_summary is defined
+      - "'verified_at' in (pg_verify_summary | trim)"
+      - "'system_identifier_matched=true' in (pg_verify_summary | trim)"
+      - "'extensions_matched=true' in (pg_verify_summary | trim)"
+      - "'link=true' in (pg_upgrade_result | default('') | trim)"
+    fail_msg: >-
+      Сводка не может быть построена: отсутствуют факты критических фаз.
+      Список узлов — {{ groups['psql_nodes'] }},
+      verify_summary = {{ pg_verify_summary | default('отсутствует') }}.
+      Запуск прерван до формирования отчёта — состояние стенда не
+      подтверждено как целевое.
+
+- name: Формирование текста сводки
+  run_once: true
+  when: not pg_is_standby | bool
+  set_fact:
+    pg_summary_report: |
+      ============================================================================
+      СВОДКА МАЖОРНОГО ОБНОВЛЕНИЯ КЛАСТЕРА РЕПЛИКАЦИИ (сценарий 1)
+      Стратегия A: pg_upgrade --link на primary + пересоздание standby
+      ============================================================================
+      дата/время (UTC):   {{ ansible_date_time.iso8601 }}
+      проект AWX:         1-test-bench-GitHub
+      inventory:          psql_nodes
+      primary:            {{ pg_master_node }}
+      standby:            {{ pg_slave_node }}
+      целевая версия:     {{ pg_new_version }}
+      режим бэкапа:       {{ 'script (backup.sh)' if is_need_backup | bool else 'existing' }}
+      ----------------------------------------------------------------------------
+      РЕЗУЛЬТАТЫ ФАЗ ПО УЗЛАМ
+      ----------------------------------------------------------------------------
+      {% for node_name in groups['psql_nodes'] | sort %}
+      --- узел: {{ node_name }} ({{ pg_summary_nodes[node_name]['role'] }}) ---
+      {% for phase_name in ['preflight', 'backup', 'initdb_params', 'stop_cluster',
+                            'install_new', 'systemd', 'upgrade', 'start_verify',
+                            'maintenance', 'extensions', 'standby_rebuild', 'verify'] %}
+      {{ phase_name | regex_replace('^(.{16})$', '\1') | pad(18) }}: {{ pg_summary_nodes[node_name][phase_name] }}
+      {% endfor %}
+      {% endfor %}
+      ----------------------------------------------------------------------------
+      ПОДТВЕРЖДЁННОЕ ЦЕЛЕВОЕ СОСТОЯНИЕ (verify)
+      ----------------------------------------------------------------------------
+      {{ (pg_verify_summary | trim) | regex_replace('\s+', ' ') }}
+      ----------------------------------------------------------------------------
+      ИТОГ
+      ----------------------------------------------------------------------------
+      кластер переведён на PostgreSQL {{ pg_new_version }};
+      обе стороны: версия подтверждена, репликация streaming, лаг в допуске,
+      слот {{ pg_replication_slot }} активен, идентификаторы кластера совпадают,
+      состав и версии расширений на обеих сторонах идентичны.
+      старый кластер primary: {{ pg_data }}_{{ pg_old_version }}
+      (маркер .DO_NOT_START_UPGRADED_VIA_LINK; удаление — фаза cleanup, тег cleanup);
+      страховочные дампы: {{ pg_backup }}/{{ WORKDIR }}/full_dump.sql,
+                           {{ pg_backup }}/{{ WORKDIR }}/globals.sql;
+      логи фаз:           {{ pg_backup }}/{{ WORKDIR }}/.
+      ============================================================================
+
+- name: Сохранение сводки в рабочий каталог бэкапа
+  run_once: true
+  when: not pg_is_standby | bool
+  copy:
+    content: "{{ pg_summary_report }}"
+    dest: "{{ pg_backup }}/{{ WORKDIR }}/summary.info"
+    owner: "{{ pg_os_user }}"
+    group: "{{ pg_os_user }}"
+    mode: "0600"
+
+- name: Сводка зафиксирована в файле
+  run_once: true
+  when: not pg_is_standby | bool
+  stat:
+    path: "{{ pg_backup }}/{{ WORKDIR }}/summary.info"
+    get_checksum: false
+  register: pg_summary_file_stat
+
+- name: Файл сводки не пуст
+  run_once: true
+  when: not pg_is_standby | bool
+  assert:
+    that: pg_summary_file_stat.stat.exists and pg_summary_file_stat.stat.size | int > 0
+    fail_msg: >-
+      {{ pg_backup }}/{{ WORKDIR }}/summary.info отсутствует или пуст —
+      проверьте права записи в {{ pg_backup }}.
+
+- name: Вывод сводки в лог джобы AWX
+  run_once: true
+  when: not pg_is_standby | bool
+  debug:
+    msg: "{{ pg_summary_report }}"
+
+- name: Фиксация итога фазы summary
+  set_fact:
+    pg_summary_result: >-
+      node={{ inventory_hostname }},
+      report_file={{ pg_backup }}/{{ WORKDIR }}/summary.info,
+      nodes_reported={{ groups['psql_nodes'] | length }},
+      final_status=SUCCESS
+  when: not pg_is_standby | bool
