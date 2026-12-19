@@ -82,9 +82,9 @@
     - name: Пароль репликации разрешён (credential или файл секрета)
       set_fact:
         pg_sb_repl_password: >-
-          {{ (pg_replication_password | default('')) | length > 0
-             | ternary(pg_replication_password,
-                 (pg_sb_secret_file.content | default('') | b64decode | trim)) }}
+          {{ pg_replication_password | default('')
+             if (pg_replication_password | default('')) | length > 0
+             else (pg_sb_secret_file.content | default('') | b64decode | trim) }}
       no_log: true
 
     - name: Пароль репликации получен
@@ -265,7 +265,7 @@
         pg_sb_in_recovery: "{{ (pg_sb_state.stdout | trim).split('|')[0] | trim }}"
         pg_sb_version_num: "{{ (pg_sb_state.stdout | trim).split('|')[1] | trim }}"
 
-   - name: Standby подтверждён — recovery, версия, streaming
+    - name: Standby подтверждён — recovery, версия, streaming
       assert:
         that:
           - pg_sb_in_recovery == 't'
@@ -276,10 +276,12 @@
           версия {{ pg_new_version }}.
 
     # --------------------------------------------------------------------------
-    # 8. Контроль streaming на primary (до появления записи и нулевого лага)
+    # 8. Контроль streaming на primary (делегируется с узла standby:
+    #    pg_stat_replication существует только на primary, а блок фазы
+    #    выполняется только на standby — проверка идёт через delegate_to)
     # --------------------------------------------------------------------------
     - name: Ожидание состояния streaming на primary
-      when: not pg_is_standby
+      delegate_to: "{{ pg_master_node }}"
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
@@ -291,7 +293,7 @@
       changed_when: false
 
     - name: Ожидание нулевого лага репликации на primary
-      when: not pg_is_standby
+      delegate_to: "{{ pg_master_node }}"
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
