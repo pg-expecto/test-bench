@@ -136,18 +136,15 @@
       register: pg_conf_copied
       changed_when: true
 
-    - name: Комментирование репликационных и восстановительных параметров
-      replace:
-        path: "{{ pg_data }}/{{ conf_file }}"
-        regexp: '^(\s*{{ item | regex_escape }}\s*=.*)$'
-        replace: '# \1'
-      loop: "{{ pg_conf_params_to_comment | product(pg_data_conf_files) | list }}"
-      loop_control:
-        label: "{{ conf_file }} :: {{ item[0] }}"
-      vars:
-        conf_file: "{{ item[1] }}"
-      register: pg_conf_commented
-      changed_when: pg_conf_commented is changed
+    - name: Комментирование параметров в конфигурации нового кластера
+      become_user: "{{ pg_os_user }}"
+      shell: |
+        set -uo pipefail
+        find {{ pg_data }} -maxdepth 1 -type f \( -name '*.conf' -o -name '*.conf.*' \) -print0 |
+          xargs -0 -r sed -ri \
+            's@^([[:space:]]*({{ pg_conf_params_to_comment | join("|") }})[[:space:]]*=.*)$@# \1@'
+      register: pg_new_path_params_commented
+      changed_when: true
 
 
     - name: Список конфигурационных файлов каталога данных
