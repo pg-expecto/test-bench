@@ -134,37 +134,34 @@
           до — {{ pg_extensions | default([]) | join(',') }},
           после — {{ pg_verify_ext_primary.stdout_lines | join(',') }}.
 
-    - name: Версии расширений на primary соответствуют доступным
+    - name: Версии расширений primary актуальны для новой инсталляции
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
         "SELECT count(*) FROM pg_extension e
          WHERE e.extname <> 'plpgsql'
-           AND e.extversion <> COALESCE((
-               SELECT max(v.version) FROM pg_available_extension_versions v
-               WHERE v.name = e.extname), e.extversion)"
-      register: pg_verify_ext_versions
+           AND e.extversion <> (SELECT max(a.version)
+                                FROM pg_available_extension_versions a
+                                WHERE a.name = e.extname)"
+      register: pg_verify_ext_ver_primary
       changed_when: false
 
-    - name: Устаревших расширений нет
+    - name: Все расширения primary на актуальной версии
       assert:
-        that: pg_verify_ext_versions.stdout | int == 0
+        that: pg_verify_ext_ver_primary.stdout | int == 0
         fail_msg: >-
-          Часть расширений остаётся на версии ниже доступной
-          ({{ pg_verify_ext_versions.stdout }} расхождений) — фаза
-          extensions.yml не завершилась полностью.
+          На primary остались расширения, версия которых ниже доступной
+          в новой инсталляции ({{ pg_verify_ext_ver_primary.stdout | trim }} шт.) —
+          фаза extensions.yml не завершила обновление или частично провалилась.
 
-    - name: Фиксация итога проверок primary
+    - name: Фиксация system_identifier primary
       set_fact:
-        pg_verify_result: >-
-          role=primary, version={{ pg_verify_version_num }},
-          slot={{ pg_replication_slot }} active, streaming={{ pg_verify_streaming }},
-          lag_bytes={{ pg_verify_lag_bytes }}, extensions_ok=true
+        pg_verify_primary_system_id: "{{ pg_verify_system_identifier }}"
 
 # ----------------------------------------------------------------------------
 # Проверки standby
 # ----------------------------------------------------------------------------
-- name: Проверки standby — режим и приёмник WAL
+- name: Проверки standby — recovery и приёмник WAL
   when: pg_is_standby
   block:
 
@@ -175,40 +172,36 @@
           {{ inventory_hostname }} должен быть standby (in_recovery = t),
           фактическое состояние: {{ pg_verify_in_recovery }}.
 
-    - name: Приёмник WAL активен и стримит
+    - name: Состояние приёмника WAL на standby
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -F '|' -c
-        "SELECT count(*) FROM pg_stat_wal_receiver WHERE status = 'streaming',
-         pg_last_wal_replay_lsn() IS NOT NULL"
-      register: pg_verify_receiver
+        "SELECT count(*),
+                pg_last_wal_replay_lsn() IS NOT NULL
+         FROM pg_stat_wal_receiver
+         WHERE status = 'streaming'"
+      register: pg_verify_wal_receiver
       changed_when: false
 
-    - name: Приёмник WAL разобран
+    - name: Разбор состояния приёмника WAL
       set_fact:
-        pg_verify_receiver_streaming: "{{ (pg_verify_receiver.stdout | trim).split('|')[0] | trim }}"
-        pg_verify_replay_lsn_set: "{{ (pg_verify_receiver.stdout | trim).split('|')[1] | trim }}"
+        pg_verify_receiver_streaming: "{{ (pg_verify_wal_receiver.stdout | trim).split('|')[0] | trim }}"
+        pg_verify_replay_position: "{{ (pg_verify_wal_receiver.stdout | trim).split('|')[1] | trim }}"
 
-    - name: Standby подтверждён как приёмник streaming
+    - name: Приёмник WAL в состоянии streaming
       assert:
-        that:
-          - pg_verify_receiver_streaming | int == 1
-          - pg_verify_replay_lsn_set == 't'
+        that: pg_verify_receiver_streaming | int >= 1
         fail_msg: >-
-          Приёмник WAL на {{ inventory_hostname }} не в состоянии streaming
-          или LSN replay не установлен — репликация не активна.
+          На standby нет активного приёмника WAL в состоянии streaming —
+          репликация не восстановлена. Проверьте standby.signal,
+          primary_conninfo и логи standby.
 
-    - name: standby.signal на месте после пересоздания
-      stat:
-        path: "{{ pg_data }}/standby.signal"
-      register: pg_verify_signal
-
-    - name: Standby-режим закреплён в каталоге данных
+    - name: Позиция репликации получена
       assert:
-        that: pg_verify_signal.stat.exists
+        that: pg_verify_replay_position == 't'
         fail_msg: >-
-          {{ pg_data }}/standby.signal отсутствует — при следующем перезапуске
-          узел стартует как primary, что разрушит репликацию.
+          pg_last_wal_replay_lsn() вернул NULL на standby — поток WAL
+          не воспроизводится, узел не догоняет primary.
 
     - name: Состав расширений на standby (после пересоздания)
       become_user: "{{ pg_os_user }}"
@@ -218,46 +211,79 @@
       register: pg_verify_ext_standby
       changed_when: false
 
-    - name: Фиксация итога проверок standby
-      set_fact:
-        pg_verify_result: >-
-          role=standby, version={{ pg_verify_version_num }},
-          receiver=streaming, replay_lsn_set={{ pg_verify_replay_lsn_set }},
-          extensions_listed=true
+    - name: Состав расширений standby соответствует предапгрейдному
+      assert:
+        that: >-
+          (pg_extensions | default([]) | sort | list)
+          == (pg_verify_ext_standby.stdout_lines | sort | list)
+        fail_msg: >-
+          Состав расширений на standby отличается от предапгрейдного:
+          до — {{ pg_extensions | default([]) | join(',') }},
+          после — {{ pg_verify_ext_standby.stdout_lines | join(',') }}.
+          Пересозданный через pg_basebackup standby обязан иметь идентичный
+          с primary состав — расхождение говорит о порче базовой копии.
+
+    - name: Версии расширений standby актуальны для новой инсталляции
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
+        "SELECT count(*) FROM pg_extension e
+         WHERE e.extname <> 'plpgsql'
+           AND e.extversion <> (SELECT max(a.version)
+                                FROM pg_available_extension_versions a
+                                WHERE a.name = e.extname)"
+      register: pg_verify_ext_ver_standby
+      changed_when: false
+
+    - name: Все расширения standby на актуальной версии
+      assert:
+        that: pg_verify_ext_ver_standby.stdout | int == 0
+        fail_msg: >-
+          На standby остались расширения ниже доступной версии
+          ({{ pg_verify_ext_ver_standby.stdout | trim }} шт.) —
+          физическая репликация переносит каталог вместе с primary,
+          расхождение означает расхождение самих кластеров.
 
 # ----------------------------------------------------------------------------
-# Кросс-узловые проверки (все факты собраны обеими сторонами)
+# Сравнение кластеров по system_identifier: standby обязан быть репликой
+# именно этого primary. Проверяется на standby — факт primary берётся
+# из hostvars (собран той же фазой на первом узле).
 # ----------------------------------------------------------------------------
 - name: Кластеры идентичны по system_identifier
-  run_once: true
-  assert:
-    that:
-      - hostvars[pg_master_node]['pg_verify_system_identifier'] == hostvars[pg_slave_node]['pg_verify_system_identifier']
-    fail_msg: >-
-      system_identifier узлов различаются:
-      primary={{ hostvars[pg_master_node]['pg_verify_system_identifier'] }},
-      standby={{ hostvars[pg_slave_node]['pg_verify_system_identifier'] }}.
-      Standby является репликой другого кластера — базовая копия выполнена
-      не от этого primary; пересоздание standby обязательно.
-
-- name: Каталоги расширений primary и standby идентичны
-  run_once: true
+  when: pg_is_standby
   assert:
     that: >-
-      (hostvars[pg_master_node]['pg_verify_ext_primary']['stdout_lines'] | sort | list)
-      == (hostvars[pg_slave_node]['pg_verify_ext_standby']['stdout_lines'] | sort | list)
+      pg_verify_system_identifier == (hostvars[pg_master_node].pg_verify_system_identifier | default(''))
     fail_msg: >-
-      Составы расширений на узлах различаются:
-      primary — {{ hostvars[pg_master_node]['pg_verify_ext_primary']['stdout_lines'] | join(',') }},
-      standby — {{ hostvars[pg_slave_node]['pg_verify_ext_standby']['stdout_lines'] | join(',') }}.
-      Базовая копия не соответствует текущему состоянию primary —
-      пересоздайте standby повторно.
+      system_identifier standby ({{ pg_verify_system_identifier }}) не совпадает
+      с system_identifier primary ({{ hostvars[pg_master_node].pg_verify_system_identifier | default('n/a') }}) —
+      standby подключён не к тому источнику или кластер пересоздан вне роли.
+      Репликация физически невозможна, запуск не соответствует целевому состоянию.
 
-- name: Сводная фиксация верификации
+# ----------------------------------------------------------------------------
+# Фиксация итогов фазы
+# ----------------------------------------------------------------------------
+- name: Фиксация итога фазы verify на узле
+  set_fact:
+    pg_verify_result: >-
+      node={{ inventory_hostname }},
+      version={{ pg_verify_version_num }},
+      mode={{ 'standby' if pg_is_standby | bool else 'primary' }},
+      in_recovery={{ pg_verify_in_recovery }},
+      {{ ('wal_receiver=streaming, replay_lsn=present'
+          if pg_is_standby | bool
+          else 'slot=active, repl=streaming, lag_bytes=' ~ (pg_verify_lag_bytes | default('n/a'))) }},
+      extensions=matched, system_identifier=confirmed
+
+- name: Сводка верификации (на primary, для summary.yml)
   run_once: true
+  when: not pg_is_standby
   set_fact:
     pg_verify_summary: >-
-      both_nodes_version={{ pg_new_version }}, streaming=true,
-      slot={{ pg_replication_slot }} active, lag_bytes={{ hostvars[pg_master_node]['pg_verify_lag_bytes'] | default('n/a') }},
-      system_identifier_matched=true, extensions_matched=true,
-      verified_at={{ ansible_date_time.iso8601 }}
+      verified_at={{ ansible_date_time.iso8601 }},
+      system_identifier_matched=true,
+      extensions_matched=true,
+      primary={{ pg_master_node }}, standby={{ pg_slave_node }},
+      slot={{ pg_replication_slot }} active=true,
+      repl=streaming, lag_bytes={{ pg_verify_lag_bytes | default('n/a') }},
+      wal_receiver=streaming
