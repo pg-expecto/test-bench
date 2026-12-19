@@ -1,0 +1,249 @@
+---
+# ============================================================================
+# Фаза: cleanup — удаление старого кластера и пакетов (только по тегу)
+#
+# Фаза выполняется ТОЛЬКО при явном запуске с тегом cleanup:
+#   ansible-playbook pg_major_upgrade_replication_scenario1.yml --tags cleanup
+#   (или отдельный Job Template AWX с тегом cleanup)
+# Обычный запуск роли (без тегов) эту фазу пропускает.
+#
+# Что удаляется:
+#   - на primary: каталог старого кластера {{ pg_data }}_{{ pg_old_version }}
+#     (обработан pg_upgrade --link, помечен маркером .DO_NOT_START_UPGRADED_VIA_LINK);
+#   - на обоих узлах (опционально, pg_cleanup_packages = true):
+#     пакеты PostgreSQL {{ pg_old_version }} и юнит systemd старой версии.
+#
+# Что НЕ удаляется:
+#   - рабочий каталог {{ pg_backup }}/{{ WORKDIR }}: страховочные дампы
+#     (full_dump.sql, globals.sql) и логи остаются на стенде до решения DBA;
+#   - системный бэкап backup.sh и его лог — не принадлежат этой роли.
+#
+# Безопасность удаления каталога при --link:
+#   жёсткие ссылки, созданные pg_upgrade, уменьшают счётчик ссылок на inode,
+#   но не повреждают файлы нового кластера: удаление имени файла в старом
+#   каталоге не затрагивает данные, на которые указывает другое имя.
+#   Гарантия безопасности — трёхступенчатые guard-проверки до удаления.
+# ============================================================================
+- name: Фаза cleanup выполняется только по явному тегу
+  tags: [never, cleanup]
+  block:
+
+    # --------------------------------------------------------------------------
+    # 0. Guard-проверки перед любым удалением (fail-fast)
+    #    Все три проверки обязательны: каталог удаляется только когда
+    #    подтверждено, что новая версия работает и верифицирована.
+    # --------------------------------------------------------------------------
+    - name: Файл сводки последнего успешного прогона существует
+      stat:
+        path: "{{ pg_backup }}/{{ WORKDIR }}/summary.info"
+      register: pg_cleanup_summary_stat
+
+    - name: Сводка успешного апгрейда на месте
+      assert:
+        that: pg_cleanup_summary_stat.stat.exists
+        fail_msg: >-
+          {{ pg_backup }}/{{ WORKDIR }}/summary.info не найден —
+          очистка возможна только после успешного завершения апгрейда.
+          Если апгрейд выполнялся этой ролью, сводка обязана существовать;
+          её отсутствие — признак ручного вмешательства или сбоя.
+
+    - name: Новый кластер запущен и отвечает
+      become_user: "{{ pg_os_user }}"
+      command: "{{ pg_new_bindir }}/pg_isready -p {{ pg_port }}"
+      register: pg_cleanup_isready
+      changed_when: false
+
+    - name: Новый кластер подтверждённо работает
+      assert:
+        that: pg_cleanup_isready.rc == 0
+        fail_msg: >-
+          Кластер {{ pg_new_version }} на {{ inventory_hostname }} не отвечает —
+          удаление старого каталога отменено. Сначала восстановите
+          работоспособность нового кластера.
+
+    - name: Версия работающего кластера соответствует целевой
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
+        "SELECT current_setting('server_version_num')::int / 10000"
+      register: pg_cleanup_version
+      changed_when: false
+
+    - name: Работает именно кластер {{ pg_new_version }}
+      assert:
+        that: pg_cleanup_version.stdout | trim | int == pg_new_version | int
+        fail_msg: >-
+          На порту {{ pg_port }} отвечает версия {{ pg_cleanup_version.stdout | trim }},
+          а не {{ pg_new_version }} — удаление отменено: нельзя удалять старый
+          каталог, пока не подтверждено, что целевая версия запущена.
+
+    - name: Фактический каталог данных работающего кластера совпадает с конфигурацией
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
+        "SELECT current_setting('data_directory')"
+      register: pg_cleanup_datadir
+      changed_when: false
+
+    - name: data_directory подтверждён перед удалением старого каталога
+      assert:
+        that: pg_cleanup_datadir.stdout | trim == pg_data
+        fail_msg: >-
+          Работающий кластер использует data_directory = {{ pg_cleanup_datadir.stdout | trim }},
+          а конфигурация указывает {{ pg_data }} — расхождение запрещает
+          удаление: под защитой может оказаться не тот каталог.
+
+    # --------------------------------------------------------------------------
+    # 1. Удаление старого каталога данных — только на primary
+    #    Standby не имеет старого каталога: он был очищен и пересоздан
+    #    pg_basebackup фазой standby_rebuild.yml.
+    # --------------------------------------------------------------------------
+    - name: Старый каталог данных присутствует на primary
+      when: not pg_is_standby
+      stat:
+        path: "{{ pg_data }}_{{ pg_old_version }}"
+      register: pg_cleanup_old_dir
+
+    - name: Маркер небезопасности подтверждает происхождение каталога
+      when: not pg_is_standby
+      stat:
+        path: "{{ pg_data }}_{{ pg_old_version }}/.DO_NOT_START_UPGRADED_VIA_LINK"
+      register: pg_cleanup_marker_stat
+
+    - name: Старый каталог идентифицирован как обработанный pg_upgrade --link
+      when: not pg_is_standby
+      assert:
+        that:
+          - pg_cleanup_old_dir.stat.exists
+          - pg_cleanup_marker_stat.stat.exists
+        fail_msg: >-
+          Каталог {{ pg_data }}_{{ pg_old_version }} не найден или не содержит
+          маркера .DO_NOT_START_UPGRADED_VIA_LINK. Удаление отменено:
+          без маркера роль не отличит каталог, обработанный pg_upgrade,
+          от произвольного кластера {{ pg_old_version }}.
+
+    - name: Репликация streaming (последний контроль перед удалением)
+      when: not pg_is_standby
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
+        "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'"
+      register: pg_cleanup_streaming
+      changed_when: false
+
+    - name: Репликация подтверждена — удаление безопасно
+      when: not pg_is_standby
+      assert:
+        that: pg_cleanup_streaming.stdout | int >= 1
+        fail_msg: >-
+          Репликация не в состоянии streaming — удаление старого каталога
+          отменено: для восстановления standby может понадобиться старый
+          кластер или его дампы.
+
+    - name: Удаление старого каталога данных (primary)
+      when: not pg_is_standby
+      file:
+        path: "{{ pg_data }}_{{ pg_old_version }}"
+        state: absent
+      register: pg_cleanup_old_removed
+
+    - name: Старый каталог удалён штатно
+      when: not pg_is_standby
+      assert:
+        that: pg_cleanup_old_removed is succeeded
+        fail_msg: >-
+          Не удалось удалить {{ pg_data }}_{{ pg_old_version }} на
+          {{ inventory_hostname }} — проверьте процессы, удерживающие файлы,
+          и права на каталог.
+
+    - name: Старый каталог на standby отсутствует по дизайну сценария
+      when: pg_is_standby
+      debug:
+        msg: >-
+          На standby старый каталог не сохраняется: фаза standby_rebuild.yml
+          очистила {{ pg_data }} и пересоздала его через pg_basebackup.
+          Удалять нечего — узел уже на целевой версии.
+
+    # --------------------------------------------------------------------------
+    # 2. Пакеты старой версии и юнит systemd (опционально, оба узла)
+    #    По умолчанию pg_cleanup_packages = false: пакеты старой версии
+    #    остаются — они не мешают работе и являются последним средством
+    #    восстановления (pg_upgrade использует их только на этапе миграции).
+    # --------------------------------------------------------------------------
+    - name: Удаление пакетов старой версии (pg_cleanup_packages = true)
+      when: pg_cleanup_packages | default(false) | bool
+      apt:
+        name:
+          - postgresql-{{ pg_old_version }}
+          - postgresql-client-{{ pg_old_version }}
+          - postgresql-contrib-{{ pg_old_version }}
+        state: absent
+        purge: true
+      register: pg_cleanup_old_packages
+
+    - name: Пакеты старой версии удалены штатно
+      when: pg_cleanup_packages | default(false) | bool
+      assert:
+        that: pg_cleanup_old_packages is succeeded
+        fail_msg: >-
+          Не удалось удалить пакеты postgresql-{{ pg_old_version }} на
+          {{ inventory_hostname }} — проверьте вывод apt. Данные каталогов
+          /etc/postgresql/{{ pg_old_version }} удалены ключом purge.
+
+    - name: Автокластер Debian старой версии отсутствует после удаления пакетов
+      when: pg_cleanup_packages | default(false) | bool
+      command: pg_lsclusters --no-header
+      register: pg_cleanup_lsclusters
+      changed_when: false
+      failed_when: false
+
+    - name: Контроль отсутствия автокластера старой версии
+      when: pg_cleanup_packages | default(false) | bool
+      assert:
+        that: >-
+          pg_cleanup_lsclusters.stdout_lines | default([])
+          | select('search', '^' ~ pg_old_version ~ '\\s')
+          | list | length == 0
+        fail_msg: >-
+          В pg_lsclusters остался кластер {{ pg_old_version }} на
+          {{ inventory_hostname }} — проверьте состояние и удалите вручную.
+
+    # --------------------------------------------------------------------------
+    # 3. Юнит systemd старой версии (опционально, вместе с пакетами)
+    # --------------------------------------------------------------------------
+    - name: Юнит старой версии присутствует
+      when: pg_cleanup_packages | default(false) | bool
+      stat:
+        path: "/etc/systemd/system/postgresql-{{ pg_old_version }}.service"
+      register: pg_cleanup_old_unit
+
+    - name: Удаление юнита старой версии
+      when:
+        - pg_cleanup_packages | default(false) | bool
+        - pg_cleanup_old_unit.stat.exists
+      file:
+        path: "/etc/systemd/system/postgresql-{{ pg_old_version }}.service"
+        state: absent
+      register: pg_cleanup_old_unit_removed
+
+    - name: Перезагрузка конфигурации systemd после удаления юнита
+      when: pg_cleanup_old_unit_removed is not skipped
+      systemd:
+        daemon_reload: true
+
+    # --------------------------------------------------------------------------
+    # 4. Фиксация итога фазы cleanup (в лог и в сводку)
+    # --------------------------------------------------------------------------
+    - name: Фиксация итога фазы cleanup
+      set_fact:
+        pg_cleanup_result: >-
+          node={{ inventory_hostname }},
+          old_dir_removed={{ (not pg_is_standby) and (pg_cleanup_old_dir.stat.exists | default(false)) }},
+          packages_removed={{ pg_cleanup_packages | default(false) | bool }},
+          dumps_kept={{ pg_backup }}/{{ WORKDIR }}, finished_at={{ ansible_date_time.iso8601 }}
+
+    - name: Итог очистки в лог джобы
+      debug:
+        msg: >-
+          CLEANUP завершён на {{ inventory_hostname }}:
+          {{ pg_cleanup_result }}
