@@ -74,6 +74,8 @@
 # Автокластер Debian: установка postgresql-{{ pg_new_version }} создаёт
 # кластер {{ pg_debian_cluster }} с конфигурацией по умолчанию и портом 5432.
 # Он должен быть удалён до запуска нового кластера — иначе конфликт порта.
+# Регулярки детектора записаны в ДВОЙНЫХ кавычках YAML: только в этом
+# контексте \\s схлопывается в \s до попадания в select('search', ...).
 # ----------------------------------------------------------------------------
 - name: Список автокластеров Debian
   command: pg_lsclusters --no-header
@@ -83,10 +85,9 @@
 
 - name: Автокластер новой версии присутствует
   set_fact:
-    pg_debian_cluster_exists: >-
-      {{ pg_lsclusters_out.stdout_lines
-         | select('search', '^' ~ pg_new_version ~ '\\s+' ~ pg_debian_cluster ~ '\\s')
-         | list | length > 0 }}
+    pg_debian_cluster_exists: "{{ pg_lsclusters_out.stdout_lines
+      | select('search', '^' ~ pg_new_version ~ '\\s+' ~ pg_debian_cluster ~ '\\s')
+      | list | length > 0 }}"
 
 - name: Удаление автокластера Debian новой версии
   when: pg_debian_cluster_exists | bool
@@ -108,10 +109,9 @@
 
 - name: Контроль отсутствия автокластера новой версии
   assert:
-    that: >-
-      pg_lsclusters_after.stdout_lines
+    that: "{{ pg_lsclusters_after.stdout_lines
       | select('search', '^' ~ pg_new_version ~ '\\s+' ~ pg_debian_cluster ~ '\\s')
-      | list | length == 0
+      | list | length == 0 }}"
     fail_msg: >-
       Автокластер {{ pg_new_version }}/{{ pg_debian_cluster }} не удалён
       на {{ inventory_hostname }} — возможен конфликт порта {{ pg_port }}.
