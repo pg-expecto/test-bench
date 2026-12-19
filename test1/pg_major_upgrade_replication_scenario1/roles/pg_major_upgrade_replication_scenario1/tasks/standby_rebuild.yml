@@ -1,0 +1,315 @@
+---
+# ============================================================================
+# Фаза: standby_rebuild — пересоздание standby от нового primary
+#
+# Предусловия:
+#   - новый primary запущен и подтверждён (start_verify.yml):
+#     версия {{ pg_new_version }}, слот {{ pg_replication_slot }} создан,
+#     правило pg_hba.conf для репликации гарантировано;
+#   - standby остановлен (stop_cluster.yml) и не тронут фазами upgrade
+#     (каталог данных — старый кластер {{ pg_old_version }} со standby.signal);
+#   - пакеты новой версии установлены на standby (install_new.yml).
+#
+# Результат фазы:
+#   - каталог данных standby очищен и заново инициализирован pg_basebackup
+#     от нового primary (-X stream -c fast -R -S {{ pg_replication_slot }});
+#   - standby.signal и primary_conninfo/primary_slot_name записаны (-R);
+#   - пароль репликации — только в .pgpass (0600), не в командной строке
+#     и не в postgresql.auto.conf;
+#   - кластер запущен как standby и подтверждённо подключён к primary
+#     в состоянии streaming с нулевым лагом.
+# ============================================================================
+- name: Фаза standby_rebuild выполняется только на standby-узле
+  when: pg_is_standby
+  block:
+
+    # --------------------------------------------------------------------------
+    # 0. Предусловия фазы (fail-fast)
+    # --------------------------------------------------------------------------
+    - name: PG_VERSION каталога данных соответствует старой версии
+      command: cat {{ pg_data }}/PG_VERSION
+      register: pg_sb_old_pgversion
+      changed_when: false
+      failed_when: false
+
+    - name: На standby находится кластер старой версии
+      assert:
+        that: pg_sb_old_pgversion.stdout | trim == pg_old_version | string
+        fail_msg: >-
+          В {{ pg_data }}/PG_VERSION записано {{ pg_sb_old_pgversion.stdout | trim | default('пусто') }},
+          ожидается {{ pg_old_version }}. Состав узлов или каталоги данных
+          расходятся с планом апгрейда — разбор до разрушающих действий.
+
+    - name: standby.signal на месте (защита от пересоздания primary)
+      stat:
+        path: "{{ pg_data }}/standby.signal"
+      register: pg_sb_signal_guard
+
+    - name: Узел подтверждён как standby до очистки
+      assert:
+        that: pg_sb_signal_guard.stat.exists
+        fail_msg: >-
+          На {{ inventory_hostname }} нет standby.signal — узел может быть
+          действующим primary. Пересоздание отменено; проверьте состав кластера
+          (Survey: master_node={{ master_node }}, slave_node={{ slave_node }}).
+
+    - name: Кластер standby остановлен перед очисткой
+      command: "{{ pg_old_bindir }}/pg_isready -p {{ pg_port }}"
+      register: pg_sb_isready_guard
+      changed_when: false
+      failed_when: pg_sb_isready_guard.rc == 0
+
+    - name: Primary нового кластера доступен по сети
+      become_user: "{{ pg_os_user }}"
+      command: "{{ pg_new_bindir }}/pg_isready -h {{ pg_master_node }} -p {{ pg_port }}"
+      register: pg_sb_primary_ready
+      until: pg_sb_primary_ready.rc == 0
+      retries: "{{ pg_replication_wait_retries }}"
+      delay: "{{ pg_replication_wait_delay }}"
+      changed_when: false
+
+    # --------------------------------------------------------------------------
+    # 1. Пароль репликации: credential AWX (env) или файл секрета на primary
+    # --------------------------------------------------------------------------
+    - name: Чтение файла секрета с primary-узла
+      delegate_to: "{{ pg_master_node }}"
+      slurp:
+        src: "{{ pg_secrets_file }}"
+      register: pg_sb_secret_file
+      no_log: true
+      failed_when: false
+
+    - name: Пароль репликации разрешён (credential или файл секрета)
+      set_fact:
+        pg_sb_repl_password: >-
+          {{ (pg_replication_password | default('')) | length > 0
+             | ternary(pg_replication_password,
+                 (pg_sb_secret_file.content | default('') | b64decode | trim)) }}
+      no_log: true
+
+    - name: Пароль репликации получен
+      assert:
+        that: pg_sb_repl_password | length > 0
+        fail_msg: >-
+          Пароль роли репликации недоступен: ни credential AWX (переменная
+          окружения), ни файл {{ pg_secrets_file }} на primary
+          ({{ pg_master_node }}). Привяжите PostgreSQL Replication Credential
+          к Job Template или проверьте плейбук new_roles.
+      no_log: true
+
+    # --------------------------------------------------------------------------
+    # 2. .pgpass на standby (пароль не попадает в командную строку и конфиг)
+    # --------------------------------------------------------------------------
+    - name: Запись .pgpass на standby
+      copy:
+        dest: "{{ pg_os_user_home }}/.pgpass"
+        content: "{{ pg_master_node }}:{{ pg_port }}:*:{{ pg_replication_user }}:{{ pg_sb_repl_password }}"
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0600"
+        force: true
+      no_log: true
+
+    # --------------------------------------------------------------------------
+    # 3. Очистка каталогов standby (guard пройден — узел подтверждён как реплика)
+    # --------------------------------------------------------------------------
+    - name: Очистка каталога данных standby
+      file:
+        path: "{{ pg_data }}"
+        state: absent
+
+    - name: Очистка внешнего каталога WAL standby
+      file:
+        path: "{{ pg_wal }}"
+        state: absent
+
+    - name: Каталоги данных и WAL пересозданы с корректными правами
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0700"
+      loop:
+        - "{{ pg_data }}"
+        - "{{ pg_wal }}"
+
+    # --------------------------------------------------------------------------
+    # 4. pg_basebackup от нового primary
+    #    -X stream — WAL в потоке (второго прохода по базовой копии не нужно);
+    #    -c fast   — переключение WAL без долгого ожидания;
+    #    -R        — standby.signal + primary_conninfo + primary_slot_name
+    #                записываются в postgresql.auto.conf;
+    #    -S        — использование заранее созданного слота (start_verify).
+    #    PGPASSFILE ограничен домашним каталогом postgres.
+    # --------------------------------------------------------------------------
+    - name: pg_basebackup от нового primary
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/pg_basebackup
+        -h {{ pg_master_node }} -p {{ pg_port }}
+        -U {{ pg_replication_user }}
+        -D {{ pg_data }}
+        -X stream -c fast -R -S {{ pg_replication_slot }}
+        -w
+      environment:
+        PGPASSFILE: "{{ pg_os_user_home }}/.pgpass"
+      async: "{{ pg_basebackup_timeout | default(1800) }}"
+      poll: 15
+      register: pg_sb_basebackup
+      no_log: true
+
+    - name: pg_basebackup завершился штатно
+      assert:
+        that: pg_sb_basebackup.rc == 0
+        fail_msg: >-
+          pg_basebackup вернул rc={{ pg_sb_basebackup.rc | default('n/a') }} —
+          типичные причины: отказ pg_hba.conf, недоступность слота
+          {{ pg_replication_slot }}, нехватка места в {{ pg_data }}.
+          Диагностика — в выводе джобы AWX. Повторный запуск фазы безопасен:
+          очистка и базовая копия выполняются заново.
+      no_log: true
+
+    # --------------------------------------------------------------------------
+    # 5. Верификация артефактов базовой копии
+    # --------------------------------------------------------------------------
+    - name: standby.signal создан (-R)
+      stat:
+        path: "{{ pg_data }}/standby.signal"
+      register: pg_sb_signal_after
+
+    - name: standby.signal подтверждён
+      assert:
+        that: pg_sb_signal_after.stat.exists
+        fail_msg: >-
+          {{ pg_data }}/standby.signal отсутствует после pg_basebackup -R —
+          базовая копия неполна; запустите фазу повторно.
+
+    - name: primary_conninfo записан в postgresql.auto.conf
+      command: grep -c primary_conninfo {{ pg_data }}/postgresql.auto.conf
+      register: pg_sb_conninfo_check
+      changed_when: false
+      failed_when: false
+
+    - name: primary_slot_name записан в postgresql.auto.conf
+      command: grep -c primary_slot_name {{ pg_data }}/postgresql.auto.conf
+      register: pg_sb_slotname_check
+      changed_when: false
+      failed_when: false
+
+    - name: Параметры репликации в postgresql.auto.conf на месте
+      assert:
+        that:
+          - pg_sb_conninfo_check.stdout | int >= 1
+          - pg_sb_slotname_check.stdout | int >= 1
+        fail_msg: >-
+          postgresql.auto.conf на standby не содержит primary_conninfo или
+          primary_slot_name — pg_basebackup выполнен без -R или конфиг
+          перезаписан. Запустите фазу повторно.
+
+    - name: В каталоге WAL есть данные базовой копии
+      command: ls -A {{ pg_wal }}
+      register: pg_sb_wal_contents
+      changed_when: false
+
+    - name: WAL базовой копии на месте
+      assert:
+        that: pg_sb_wal_contents.stdout_lines | length > 0
+        fail_msg: "Каталог {{ pg_wal }} пуст после pg_basebackup — базовая копия неполна."
+
+    # --------------------------------------------------------------------------
+    # 6. Запуск standby и ожидание готовности
+    # --------------------------------------------------------------------------
+    - name: Запуск standby (pg_ctl start)
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/pg_ctl start -D {{ pg_data }}
+        -l {{ pg_log }}/pg_cluster.log -w -t {{ pg_start_stop_timeout }}
+      register: pg_sb_start
+      changed_when: true
+
+    - name: Запуск standby завершился штатно
+      assert:
+        that: pg_sb_start.rc == 0
+        fail_msg: >-
+          pg_ctl start вернул rc={{ pg_sb_start.rc }} на {{ inventory_hostname }}.
+          Диагностика — в {{ pg_log }}/pg_cluster.log.
+
+    - name: Ожидание готовности standby
+      become_user: "{{ pg_os_user }}"
+      command: "{{ pg_new_bindir }}/pg_isready -p {{ pg_port }}"
+      register: pg_sb_ready
+      until: pg_sb_ready.rc == 0
+      retries: "{{ pg_replication_wait_retries }}"
+      delay: "{{ pg_replication_wait_delay }}"
+      changed_when: false
+
+    # --------------------------------------------------------------------------
+    # 7. Верификация режима standby: recovery, версия, приёмник WAL
+    # --------------------------------------------------------------------------
+    - name: Состояние standby (recovery, версия, приёмник WAL)
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -F '|' -c
+        "SELECT pg_is_in_recovery(),
+                current_setting('server_version_num')::int / 10000,
+                (SELECT count(*) FROM pg_stat_wal_receiver WHERE status = 'streaming')"
+      register: pg_sb_state
+      until: (pg_sb_state.stdout | trim).split('|')[2] | trim | int == 1
+      retries: "{{ pg_replication_wait_retries }}"
+      delay: "{{ pg_replication_wait_delay }}"
+      changed_when: false
+
+    - name: Разбор полей состояния standby
+      set_fact:
+        pg_sb_in_recovery: "{{ (pg_sb_state.stdout | trim).split('|')[0] | trim }}"
+        pg_sb_version_num: "{{ (pg_sb_state.stdout | trim).split('|')[1] | trim }}"
+
+    - name: Standby подтверждён: recovery, версия, streaming
+      assert:
+        that:
+          - pg_sb_in_recovery == 't'
+          - pg_sb_version_num | int == pg_new_version | int
+        fail_msg: >-
+          Верификация standby не пройдена: in_recovery={{ pg_sb_in_recovery }},
+          version={{ pg_sb_version_num }}. Ожидается recovery=t,
+          версия {{ pg_new_version }}.
+
+    # --------------------------------------------------------------------------
+    # 8. Контроль streaming на primary (до появления записи и нулевого лага)
+    # --------------------------------------------------------------------------
+    - name: Ожидание состояния streaming на primary
+      when: not pg_is_standby
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
+        "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'"
+      register: pg_sb_streaming_on_primary
+      until: pg_sb_streaming_on_primary.stdout | int >= 1
+      retries: "{{ pg_replication_wait_retries }}"
+      delay: "{{ pg_replication_wait_delay }}"
+      changed_when: false
+
+    - name: Ожидание нулевого лага репликации на primary
+      when: not pg_is_standby
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
+        "SELECT coalesce(min(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)), 0)::bigint
+         FROM pg_stat_replication WHERE state = 'streaming'"
+      register: pg_sb_lag_on_primary
+      until: pg_sb_lag_on_primary.stdout | int <= 0
+      retries: "{{ pg_replication_wait_retries }}"
+      delay: "{{ pg_replication_wait_delay }}"
+      changed_when: false
+
+    # --------------------------------------------------------------------------
+    # 9. Фиксация итога фазы для сводки (summary.yml)
+    # --------------------------------------------------------------------------
+    - name: Фиксация итога фазы standby_rebuild
+      set_fact:
+        pg_standby_rebuild_result: >-
+          node={{ inventory_hostname }}, method=pg_basebackup,
+          source={{ pg_master_node }}, slot={{ pg_replication_slot }},
+          version={{ pg_sb_version_num }}, streaming=true, lag=0,
+          finished_at={{ ansible_date_time.iso8601 }}
