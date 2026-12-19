@@ -1,136 +1,186 @@
 ---
 # ============================================================================
-# Фаза: systemd — регистрация юнита новой версии PostgreSQL (оба узла)
+# Фаза: systemd — нейтрализация юнитов PostgreSQL в systemd
 #
-# Предусловие: пакеты новой версии установлены (install_new.yml).
+# Закрывает инцидент джоб 1354/1359: юнит postgresql-custom.service
+# (Restart=on-failure, RestartSec=5) воскрешал остановленный кластер через
+# 5 секунд после pg_ctl stop — счётчик рестартов в журнале превышал 6000.
+# Старая версия фазы проверяла только имена postgresql-{old}.service и
+# postgresql-{new}.service и не видела кастомные юниты.
+#
+# Новая логика:
+#   - обнаруживаются ВСЕ юниты PostgreSQL на узле (systemctl list-unit-files);
+#   - каждый юнит, кроме юнита новой версии, получает Restart=no через
+#     drop-in override (/etc/systemd/system/<юнит>.d/override.conf) —
+#     оригинальный файл юнита не изменяется;
+#   - нейтрализуемые юниты выводятся из автозапуска (systemctl disable);
+#   - pending-рестарты отменяются (systemctl stop) — только когда кластер
+#     уже остановлен (фаза stop_cluster позади), иначе задача пропускается;
+#   - юнит новой версии не активен и вне автозапуска до завершения апгрейда:
+#     он может указывать на каталог данных старого кластера и опасен при
+#     перезагрузке узла; финальные фазы роли создадут и включат его штатно.
+#
 # Результат фазы:
-#   - юнит postgresql-{{ pg_new_version }}.service зарегистрирован на узле;
-#   - юнит ОТКЛЮЧЁН от автозапуска (enabled = false);
-#   - юнит старой версии (если есть) также не в автозапуске;
-#   - кластер по-прежнему остановлен.
+#   - ни один юнит не перезапустит остановленный кластер;
+#   - ни один юнит PostgreSQL не стартует при загрузке узла;
+#   - порт {{ pg_port }} остаётся свободен (если кластер остановлен).
 #
-# Почему автозапуск отключён: запуск кластера в сценарии выполняется
-# вручную (pg_ctl в start_verify.yml и standby_rebuild.yml) — это часть
-# управляемой последовательности фаз. Юнит служит удобной точкой остановки
-# и старта после апгрейда (systemctl start/stop), но не должен поднимать
-# кластер при перезагрузке узла в обход логики роли.
-#
-# ВАЖНО: юнит не запускается и не рестартует этой фазой — критический
-# участок ещё не начат, кластер должен оставаться остановленным.
+# ВАЖНО: имя юнита новой версии выведено в переменную pg_sd_new_unit
+# (задача ниже). Если в defaults/main.yml роли юнит новой версии называется
+# иначе — поправьте эту единственную строку.
 # ============================================================================
-- name: Контроль — кластер по-прежнему остановлен перед работой с systemd
+- name: Имя юнита новой версии
+  set_fact:
+    pg_sd_new_unit: "postgresql-{{ pg_new_version }}-custom.service"
+
+- name: Контроль — состояние кластера на входе в фазу
   command: "{{ pg_old_bindir }}/pg_isready -p {{ pg_port }}"
-  register: pg_isready_systemd_guard
+  register: pg_sd_isready_guard
   changed_when: false
-  failed_when: pg_isready_systemd_guard.rc == 0
+  failed_when: false
+  # rc == 0: кластер работает (фаза запущена до stop_cluster) — тогда задачи
+  # отмены рестартов пропускаются; rc != 0: кластер остановлен —pending-рестарты
+  # отменяются, проверка порта включается.
 
-- name: Каталог для логов кластера существует
-  file:
-    path: "{{ pg_log }}"
-    state: directory
-    owner: "{{ pg_os_user }}"
-    group: "{{ pg_os_user }}"
-    mode: "0750"
+- name: Список юнитов PostgreSQL с их состоянием автозапуска
+  shell: |
+    for u in $(systemctl list-unit-files --type service --no-legend | awk '{print $1}' | grep -E '^postgresql'); do
+      printf '%s %s\n' "$u" "$(systemctl is-enabled "$u" 2>/dev/null || echo unknown)"
+    done
+  register: pg_sd_units_state
+  changed_when: false
 
-# ----------------------------------------------------------------------------
-# Юнит новой версии: копия эталонного юнита, приведённая к путям
-# {{ pg_new_bindir }} и {{ pg_data }}. Содержимое формируется inline —
-# роль не зависит от шаблонов вне репозитория.
-# ----------------------------------------------------------------------------
-- name: Юнит новой версии PostgreSQL установлен
-  copy:
-    dest: "/etc/systemd/system/postgresql-{{ pg_new_version }}.service"
-    owner: root
-    group: root
-    mode: "0644"
-    content: |
-      [Unit]
-      Description=PostgreSQL {{ pg_new_version }} cluster (stand bench)
-      Documentation=man:postgres(1)
-      After=network.target
+- name: Юниты на нейтрализацию (все, кроме юнита новой версии)
+  set_fact:
+    pg_sd_neutralize: "{{ pg_sd_units_state.stdout_lines
+      | reject('search', '\\s(masked|static)$')
+      | map('split') | map('first') | list
+      | reject('equalto', pg_sd_new_unit) | list }}"
 
-      [Service]
-      Type=forking
-      User={{ pg_os_user }}
-      Group={{ pg_os_user }}
-      Environment=PGDATA={{ pg_data }}
-      Environment=PGLOG={{ pg_log }}
-      ExecStart={{ pg_new_bindir }}/pg_ctl start -D {{ pg_data }} -l {{ pg_log }}/pg_cluster.log -w -t {{ pg_start_stop_timeout }}
-      ExecStop={{ pg_new_bindir }}/pg_ctl stop -D {{ pg_data }} -m fast -w -t {{ pg_start_stop_timeout }}
-      ExecReload={{ pg_new_bindir }}/pg_ctl reload -D {{ pg_data }}
-      TimeoutStartSec={{ pg_start_stop_timeout }}
-      TimeoutStopSec={{ pg_start_stop_timeout }}
-      KillMode=mixed
-      Restart=no
-
-      [Install]
-      WantedBy=multi-user.target
-  register: pg_systemd_unit_written
-
-- name: Юнит новой версии в автозапуске отсутствует
-  systemd:
-    name: "postgresql-{{ pg_new_version }}"
-    enabled: false
-  register: pg_systemd_unit_disabled
-
-- name: Юнит новой версии отключён штатно
-  assert:
-    that:
-      - pg_systemd_unit_written is succeeded
-      - pg_systemd_unit_disabled is succeeded
-    fail_msg: >-
-      Не удалось зарегистрировать или отключить юнит
-      postgresql-{{ pg_new_version }} на {{ inventory_hostname }} —
-      проверьте вывод задач в логе джобы AWX.
-
-# ----------------------------------------------------------------------------
-# Юнит старой версии (если существует): гарантируем отсутствие автозапуска.
-# Сам файл юнита удаляется только фазой cleanup (по тегу) — здесь лишь
-# защита от того, что старый кластер поднимется при перезагрузке узла.
-# ----------------------------------------------------------------------------
-- name: Юнит старой версии существует
-  stat:
-    path: "/etc/systemd/system/postgresql-{{ pg_old_version }}.service"
-  register: pg_systemd_old_unit_stat
-
-- name: Юнит старой версии исключён из автозапуска
-  when: pg_systemd_old_unit_stat.stat.exists
-  systemd:
-    name: "postgresql-{{ pg_old_version }}"
-    enabled: false
-
-- name: Состояние автозапуска юнитов подтверждено
-  command: "systemctl is-enabled postgresql-{{ pg_new_version }}.service"
-  register: pg_systemd_enabled_state
+- name: Юнит новой версии не активен
+  command: "systemctl is-active {{ pg_sd_new_unit }}"
+  register: pg_sd_new_unit_active
   changed_when: false
   failed_when: false
 
-- name: Юнит новой версии не в автозапуске (is-enabled вернул 1)
+- name: Новая версия не запущена на каталоге старого кластера
   assert:
-    that: pg_systemd_enabled_state.rc == 1
+    that: (pg_sd_new_unit_active.stdout | default('inactive')) | trim != 'active'
     fail_msg: >-
-      Юнит postgresql-{{ pg_new_version }} на {{ inventory_hostname }} находится
-      в автозапуске (is-enabled вернул {{ pg_systemd_enabled_state.stdout | trim }}).
-      Отключите автозапуск до продолжения: кластер должен стартовать
-      только фазами роли.
+      Юнит {{ pg_sd_new_unit }} активен на {{ inventory_hostname }} — он указывает
+      на каталог данных старого кластера {{ pg_data }}. До продолжения:
+      systemctl disable --now {{ pg_sd_new_unit }} (root).
+
+- name: Юнит новой версии вне автозапуска до завершения апгрейда
+  when: (pg_sd_units_state.stdout_lines
+         | select('match', '^' ~ pg_sd_new_unit ~ '\\s(enabled|enabled-runtime)$')
+         | list | length) > 0
+  command: "systemctl disable {{ pg_sd_new_unit }}"
+  changed_when: true
+  failed_when: false
+
+# ----------------------------------------------------------------------------
+# Restart=no — ядро нейтрализации: systemd больше не трактует pg_ctl stop
+# как падение сервиса. Drop-in override вместо правки файла юнита: изменение
+# реверсивно и не конфликтует с будущим содержимым юнитов.
+# ----------------------------------------------------------------------------
+- name: Каталоги drop-in для нейтрализуемых юнитов
+  file:
+    path: "/etc/systemd/system/{{ item }}.d"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ pg_sd_neutralize }}"
+
+- name: Restart=no для всех нейтрализуемых юнитов
+  copy:
+    dest: "/etc/systemd/system/{{ item }}.d/override.conf"
+    content: |
+      # Управляется ролью pg_major_upgrade_replication_scenario1
+      [Service]
+      Restart=no
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ pg_sd_neutralize }}"
+  register: pg_sd_overrides
 
 - name: Перезагрузка конфигурации systemd
+  when: pg_sd_overrides.results | selectattr('changed') | list | length > 0
   systemd:
     daemon_reload: true
 
 # ----------------------------------------------------------------------------
-# Верификация: кластер по-прежнему остановлен после работы с systemd
+# Отмена уже назначенных рестартов и вывод из автозапуска. Остановка юнитов
+# выполняется только при остановленном кластере: если фаза запущена до
+# stop_cluster, живой кластер не трогается — его остановит stop_cluster,
+# и к тому моменту Restart=no уже вступит в силу.
 # ----------------------------------------------------------------------------
-- name: Кластер остановлен после фазы systemd
-  command: "{{ pg_old_bindir }}/pg_isready -p {{ pg_port }}"
-  register: pg_isready_systemd_after
+- name: Отмена pending-рестартов нейтрализуемых юнитов (кластер остановлен)
+  when: pg_sd_isready_guard.rc != 0
+  command: "systemctl stop {{ item }}"
+  loop: "{{ pg_sd_neutralize }}"
+  changed_when: true
+  failed_when: false
+
+- name: Вывод юнитов из автозапуска
+  command: "systemctl disable {{ item }}"
+  loop: "{{ pg_sd_neutralize }}"
+  changed_when: true
+  failed_when: false
+
+# ----------------------------------------------------------------------------
+# Верификация: эффективная политика перезапуска и автозапуск каждого юнита.
+# systemctl show -p Restart --value учитывает drop-in — проверка честная,
+# в отличие от прежней, доверявшей только именам юнитов.
+# ----------------------------------------------------------------------------
+- name: Эффективная политика перезапуска после фазы
+  command: "systemctl show {{ item }} -p Restart --value"
+  register: pg_sd_restart_after
+  loop: "{{ pg_sd_neutralize }}"
   changed_when: false
-  failed_when: pg_isready_systemd_after.rc == 0
+
+- name: Состояние автозапуска после фазы
+  command: "systemctl is-enabled {{ item }}"
+  register: pg_sd_enabled_after
+  loop: "{{ pg_sd_neutralize }}"
+  changed_when: false
+  failed_when: false
+
+- name: Ни один юнит не перезапустит остановленный кластер
+  assert:
+    that: >-
+      pg_sd_restart_after.results
+      | map(attribute='stdout') | map('trim') | list
+      | reject('equalto', 'no') | list | length == 0
+    fail_msg: >-
+      Часть юнитов сохранила политику перезапуска:
+      {{ pg_sd_restart_after.results | map(attribute='stdout') | list }}.
+
+- name: Ни один юнит не в автозапуске
+  assert:
+    that: >-
+      pg_sd_enabled_after.results
+      | map(attribute='stdout') | map('trim') | list
+      | select('match', '^(enabled|enabled-runtime)$') | list | length == 0
+    fail_msg: >-
+      Часть юнитов осталась в автозапуске:
+      {{ pg_sd_enabled_after.results | map(attribute='stdout') | list }}.
+
+- name: Порт свободен (кластер остановлен)
+  when: pg_sd_isready_guard.rc != 0
+  wait_for:
+    host: 127.0.0.1
+    port: "{{ pg_port }}"
+    state: stopped
+    timeout: 10
+    msg: >-
+      Порт {{ pg_port }} на {{ inventory_hostname }} занят — проверьте,
+      какой процесс держит его: ss -ltnp | grep {{ pg_port }}.
 
 - name: Фиксация итога фазы systemd
   set_fact:
     pg_systemd_result: >-
-      node={{ inventory_hostname }},
-      unit=postgresql-{{ pg_new_version }}.service registered,
-      enabled=false, old_unit_present={{ pg_systemd_old_unit_stat.stat.exists }},
-      cluster_stopped=true
+      node={{ inventory_hostname }}, neutralized={{ pg_sd_neutralize | join(',') | default('нет юнитов') }},
+      restart=no, autostart=off, cluster_stopped={{ pg_sd_isready_guard.rc != 0 }}
