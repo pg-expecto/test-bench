@@ -49,8 +49,9 @@
 
     - name: Каталог старого кластера под маркером «не запускать»
       stat:
-        path: "{{ pg_data }}_{{ pg_old_version }}/DO_NOT_START_UPGRADED_VIA_LINK"
+        path: "{{ pg_data }}_{{ pg_old_version }}/.DO_NOT_START_UPGRADED_VIA_LINK"
       register: pg_old_dir_marker
+      
 
     - name: Маркер старого кластера на месте
       assert:
