@@ -52,6 +52,15 @@ pg_min_free_space_mb: 1024           # минимум свободного ме�
 pg_initdb_encoding: ""
 pg_initdb_locale: ""
 pg_initdb_extra_opts: ""
+
+# Параметры, комментируемые в конфигурации нового кластера после копирования
+# (upgrade.yml, блок 3). Репликационные и восстановительные — их задаёт фаза
+# start_verify. Путевые (data_directory, hba_file, ident_file,
+# external_pid_file) — их задаёт путь -D; переопределение из конфига
+# вызывало сбой pg_upgrade (FATAL: database files are incompatible with
+# server, джобы 1373/1384/1389).
+# ВНИМАНИЕ: список объявляется один раз. Второе объявление ключа в YAML
+# молча подменяет первое (джоба 1399) — не создавать дубликатов.
 pg_conf_params_to_comment:
   - shared_preload_libraries
   - archive_command
@@ -61,6 +70,10 @@ pg_conf_params_to_comment:
   - recovery_target_timeline
   - recovery_target_action
   - synchronous_standby_names
+  - data_directory
+  - hba_file
+  - ident_file
+  - external_pid_file
 
 # Служебные факты (заполняются ролями, не редактируются вручную)
 pg_extensions: []
@@ -68,9 +81,11 @@ pg_checksum_opt: "--no-data-checksums"
 pg_initdb_opts_effective: ""
 
 # Конфигурационные файлы каталога данных: копируются в бэкап (backup.yml)
-# и обрабатываются в новом кластере (upgrade.yml): репликационные и
-# восстановительные параметры комментируются перед pg_upgrade.
-# Имена файлов без путей — пути собираются задачами фаз.
+# и обрабатываются в новом кластере (upgrade.yml): параметры из
+# pg_conf_params_to_comment комментируются перед pg_upgrade.
+# В списке — ТОЛЬКО имена файлов (без путей). Имена GUC-параметров
+# сюда попадать не должны: модуль replace попытается открыть их как файлы
+# (сбой 1394: "Path /data/pg_data/data_directory does not exist").
 pg_data_conf_files:
   - postgresql.conf
   - pg_hba.conf
@@ -78,10 +93,3 @@ pg_data_conf_files:
   - postgresql.auto.conf
   - pg_ctl.conf
   - start.conf
-
-pg_conf_params_to_comment:
-  # ... существующие репликационные параметры (primary_conninfo, restore_command, ...) ...
-  - data_directory
-  - hba_file
-  - ident_file
-  - external_pid_file
