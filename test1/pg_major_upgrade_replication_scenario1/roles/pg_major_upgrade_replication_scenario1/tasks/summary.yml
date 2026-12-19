@@ -108,7 +108,7 @@
       {% for phase_name in ['preflight', 'backup', 'initdb_params', 'stop_cluster',
                             'install_new', 'systemd', 'upgrade', 'start_verify',
                             'maintenance', 'extensions', 'standby_rebuild', 'verify'] %}
-      {{ phase_name | regex_replace('^(.{16})$', '\1') | pad(18) }}: {{ pg_summary_nodes[node_name][phase_name] }}
+      {{ '%-18s' % phase_name }}: {{ pg_summary_nodes[node_name][phase_name] }}
       {% endfor %}
       {% endfor %}
       ----------------------------------------------------------------------------
