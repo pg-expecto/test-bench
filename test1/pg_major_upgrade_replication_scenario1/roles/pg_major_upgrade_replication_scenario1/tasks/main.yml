@@ -5,6 +5,7 @@
 - import_tasks: stop_cluster.yml      # согласованная остановка: standby → primary
 - import_tasks: install_new.yml       # пакеты новой версии (оба узла)
 - import_tasks: upgrade.yml           # критический участок pg_upgrade (primary, с rescue)
+- import_tasks: install_extensions.yml # пакеты расширений новой версии (оба узла)
 - import_tasks: systemd.yml           # юнит новой версии (оба узла)
 - import_tasks: start_verify.yml      # запуск нового primary, слот (primary)
 - import_tasks: maintenance.yml       # статистика планировщика (primary)
