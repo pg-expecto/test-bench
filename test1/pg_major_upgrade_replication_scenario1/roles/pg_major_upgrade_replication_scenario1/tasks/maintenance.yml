@@ -1,0 +1,154 @@
+---
+# ============================================================================
+# Фаза: maintenance — обслуживание кластера после апгрейда (только primary)
+#
+# Предусловия: новый primary запущен и подтверждён (фаза start_verify.yml).
+# Состав фазы:
+#   1. reindexdb --all (опционально, pg_run_reindex) — пересоздание индексов;
+#      для объёмов 100 MB – 1 GB выполняется за минуты, но по умолчанию
+#      отключена: после pg_upgrade индексы валидны, пересоздание — профилактика.
+#   2. vacuumdb --analyze-in-stages --all — поэтапное обновление статистики
+#      планировщика: первый этап даёт грубую оценку за секунды, последующие
+#      уточняют её; pg_upgrade переносит старую статистику, но она накоплена
+#      для планировщика старой версии.
+#   3. vacuumdb --analyze-in-stages дополнительно гарантирует, что после
+#      апгрейда не останется таблиц с устаревшей статистикой для нового
+#      планировщика.
+# Ошибки фазы останавливают роль — статистика и индексы критичны для
+# производительности нового кластера сразу после запуска стенда.
+# ============================================================================
+- name: Фаза maintenance выполняется только на primary
+  when: not pg_is_standby
+  block:
+
+    # --------------------------------------------------------------------------
+    # 0. Предусловия фазы (fail-fast)
+    # --------------------------------------------------------------------------
+    - name: Primary запущен и отвечает на порту {{ pg_port }}
+      become_user: "{{ pg_os_user }}"
+      command: "{{ pg_new_bindir }}/pg_isready -p {{ pg_port }}"
+      register: pg_maintenance_isready
+      changed_when: false
+
+    - name: Доступность primary подтверждена
+      assert:
+        that: pg_maintenance_isready.rc == 0
+        fail_msg: >-
+          Primary на {{ inventory_hostname }} не отвечает — фаза maintenance
+          требует работающего кластера. Проверьте фазу start_verify.yml.
+
+    - name: Версия СУБД на узле соответствует целевой
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
+        "SELECT current_setting('server_version_num')::int / 10000"
+      register: pg_maintenance_version
+      changed_when: false
+
+    - name: Версия подтверждена до обслуживания
+      assert:
+        that: pg_maintenance_version.stdout | trim | int == pg_new_version | int
+        fail_msg: >-
+          На {{ inventory_hostname }} фактическая версия
+          {{ pg_maintenance_version.stdout | trim }}, ожидается {{ pg_new_version }}.
+
+    # --------------------------------------------------------------------------
+    # 1. Рабочий каталог логов обслуживания
+    # --------------------------------------------------------------------------
+    - name: Каталог для логов обслуживания существует
+      file:
+        path: "{{ pg_backup }}/{{ WORKDIR }}"
+        state: directory
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0750"
+
+    # --------------------------------------------------------------------------
+    # 2. reindexdb --all (опционально, pg_run_reindex)
+    #    Переменная задана в defaults/main.yml со значением false;
+    #    при включении через Extra Variables пересоздаёт все индексы кластера.
+    # --------------------------------------------------------------------------
+    - name: reindexdb --all (пересоздание индексов новой версии)
+      when: pg_run_reindex | default(false) | bool
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/reindexdb --all -p {{ pg_port }}
+      register: pg_reindex_run
+      changed_when: true
+
+    - name: reindexdb завершился штатно
+      when: pg_run_reindex | default(false) | bool
+      assert:
+        that: pg_reindex_run.rc == 0
+        fail_msg: >-
+          reindexdb вернул rc={{ pg_reindex_run.rc }} — пересоздание индексов
+          не завершено. Повторный запуск фазы безопасен: идемпотентность
+          обеспечивается природой операции (reindex не разрушает данные).
+
+    # --------------------------------------------------------------------------
+    # 3. vacuumdb --analyze-in-stages --all
+    #    Поэтапная статистика: stage 1 — минимальная выборка (быстро),
+    #    stage 3 — полная (медленно, но качественно). Обновляет статистику
+    #    планировщика для всех баз, кроме template0.
+    # --------------------------------------------------------------------------
+    - name: vacuumdb --analyze-in-stages --all (этапы 1-3)
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/vacuumdb --all --analyze-in-stages -p {{ pg_port }}
+        --jobs {{ pg_parallel_jobs }}
+      register: pg_vacuum_stages
+      changed_when: true
+
+    - name: vacuumdb --analyze-in-stages завершился штатно
+      assert:
+        that: pg_vacuum_stages.rc == 0
+        fail_msg: >-
+          vacuumdb --analyze-in-stages вернул rc={{ pg_vacuum_stages.rc }} —
+          обновление статистики не завершено. Проверьте состояние баз и логи
+          {{ pg_log }}/pg_cluster.log.
+
+    # --------------------------------------------------------------------------
+    # 4. Подтверждение обновления статистики
+    #    Проверяется, что в pg_stat_user_tables всех баз отсутствуют строки
+    #    с нулевым last_analyze и наличием данных (после analyze-in-stages
+    #    статистика обновлена хотя бы грубо).
+    # --------------------------------------------------------------------------
+    - name: Список баз данных для проверки статистики
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
+        "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate"
+      register: pg_databases_for_stats
+      changed_when: false
+
+    - name: Статистика обновлена в каждой базе
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -d {{ item }} -p {{ pg_port }} -c
+        "SELECT count(*) FROM pg_stat_user_tables
+         WHERE n_live_tup > 0 AND last_analyze IS NULL AND last_autoanalyze IS NULL"
+      register: pg_stats_per_db
+      loop: "{{ pg_databases_for_stats.stdout_lines | default([]) }}"
+      loop_control:
+        label: "db={{ item }}"
+      changed_when: false
+
+    - name: Базы со статистикой-призраками отсутствуют
+      assert:
+        that: >-
+          pg_stats_per_db.results | map(attribute='stdout') | map('int') | list | max | default(0) == 0
+        fail_msg: >-
+          В одной из баз остались таблицы с данными, но без статистики
+          (last_analyze и last_autoanalyze пусты) — vacuumdb не покрыл их.
+          Запустите фазу повторно после разбора состояния.
+
+    # --------------------------------------------------------------------------
+    # 5. Фиксация итога фазы для сводки (summary.yml)
+    # --------------------------------------------------------------------------
+    - name: Фиксация итога фазы maintenance
+      set_fact:
+        pg_maintenance_result: >-
+          reindex={{ pg_run_reindex | default(false) | bool }},
+          analyze_stages=3 (jobs={{ pg_parallel_jobs }}),
+          databases_checked={{ pg_databases_for_stats.stdout_lines | length }},
+          finished_at={{ ansible_date_time.iso8601 }}
