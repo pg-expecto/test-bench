@@ -1,0 +1,140 @@
+---
+# ============================================================================
+# Фаза: stop_cluster — согласованная остановка кластера репликации
+#
+# Порядок: standby → primary. Фаза выполняется на обоих узлах плейбука
+# (hosts: psql_nodes), но каждая задача срабатывает только на «своём» узле:
+#   1) standby останавливается первым (pg_ctl stop -m fast);
+#   2) primary дожидается закрытия порта standby (wait_for state=stopped)
+#      и только затем останавливается — это снимает гонку: primary может
+#      добраться до своей задачи раньше, чем standby завершит остановку;
+#   3) на каждом узле факт остановки подтверждается дважды: pg_isready
+#      не отвечает и pg_ctl status не видит запущенный постмастер.
+# Кластеры управляются через pg_ctl (раскладка test_install), юниты systemd
+# подключаются позже, в фазе systemd.yml, уже для новой версии.
+# ============================================================================
+- name: Определение текущего состояния постмастера
+  become_user: "{{ pg_os_user }}"
+  command: "{{ pg_old_bindir }}/pg_ctl status -D {{ pg_data }}"
+  register: pg_ctl_status_before
+  changed_when: false
+  failed_when: false
+
+- name: Фиксация факта «кластер был запущен»
+  set_fact:
+    pg_was_running: "{{ pg_ctl_status_before.rc == 0 }}"
+
+# ----------------------------------------------------------------------------
+# 1. Остановка standby
+# ----------------------------------------------------------------------------
+- name: Остановка standby (pg_ctl stop -m fast)
+  when:
+    - pg_is_standby
+    - pg_was_running
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/pg_ctl stop -D {{ pg_data }}
+    -m fast -t {{ pg_start_stop_timeout }} -w
+  register: pg_stop_standby
+
+- name: Остановка standby завершена штатно
+  when:
+    - pg_is_standby
+    - pg_was_running
+  assert:
+    that: pg_stop_standby.rc == 0
+    fail_msg: >-
+      pg_ctl stop на {{ inventory_hostname }} вернул rc={{ pg_stop_standby.rc }}:
+      {{ pg_stop_standby.stderr | default('без diagnostics') }}.
+      Проверьте логи {{ pg_log }} и процессы postgres вручную.
+
+- name: Подтверждение остановки standby (pg_isready не отвечает)
+  when: pg_is_standby
+  command: "{{ pg_old_bindir }}/pg_isready -p {{ pg_port }}"
+  register: pg_standby_isready_after
+  changed_when: false
+  failed_when: pg_standby_isready_after.rc == 0
+
+- name: Постмастер standby не активен (pg_ctl status)
+  when: pg_is_standby
+  become_user: "{{ pg_os_user }}"
+  command: "{{ pg_old_bindir }}/pg_ctl status -D {{ pg_data }}"
+  register: pg_standby_status_after
+  changed_when: false
+  failed_when: pg_standby_status_after.rc == 0
+
+# ----------------------------------------------------------------------------
+# 2. Ожидание остановки standby со стороны primary
+# ----------------------------------------------------------------------------
+- name: Ожидание закрытия порта standby (с primary)
+  when:
+    - not pg_is_standby
+    - hostvars[pg_slave_node]['pg_was_running'] | default(true) | bool
+  wait_for:
+    host: "{{ hostvars[pg_slave_node]['ansible_default_ipv4']['address'] }}"
+    port: "{{ pg_port }}"
+    state: stopped
+    timeout: "{{ pg_start_stop_timeout }}"
+    msg: >-
+      standby {{ pg_slave_node }} не остановился за {{ pg_start_stop_timeout }} сек —
+      остановка primary отменена (согласованный порядок не выполнен).
+
+# ----------------------------------------------------------------------------
+# 3. Остановка primary
+# ----------------------------------------------------------------------------
+- name: Остановка primary (pg_ctl stop -m fast)
+  when:
+    - not pg_is_standby
+    - pg_was_running
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/pg_ctl stop -D {{ pg_data }}
+    -m fast -t {{ pg_start_stop_timeout }} -w
+  register: pg_stop_primary
+
+- name: Остановка primary завершена штатно
+  when:
+    - not pg_is_standby
+    - pg_was_running
+  assert:
+    that: pg_stop_primary.rc == 0
+    fail_msg: >-
+      pg_ctl stop на {{ inventory_hostname }} вернул rc={{ pg_stop_primary.rc }}:
+      {{ pg_stop_primary.stderr | default('без diagnostics') }}.
+      Проверьте логи {{ pg_log }} и процессы postgres вручную.
+
+# ----------------------------------------------------------------------------
+# 4. Общая верификация: оба узла фактически остановлены
+# ----------------------------------------------------------------------------
+- name: Подтверждение остановки узла (pg_isready не отвечает)
+  command: "{{ pg_old_bindir }}/pg_isready -p {{ pg_port }}"
+  register: pg_isready_after_stop
+  changed_when: false
+  failed_when: pg_isready_after_stop.rc == 0
+
+- name: Постмастер узла не активен (pg_ctl status)
+  become_user: "{{ pg_os_user }}"
+  command: "{{ pg_old_bindir }}/pg_ctl status -D {{ pg_data }}"
+  register: pg_ctl_status_after
+  changed_when: false
+  failed_when: pg_ctl_status_after.rc == 0
+
+- name: Оба узла остановлены
+  run_once: true
+  assert:
+    that:
+      - not (hostvars[pg_master_node]['pg_isready_after_stop'].rc == 0)
+      - not (hostvars[pg_slave_node]['pg_isready_after_stop'].rc == 0)
+    fail_msg: >-
+      После фазы stop_cluster на одном из узлов кластер по-прежнему отвечает:
+      primary={{ pg_master_node }}, standby={{ pg_slave_node }}.
+
+# ----------------------------------------------------------------------------
+# 5. Фиксация итога фазы для сводки (summary.yml)
+# ----------------------------------------------------------------------------
+- name: Фиксация итога фазы stop_cluster
+  set_fact:
+    pg_stop_result: >-
+      node={{ inventory_hostname }}, role={{ 'standby' if pg_is_standby else 'primary' }},
+      was_running={{ pg_was_running }}, stop_mode=fast,
+      stopped_at={{ ansible_date_time.iso8601 }}
