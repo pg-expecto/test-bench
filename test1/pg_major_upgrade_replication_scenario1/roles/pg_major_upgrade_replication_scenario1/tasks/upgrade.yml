@@ -1,0 +1,390 @@
+---
+# ============================================================================
+# Фаза: upgrade — критический участок (только primary)
+#
+# Схема раскладки до фазы (кластер остановлен):
+#   /data/pg_data/  — старый кластер 17, pg_wal внутри — симлинк на /wal/pg_wal
+#
+# Схема внутри фазы:
+#   1. Симлинк pg_wal удаляется, WAL переносится внутрь старого каталога
+#      (pg_upgrade работает с WAL в составе PGDATA).
+#   2. /wal/pg_wal очищается под новый кластер.
+#   3. Старый каталог переименовывается: /data/pg_data → /data/pg_data_17.
+#   4. Создаётся новый каталог /data/pg_data, выполняется initdb
+#      с параметрами из фазы initdb_params.
+#   5. Конфигурация переносится из старого каталога; параметры репликации
+#      и восстановления комментируются (в новом кластере их задаёт
+#      фаза start_verify).
+#   6. pg_upgrade --check, доустановка расширений (секция 16a),
+#      pg_upgrade --link.
+#   7. При успехе: WAL нового кластера возвращается во внешний каталог,
+#      симлинк восстанавливается; в старый каталог записывается маркер
+#      «не запускать» — жёсткие ссылки --link делают его запуск опасным.
+#
+# Любая ошибка блока → rescue: откат скриптом с маркером ROLLBACK_OK.
+# Откат различает состояния по содержимому PG_VERSION (принцип образца).
+# ============================================================================
+- name: Фаза upgrade выполняется только на primary
+  when: not pg_is_standby
+  block:
+
+    # --------------------------------------------------------------------------
+    # 0. Предусловия фазы (fail-fast перед изменяющими действиями)
+    # --------------------------------------------------------------------------
+    - name: Старый кластер по-прежнему остановлен
+      command: "{{ pg_old_bindir }}/pg_isready -p {{ pg_port }}"
+      register: pg_upgrade_isready_guard
+      changed_when: false
+      failed_when: pg_upgrade_isready_guard.rc == 0
+
+    - name: Остатков незавершённого апгрейда нет (контроль на входе в фазу)
+      stat:
+        path: "{{ pg_data }}_{{ pg_old_version }}"
+      register: pg_upgrade_leftover_guard
+
+    - name: Остатки отсутствуют — фаза может начаться
+      assert:
+        that: not pg_upgrade_leftover_guard.stat.exists
+        fail_msg: >-
+          Каталог {{ pg_data }}_{{ pg_old_version }} существует до начала фазы —
+          предыдущий запуск не завершён штатно. Разберите состояние вручную.
+
+    - name: Проверка раскладки WAL — pg_data/pg_wal должен быть симлинком
+      stat:
+        path: "{{ pg_data }}/pg_wal"
+      register: pg_wal_link_before
+
+    - name: WAL подключён через симлинк на внешний каталог
+      assert:
+        that:
+          - pg_wal_link_before.stat.exists
+          - pg_wal_link_before.stat.islnk
+          - pg_wal_link_before.stat.lnk_source == (pg_wal | realpath)
+        fail_msg: >-
+          {{ pg_data }}/pg_wal не является симлинком на {{ pg_wal }}.
+          Приведите раскладку к внешнему WAL (раскладка test_install) и повторите запуск.
+
+    - name: Число параллельных задач pg_upgrade (половина vCPU, не менее 1)
+      set_fact:
+        pg_parallel_jobs: "{{ [ (ansible_processor_vcpus | default(2) | int) // 2, 1 ] | max }}"
+
+    # --------------------------------------------------------------------------
+    # 1. Перенос WAL внутрь старого каталога и очистка внешнего каталога
+    # --------------------------------------------------------------------------
+    - name: Удаление симлинка pg_wal из каталога данных
+      file:
+        path: "{{ pg_data }}/pg_wal"
+        state: absent
+
+    - name: Перемещение WAL внутрь старого каталога данных
+      command: mv {{ pg_wal }} {{ pg_data }}/pg_wal
+      register: pg_wal_moved_in
+
+    - name: WAL перенесён внутрь старого каталога
+      assert:
+        that: pg_wal_moved_in.rc == 0
+        fail_msg: "mv {{ pg_wal }} {{ pg_data }}/pg_wal завершился с ошибкой rc={{ pg_wal_moved_in.rc }}."
+
+    - name: Пустой внешний каталог WAL для нового кластера
+      file:
+        path: "{{ pg_wal }}"
+        state: directory
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0700"
+
+    # --------------------------------------------------------------------------
+    # 2. Переименование старого каталога и initdb нового кластера
+    # --------------------------------------------------------------------------
+    - name: Переименование каталога данных старой версии
+      command: mv {{ pg_data }} {{ pg_data }}_{{ pg_old_version }}
+      register: pg_old_dir_renamed
+
+    - name: Каталог данных старой версии переименован
+      assert:
+        that: pg_old_dir_renamed.rc == 0
+        fail_msg: "mv {{ pg_data }} {{ pg_data }}_{{ pg_old_version }} завершился с ошибкой rc={{ pg_old_dir_renamed.rc }}."
+
+    - name: Новый каталог данных
+      file:
+        path: "{{ pg_data }}"
+        state: directory
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0700"
+
+    - name: initdb нового кластера
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/initdb -D {{ pg_data }}
+        {{ pg_initdb_opts_effective | join(' ') }}
+      register: pg_initdb_new
+      changed_when: true
+
+    - name: initdb завершился успешно
+      assert:
+        that: pg_initdb_new.rc == 0
+        fail_msg: "initdb {{ pg_new_version }} завершился с ошибкой rc={{ pg_initdb_new.rc }}: {{ pg_initdb_new.stderr | default('без diagnostics') }}."
+
+    # --------------------------------------------------------------------------
+    # 3. Перенос конфигурации с комментированием репликационных параметров
+    # --------------------------------------------------------------------------
+    - name: Копирование конфигурационных файлов в новый кластер
+      shell: >-
+        cp -p {{ pg_data }}_{{ pg_old_version }}/*.conf* {{ pg_data }}/
+        && chown {{ pg_os_user }}:{{ pg_os_user }} {{ pg_data }}/*.conf*
+      register: pg_conf_copied
+      changed_when: true
+
+    - name: Комментирование репликационных и восстановительных параметров
+      replace:
+        path: "{{ pg_data }}/{{ conf_file }}"
+        regexp: '^(\s*{{ item | regex_escape }}\s*=.*)$'
+        replace: '# \1'
+      loop: "{{ pg_conf_params_to_comment | product(pg_data_conf_files) | list }}"
+      loop_control:
+        label: "{{ conf_file }} :: {{ item[0] }}"
+      vars:
+        conf_file: "{{ item[1] }}"
+      vars_files: []
+      register: pg_conf_commented
+      changed_when: pg_conf_commented is changed
+
+    - name: Список конфигурационных файлов каталога данных
+      command: find {{ pg_data }} -maxdepth 1 -name '*.conf*'
+      register: pg_conf_files_after_copy
+      changed_when: false
+
+    - name: Конфигурационные файлы в новом кластере присутствуют
+      assert:
+        that: pg_conf_files_after_copy.stdout_lines | length > 0
+        fail_msg: >-
+          В {{ pg_data }} не найдено ни одного конфигурационного файла после
+          копирования — проверьте исходное состояние старого каталога.
+
+    # --------------------------------------------------------------------------
+    # 4. Предварительная проверка pg_upgrade --check
+    # --------------------------------------------------------------------------
+    - name: pg_upgrade --check (dry-run критического участка)
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/pg_upgrade --check
+        -b {{ pg_old_bindir }} -B {{ pg_new_bindir }}
+        -d {{ pg_data }}_{{ pg_old_version }} -D {{ pg_data }}
+        -p {{ pg_port }} -P {{ pg_port }}
+      args:
+        chdir: "{{ pg_backup }}/{{ WORKDIR }}"
+      register: pg_upgrade_check
+      changed_when: false
+
+    - name: pg_upgrade --check пройден
+      assert:
+        that: pg_upgrade_check.rc == 0
+        fail_msg: >-
+          pg_upgrade --check вернул rc={{ pg_upgrade_check.rc }} —
+          подробности в {{ pg_backup }}/{{ WORKDIR }}/pg_upgrade_check.log и выводе джобы.
+
+    # --------------------------------------------------------------------------
+    # 5. Секция 16a — доустановка сторонних расширений новой версии
+    # --------------------------------------------------------------------------
+    - name: Сравнение составов libdir и доустановка расширений
+      shell: |
+        set -uo pipefail
+        OLD_LIB="{{ pg_old_bindir }}/../lib"
+        NEW_LIB="{{ pg_new_bindir }}/../lib"
+        LOG="{{ pg_backup }}/{{ WORKDIR }}/extensions_install.log"
+        : > "$LOG"
+        FAIL=0
+        for so in "$OLD_LIB"/*.so; do
+          [ -e "$so" ] || continue
+          name="$(basename "$so")"
+          if [ ! -e "$NEW_LIB/$name" ]; then
+            pkg="postgresql-{{ pg_new_version }}-${name%.so}"
+            echo "missing: $name -> $pkg" | tee -a "$LOG"
+            if apt-get install -y "$pkg" >>"$LOG" 2>&1; then
+              echo "installed: $pkg" | tee -a "$LOG"
+            else
+              echo "FAILED: $pkg" | tee -a "$LOG"
+              FAIL=1
+            fi
+          fi
+        done
+        for so in "$OLD_LIB"/*.so; do
+          [ -e "$so" ] || continue
+          if [ ! -e "$NEW_LIB/$(basename "$so")" ]; then
+            echo "STILL MISSING: $(basename "$so")" | tee -a "$LOG"
+            FAIL=1
+          fi
+        done
+        exit $FAIL
+      register: pg_ext_install
+      changed_when: pg_ext_install.stdout is search('installed: ')
+
+    # --------------------------------------------------------------------------
+    # 6. pg_upgrade --link (критическая точка)
+    # --------------------------------------------------------------------------
+    - name: pg_upgrade --link
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/pg_upgrade --link
+        -b {{ pg_old_bindir }} -B {{ pg_new_bindir }}
+        -d {{ pg_data }}_{{ pg_old_version }} -D {{ pg_data }}
+        -p {{ pg_port }} -P {{ pg_port }}
+        --jobs {{ pg_parallel_jobs }}
+      args:
+        chdir: "{{ pg_backup }}/{{ WORKDIR }}"
+      async: "{{ pg_upgrade_timeout }}"
+      poll: 30
+      register: pg_upgrade_run
+
+    - name: Версия нового кластера соответствует целевой
+      command: cat {{ pg_data }}/PG_VERSION
+      register: pg_new_pgversion
+      changed_when: false
+
+    - name: PG_VERSION нового кластера подтверждён
+      assert:
+        that: pg_new_pgversion.stdout | trim == pg_new_version | string
+        fail_msg: >-
+          В {{ pg_data }}/PG_VERSION записано {{ pg_new_pgversion.stdout | trim }},
+          ожидается {{ pg_new_version }} — апгрейд завершился некорректно.
+
+    # --------------------------------------------------------------------------
+    # 7. Пост-обработка успеха: внешний WAL для нового кластера и маркер старого
+    # --------------------------------------------------------------------------
+    - name: Возврат WAL нового кластера во внешний каталог
+      shell: |
+        set -euo pipefail
+        rm -rf {{ pg_wal }}
+        mv {{ pg_data }}/pg_wal {{ pg_wal }}
+        ln -s {{ pg_wal }} {{ pg_data }}/pg_wal
+        chown -R {{ pg_os_user }}:{{ pg_os_user }} {{ pg_wal }}
+      register: pg_wal_relaid_out
+
+    - name: Симлинк WAL нового кластера восстановлен
+      stat:
+        path: "{{ pg_data }}/pg_wal"
+      register: pg_wal_link_after
+
+    - name: Раскладка WAL нового кластера соответствует эталону
+      assert:
+        that:
+          - pg_wal_link_after.stat.islnk
+          - pg_wal_link_after.stat.lnk_source == (pg_wal | realpath)
+        fail_msg: "После апгрейда {{ pg_data }}/pg_wal не является симлинком на {{ pg_wal }} — раскладка нарушена."
+
+    - name: Маркер небезопасности старого каталога
+      copy:
+        content: |
+          Каталог обработан pg_upgrade --link {{ ansible_date_time.iso8601 }}.
+          Часть файлов связана жёсткими ссылками с кластером {{ pg_new_version }}.
+          Запуск кластера {{ pg_old_version }} из этого каталога ЗАПРЕЩЁН:
+          данные будут повреждены. Каталог удаляется фазой cleanup (тег cleanup).
+        dest: "{{ pg_data }}_{{ pg_old_version }}/.DO_NOT_START_UPGRADED_VIA_LINK"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Фиксация итога фазы upgrade
+      set_fact:
+        pg_upgrade_result: >-
+          link=true, old_dir={{ pg_data }}_{{ pg_old_version }},
+          jobs={{ pg_parallel_jobs }}, finished_at={{ ansible_date_time.iso8601 }}
+
+  # ============================================================================
+  # RESCUE — откат к старому кластеру
+  # ============================================================================
+  rescue:
+
+    - name: Скрипт отката на узел
+      copy:
+        content: |
+          #!/bin/bash
+          set -euo pipefail
+          OLD="{{ pg_data }}_{{ pg_old_version }}"
+          DATA="{{ pg_data }}"
+          WAL="{{ pg_wal }}"
+          TS="$(date +%Y%m%d_%H%M%S)"
+
+          # 1. Остановить постмастеры, если остались живы после сбоя
+          if [ -d "$DATA" ]; then
+            runuser -u {{ pg_os_user }} -- \
+              {{ pg_new_bindir }}/pg_ctl stop -D "$DATA" -m immediate -t 30 -w >/dev/null 2>&1 || true
+          fi
+          if [ -d "$OLD" ]; then
+            runuser -u {{ pg_os_user }} -- \
+              {{ pg_old_bindir }}/pg_ctl stop -D "$OLD" -m immediate -t 30 -w >/dev/null 2>&1 || true
+          fi
+
+          # 2. Определить старый кластер по содержимому PG_VERSION
+          CUR_OLD=""
+          if [ -f "$DATA/PG_VERSION" ] && [ "$(tr -d '[:space:]' < "$DATA/PG_VERSION")" = "{{ pg_old_version }}" ]; then
+            CUR_OLD="$DATA"
+          elif [ -f "$OLD/PG_VERSION" ] && [ "$(tr -d '[:space:]' < "$OLD/PG_VERSION")" = "{{ pg_old_version }}" ]; then
+            CUR_OLD="$OLD"
+          else
+            echo "ROLLBACK_FAIL: старый кластер не найден ни в $DATA, ни в $OLD"
+            exit 1
+          fi
+
+          # 3. Убрать недостроенный новый кластер и вернуть старый каталог на место
+          if [ "$CUR_OLD" != "$DATA" ]; then
+            if [ -e "$DATA" ]; then
+              if ! rm -rf "$DATA" 2>/dev/null; then
+                mv "$DATA" "${DATA}_failed_$TS"
+                echo "WARNING: новый каталог не удалён, перенесён в ${DATA}_failed_$TS"
+              fi
+            fi
+            mv "$CUR_OLD" "$DATA"
+            CUR_OLD="$DATA"
+          fi
+
+          # 4. Восстановить WAL-раскладку старого кластера
+          if [ -d "$DATA/pg_wal" ] && [ ! -L "$DATA/pg_wal" ]; then
+            if [ -d "$WAL" ] && [ -z "$(ls -A "$WAL")" ]; then
+              rm -rf "$WAL"
+              mv "$DATA/pg_wal" "$WAL"
+              chown -R {{ pg_os_user }}:{{ pg_os_user }} "$WAL"
+            fi
+            ln -s "$WAL" "$DATA/pg_wal"
+          fi
+
+          # 5. Запуск старого кластера
+          runuser -u {{ pg_os_user }} -- \
+            {{ pg_old_bindir }}/pg_ctl start -D "$DATA" \
+            -l {{ pg_log }}/old_cluster_after_rollback.log \
+            -w -t {{ pg_start_stop_timeout }}
+
+          # 6. Контроль доступности
+          {{ pg_old_bindir }}/pg_isready -p {{ pg_port }} || {
+            echo "ROLLBACK_FAIL: старый кластер запущен, но не отвечает"
+            exit 1
+          }
+
+          echo "ROLLBACK_OK: кластер {{ pg_old_version }} восстановлен и запущен на $DATA"
+        dest: /tmp/pg_rollback_scenario1.sh
+        mode: "0700"
+
+    - name: Выполнение отката
+      shell: /bin/bash /tmp/pg_rollback_scenario1.sh 2>> {{ pg_backup }}/{{ WORKDIR }}/rollback.log
+      register: pg_rollback_run
+      changed_when: true
+      failed_when: false
+
+    - name: Откат подтверждён маркером ROLLBACK_OK
+      assert:
+        that: "'ROLLBACK_OK' in (pg_rollback_run.stdout | default(''))"
+        fail_msg: >-
+          Откат не подтверждён маркером ROLLBACK_OK
+          (rc={{ pg_rollback_run.rc | default('n/a') }}).
+          Диагностика — в {{ pg_backup }}/{{ WORKDIR }}/rollback.log.
+          Стенд может остаться в промежуточном состоянии: действуйте по инструкциям
+          восстановления из резервной копии ({{ pg_backup }}/{{ WORKDIR }}).
+
+    - name: Завершение с ошибкой после успешного отката
+      fail:
+        msg: >-
+          Критический участок завершился ошибкой, откат выполнен успешно:
+          стенд работает на версии {{ pg_old_version }}.
+          Лог сбоя — {{ pg_backup }}/{{ WORKDIR }}/pg_upgrade_internal.log,
+          лог отката — {{ pg_backup }}/{{ WORKDIR }}/rollback.log.
