@@ -265,7 +265,7 @@
         pg_sb_in_recovery: "{{ (pg_sb_state.stdout | trim).split('|')[0] | trim }}"
         pg_sb_version_num: "{{ (pg_sb_state.stdout | trim).split('|')[1] | trim }}"
 
-    - name: Standby подтверждён: recovery, версия, streaming
+   - name: Standby подтверждён — recovery, версия, streaming
       assert:
         that:
           - pg_sb_in_recovery == 't'
