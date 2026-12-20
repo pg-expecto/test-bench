@@ -197,6 +197,80 @@
     # --------------------------------------------------------------------------
     # 4. Слот репликации для будущего standby (standby_rebuild)
     # --------------------------------------------------------------------------
+    # --------------------------------------------------------------------------
+    # 4a. Правило pg_hba для репликации: перенос из старого кластера.
+    #     Урок джобы 1561: правило «host replication …» отсутствовало в
+    #     конфигурации нового primary — pg_basebackup со standby получал
+    #     FATAL: no pg_hba.conf entry. Правило ищется в pg_hba.conf старого
+    #     кластера либо в файле из hba_file (внешний конфиг) и переносится 1:1.
+    # --------------------------------------------------------------------------
+    - name: Эффективный файл pg_hba нового primary
+      become_user: "{{ pg_os_user }}"
+      command: "{{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c 'SHOW hba_file'"
+      register: pg_hba_eff_path
+      changed_when: false
+
+    - name: Правило репликации уже присутствует в pg_hba нового primary
+      command: >-
+        grep -E '^[[:space:]]*host[[:space:]]+replication[[:space:]]+{{ pg_replication_user }}'
+        {{ pg_hba_eff_path.stdout | trim }}
+      register: pg_hba_repl_new
+      changed_when: false
+      failed_when: false
+
+    - name: Поиск правила репликации в конфигурации старого кластера
+      when: pg_hba_repl_new.rc != 0
+      shell: |
+        old_dir="{{ pg_data }}_{{ pg_old_version }}"
+        hba_ext=$(sed -n "s/^[[:space:]]*hba_file[[:space:]]*=[[:space:]]*['\"]\{0,1\}\([^'\"]*\).*/\1/p" \
+          "$old_dir/postgresql.conf" | head -1)
+        for f in "$old_dir/pg_hba.conf" ${hba_ext:+"$hba_ext"}; do
+          [ -f "$f" ] || continue
+          grep -hE '^[[:space:]]*host[[:space:]]+replication[[:space:]]' "$f" || true
+        done
+      register: pg_hba_repl_old_rule
+      changed_when: false
+
+    - name: Правило репликации найдено в старом кластере
+      when: pg_hba_repl_new.rc != 0
+      assert:
+        that: pg_hba_repl_old_rule.stdout_lines | length > 0
+        fail_msg: >-
+          В конфигурации старого кластера не найдено правило
+          «host replication {{ pg_replication_user }} …». Пришлите вывод
+          grep по pg_data_{{ pg_old_version }} и внешнему hba-файлу —
+          правило придётся перенести вручную.
+
+    - name: Перенос правил репликации в pg_hba нового primary
+      when: pg_hba_repl_new.rc != 0
+      blockinfile:
+        path: "{{ pg_hba_eff_path.stdout | trim }}"
+        marker: "# {mark} ANSIBLE MANAGED: replication rules (major upgrade)"
+        block: "{{ pg_hba_repl_old_rule.stdout_lines | join('\n') }}"
+      register: pg_hba_repl_added
+
+    - name: Перезагрузка конфигурации primary после правки pg_hba
+      when: pg_hba_repl_added is changed
+      become_user: "{{ pg_os_user }}"
+      command: "{{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c 'SELECT pg_reload_conf()'"
+      changed_when: true
+
+    - name: Правило репликации в pg_hba подтверждено
+      command: >-
+        grep -E '^[[:space:]]*host[[:space:]]+replication[[:space:]]+{{ pg_replication_user }}'
+        {{ pg_hba_eff_path.stdout | trim }}
+      register: pg_hba_repl_final
+      changed_when: false
+      failed_when: false
+
+    - name: Assert правила репликации
+      assert:
+        that: pg_hba_repl_final.rc == 0
+        fail_msg: >-
+          Правило репликации не найдено в {{ pg_hba_eff_path.stdout | trim }}
+          после переноса — pg_basebackup со standby завершится FATAL
+          no pg_hba.conf entry (джоба 1561).
+    
     - name: Проверка наличия слота репликации
       become_user: "{{ pg_os_user }}"
       command: >-
