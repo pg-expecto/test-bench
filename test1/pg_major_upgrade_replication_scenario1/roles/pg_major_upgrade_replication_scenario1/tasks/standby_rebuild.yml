@@ -135,6 +135,79 @@
         - "{{ pg_wal }}"
 
     # --------------------------------------------------------------------------
+    # 3a. Симлинк pg_wal на внешний каталог — ДО pg_basebackup.
+    #     -X stream пишет WAL в pg_wal каталога назначения; с симлинком
+    #     сегменты попадают во внешний /wal/pg_wal (раскладка test_install).
+    #     Уроки 1490/1523: без симлинка до basebackup WAL остаётся внутри
+    #     pg_data, и проверка внешнего каталога ложно фиксирует неполноту.
+    #     ПОЗИЦИЯ КРИТИЧНА: строго после цикла пересоздания каталогов —
+    #     file: state: directory перезаписал бы симлинк каталогом.
+    # --------------------------------------------------------------------------
+    - name: Симлинк pg_wal на внешний каталог standby (до pg_basebackup)
+      file:
+        src: "{{ pg_wal }}"
+        dest: "{{ pg_data }}/pg_wal"
+        state: link
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+
+    # --------------------------------------------------------------------------
+    # 3b. Верификация раскладки — fail-fast до pg_basebackup.
+    #     Ловит: отсутствие симлинка, перезапись симлинка каталогом,
+    #     неверные права и неочищенный внешний каталог. Любое из этого
+    #     раньше проявлялось только у ассерта «WAL базовой копии на месте»
+    #     ПОСЛЕ долгого pg_basebackup — теперь чинится до него.
+    # --------------------------------------------------------------------------
+    - name: Статистика каталога данных standby
+      stat:
+        path: "{{ pg_data }}"
+      register: pg_sb_data_layout
+
+    - name: Статистика pg_wal внутри каталога данных
+      stat:
+        path: "{{ pg_data }}/pg_wal"
+      register: pg_sb_wal_link
+
+    - name: Статистика внешнего каталога WAL
+      stat:
+        path: "{{ pg_wal }}"
+      register: pg_sb_wal_ext
+
+    - name: Содержимое внешнего каталога WAL перед pg_basebackup
+      command: "ls -A {{ pg_wal }}"
+      register: pg_sb_wal_pre_contents
+      changed_when: false
+
+    - name: Раскладка каталогов standby корректна
+      assert:
+        that:
+          - pg_sb_data_layout.stat.exists
+          - pg_sb_data_layout.stat.isdir
+          - pg_sb_data_layout.stat.pw_name == pg_os_user
+          - pg_sb_data_layout.stat.gr_name == pg_os_user
+          - pg_sb_wal_link.stat.exists
+          - pg_sb_wal_link.stat.islnk
+          - pg_sb_wal_link.stat.lnk_source == (pg_wal | realpath)
+          - pg_sb_wal_ext.stat.exists
+          - pg_sb_wal_ext.stat.isdir
+          - pg_sb_wal_ext.stat.pw_name == pg_os_user
+          - pg_sb_wal_pre_contents.stdout_lines | length == 0
+        fail_msg: >-
+          Раскладка каталогов standby некорректна перед pg_basebackup:
+          pg_data каталог={{ pg_sb_data_layout.stat.isdir | default(false) }},
+          pg_wal симлинк на {{ pg_wal }}={{ pg_sb_wal_link.stat.islnk | default(false) }}
+          (фактически указывает на {{ pg_sb_wal_link.stat.lnk_source | default('—') }}),
+          внешний WAL пуст={{ (pg_sb_wal_pre_contents.stdout_lines | default(['x'])) | length == 0 }}.
+          Типичные причины: задача «Симлинк pg_wal» отсутствует в исполняемой
+          ревизии проекта AWX, стоит ДО цикла пересоздания каталогов
+          (симлинк перезаписан каталогом) или вставлена после pg_basebackup.
+          Проверьте ревизию проекта AWX в заголовке лога джобы (Revision)
+          и порядок задач в standby_rebuild.yml на GitHub.
+
+    # ==========================================================================
+    # 4. pg_basebackup от нового primary ... (без изменений)
+
+    # --------------------------------------------------------------------------
     # 4. pg_basebackup от нового primary
     #    -X stream — WAL в потоке (второго прохода по базовой копии не нужно);
     #    -c fast   — переключение WAL без долгого ожидания;
