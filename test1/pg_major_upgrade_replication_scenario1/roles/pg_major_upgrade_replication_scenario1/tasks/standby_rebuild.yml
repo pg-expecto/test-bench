@@ -5,7 +5,7 @@
 # Предусловия:
 #   - новый primary запущен и подтверждён (start_verify.yml):
 #     версия {{ pg_new_version }}, слот {{ pg_replication_slot }} создан,
-#     правило pg_hba.conf для репликации гарантировано;
+#     правило pg_hba.conf для репликации перенесено блоком 4a (урок 1561);
 #   - standby остановлен (stop_cluster.yml) и не тронут фазами upgrade
 #     (каталог данных — старый кластер {{ pg_old_version }} со standby.signal);
 #   - пакеты новой версии установлены на standby (install_new.yml).
@@ -13,11 +13,19 @@
 # Результат фазы:
 #   - каталог данных standby очищен и заново инициализирован pg_basebackup
 #     от нового primary (-X stream -c fast -R -S {{ pg_replication_slot }});
+#   - WAL базовой копии — во внешнем каталоге {{ pg_wal }} (симлинк создан
+#     ДО pg_basebackup, уроки 1490/1523);
 #   - standby.signal и primary_conninfo/primary_slot_name записаны (-R);
 #   - пароль репликации — только в .pgpass (0600), не в командной строке
 #     и не в postgresql.auto.conf;
 #   - кластер запущен как standby и подтверждённо подключён к primary
 #     в состоянии streaming с нулевым лагом.
+#
+# Урок джоб 1561/1602: задача pg_basebackup исполняется без async/poll —
+# async в сочетании с become_user на psql2 падал до запуска процесса
+# (jid=None), не дойдя ни до сети, ни до аутентификации. no_log снят:
+# вывод не содержит секретов (пароль в .pgpass), а без него диагностика
+# сбоя невозможна.
 # ============================================================================
 - name: Фаза standby_rebuild выполняется только на standby-узле
   when: pg_is_standby
@@ -137,7 +145,7 @@
     # --------------------------------------------------------------------------
     # 3a. Симлинк pg_wal на внешний каталог — ДО pg_basebackup.
     #     -X stream пишет WAL в pg_wal каталога назначения; с симлинком
-    #     сегменты попадают во внешний /wal/pg_wal (раскладка test_install).
+    #     сегменты попадают во внешний {{ pg_wal }} (раскладка test_install).
     #     Уроки 1490/1523: без симлинка до basebackup WAL остаётся внутри
     #     pg_data, и проверка внешнего каталога ложно фиксирует неполноту.
     #     ПОЗИЦИЯ КРИТИЧНА: строго после цикла пересоздания каталогов —
@@ -154,9 +162,7 @@
     # --------------------------------------------------------------------------
     # 3b. Верификация раскладки — fail-fast до pg_basebackup.
     #     Ловит: отсутствие симлинка, перезапись симлинка каталогом,
-    #     неверные права и неочищенный внешний каталог. Любое из этого
-    #     раньше проявлялось только у ассерта «WAL базовой копии на месте»
-    #     ПОСЛЕ долгого pg_basebackup — теперь чинится до него.
+    #     неверные права и неочищенный внешний каталог.
     # --------------------------------------------------------------------------
     - name: Статистика каталога данных standby
       stat:
@@ -201,11 +207,6 @@
           Типичные причины: задача «Симлинк pg_wal» отсутствует в исполняемой
           ревизии проекта AWX, стоит ДО цикла пересоздания каталогов
           (симлинк перезаписан каталогом) или вставлена после pg_basebackup.
-          Проверьте ревизию проекта AWX в заголовке лога джобы (Revision)
-          и порядок задач в standby_rebuild.yml на GitHub.
-
-    # ==========================================================================
-    # 4. pg_basebackup от нового primary ... (без изменений)
 
     # --------------------------------------------------------------------------
     # 4. pg_basebackup от нового primary
@@ -213,8 +214,12 @@
     #    -c fast   — переключение WAL без долгого ожидания;
     #    -R        — standby.signal + primary_conninfo + primary_slot_name
     #                записываются в postgresql.auto.conf;
-    #    -S        — использование заранее созданного слота (start_verify).
+    #    -S        — использование заранее созданного слота (start_verify);
+    #    -l        — лог копирования на диске, доступен при любом исходе
+    #                (урок 1561/1602: без лога диагностика недоступна).
     #    PGPASSFILE ограничен домашним каталогом postgres.
+    #    Без async/poll: на тестовом стенде копирование занимает секунды,
+    #    а async + become_user на psql2 падает до запуска (jid=None).
     # --------------------------------------------------------------------------
     - name: pg_basebackup от нового primary
       become_user: "{{ pg_os_user }}"
@@ -225,23 +230,22 @@
         -D {{ pg_data }}
         -X stream -c fast -R -S {{ pg_replication_slot }}
         -w
+        -l {{ pg_backup }}/{{ WORKDIR }}/pg_basebackup.log
       environment:
         PGPASSFILE: "{{ pg_os_user_home }}/.pgpass"
-      async: "{{ pg_basebackup_timeout | default(1800) }}"
-      poll: 15
       register: pg_sb_basebackup
-      no_log: true
 
     - name: pg_basebackup завершился штатно
       assert:
         that: pg_sb_basebackup.rc == 0
         fail_msg: >-
-          pg_basebackup вернул rc={{ pg_sb_basebackup.rc | default('n/a') }} —
-          типичные причины: отказ pg_hba.conf, недоступность слота
+          pg_basebackup вернул rc={{ pg_sb_basebackup.rc | default('n/a') }},
+          stderr={{ pg_sb_basebackup.stderr | default('без diagnostics') }}.
+          Лог копирования: {{ pg_backup }}/{{ WORKDIR }}/pg_basebackup.log.
+          Типичные причины: отказ pg_hba.conf, недоступность слота
           {{ pg_replication_slot }}, нехватка места в {{ pg_data }}.
-          Диагностика — в выводе джобы AWX. Повторный запуск фазы безопасен:
-          очистка и базовая копия выполняются заново.
-      no_log: true
+          Повторный запуск фазы безопасен: очистка и базовая копия
+          выполняются заново.
 
     # --------------------------------------------------------------------------
     # 5. Верификация артефактов базовой копии
@@ -345,13 +349,11 @@
           - pg_sb_version_num | int == pg_new_version | int
         fail_msg: >-
           Верификация standby не пройдена: in_recovery={{ pg_sb_in_recovery }},
-          version={{ pg_sb_version_num }}. Ожидается recovery=t,
+          версия={{ pg_sb_version_num }}. Ожидается recovery=t,
           версия {{ pg_new_version }}.
 
     # --------------------------------------------------------------------------
-    # 8. Контроль streaming на primary (делегируется с узла standby:
-    #    pg_stat_replication существует только на primary, а блок фазы
-    #    выполняется только на standby — проверка идёт через delegate_to)
+    # 8. Контроль streaming и лага на primary (delegate со standby-узла)
     # --------------------------------------------------------------------------
     - name: Ожидание состояния streaming на primary
       delegate_to: "{{ pg_master_node }}"
@@ -386,5 +388,5 @@
         pg_standby_rebuild_result: >-
           node={{ inventory_hostname }}, method=pg_basebackup,
           source={{ pg_master_node }}, slot={{ pg_replication_slot }},
-          version={{ pg_sb_version_num }}, streaming=true, lag=0,
+          версия={{ pg_sb_version_num }}, streaming=true, lag=0,
           finished_at={{ ansible_date_time.iso8601 }}
