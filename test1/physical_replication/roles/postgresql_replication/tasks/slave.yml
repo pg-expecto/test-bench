@@ -129,15 +129,14 @@
   become_user: "{{ pg_os_user }}"
 
 - name: CRON | Удаление crontab пользователя postgres на standby
-      become: true
-      become_user: postgres
-      ansible.builtin.shell: |
-        if crontab -l >/dev/null 2>&1; then
-          crontab -r
-          echo "crontab removed"
-        else
-          echo "no crontab for postgres"
-        fi
-      register: standby_crontab_cleanup
-      changed_when: "'removed' in standby_crontab_cleanup.stdout"
-  
+  become: true
+  become_user: postgres
+  ansible.builtin.shell: |
+    if crontab -l >/dev/null 2>&1; then
+       crontab -r
+       echo "crontab removed"
+     else
+       echo "no crontab for postgres"
+    fi
+  register: standby_crontab_cleanup
+  changed_when: "'removed' in standby_crontab_cleanup.stdout"
