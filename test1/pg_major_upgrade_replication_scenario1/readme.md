@@ -1,9 +1,8 @@
 # pg_major_upgrade_replication_scenario1
 
 Автоматизация мажорного обновления двухузлового реплицированного кластера
-PostgreSQL (primary + standby) средствами Ansible/AWX. Сценарий 1 тестового
-стенда: базы малого объёма, стратегия `pg_upgrade --link` на primary с
-последующим пересозданием standby методом pg_basebackup.
+PostgreSQL (primary + standby) средствами Ansible/AWX. 
+## Сценарий 1 тестового стенда: базы малого объёма, стратегия `pg_upgrade --link` на primary с последующим пересозданием standby методом pg_basebackup.
 
 ---
 
