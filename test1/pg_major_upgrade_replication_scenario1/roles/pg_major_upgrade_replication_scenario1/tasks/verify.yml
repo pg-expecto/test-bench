@@ -15,6 +15,14 @@
 #   - состав и версии расширений на обоих узлах совпадают и соответствуют
 #     предапгрейдному составу (факт pg_extensions из preflight.yml).
 # Задачи фазы — только чтение: состояние не изменяется.
+#
+# Урок джобы 1701 (продолжение урока 1668): сравнение extversion с текстовым
+# max(version) из pg_available_extension_versions даёт '1.9' вместо '1.12'
+# (лексикографика), поэтому актуальная версия 1.12 считалась «ниже максимума»
+# и сводила все проверки в FAIL при фактически обновлённом кластере.
+# Теперь сравнение — по компонентам версии (int[]) против default_version
+# из pg_available_extensions; отставание = версия НИЖЕ доступной,
+# версии выше доступной не считаются ошибкой.
 # ============================================================================
 - name: Предусловие — кластер запущен на узле
   become_user: "{{ pg_os_user }}"
@@ -134,25 +142,35 @@
           до — {{ pg_extensions | default([]) | join(',') }},
           после — {{ pg_verify_ext_primary.stdout_lines | join(',') }}.
 
-    - name: Версии расширений primary актуальны для новой инсталляции
+    # --------------------------------------------------------------------------
+    # Версии расширений: сравнение по компонентам (int[]) с default_version
+    # из pg_available_extensions. Урок 1701: текстовое max(version) даёт
+    # '1.9' вместо '1.12' и считает актуальную 1.12 «отставшей».
+    # --------------------------------------------------------------------------
+    - name: Версии расширений primary ниже доступной (по компонентам)
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
-        "SELECT count(*) FROM pg_extension e
-         WHERE e.extname <> 'plpgsql'
-           AND e.extversion <> (SELECT max(a.version)
-                                FROM pg_available_extension_versions a
-                                WHERE a.name = e.extname)"
+        "SELECT count(*) FROM pg_available_extensions a
+          WHERE a.installed_version IS NOT NULL
+            AND a.name <> 'plpgsql'
+            AND string_to_array(a.installed_version, '.')::int[]
+                < string_to_array(a.default_version, '.')::int[]"
       register: pg_verify_ext_ver_primary
       changed_when: false
 
-    - name: Все расширения primary на актуальной версии
+    - name: Все расширения primary на актуальной версии (verify 1701-fix)
       assert:
         that: pg_verify_ext_ver_primary.stdout | int == 0
         fail_msg: >-
-          На primary остались расширения, версия которых ниже доступной
-          в новой инсталляции ({{ pg_verify_ext_ver_primary.stdout | trim }} шт.) —
-          фаза extensions.yml не завершила обновление или частично провалилась.
+          На primary осталось {{ pg_verify_ext_ver_primary.stdout | trim }}
+          расширений ниже доступной версии (сравнение по компонентам, урок
+          1668/1701). Перечень: SELECT name, installed_version,
+          default_version FROM pg_available_extensions
+          WHERE installed_version IS NOT NULL
+          AND string_to_array(installed_version,'.')::int[]
+          < string_to_array(default_version,'.')::int[]; лог фазы —
+          {{ pg_backup }}/{{ WORKDIR }}/extensions_update.log.
 
     - name: Фиксация system_identifier primary
       set_fact:
@@ -223,26 +241,26 @@
           Пересозданный через pg_basebackup standby обязан иметь идентичный
           с primary состав — расхождение говорит о порче базовой копии.
 
-    - name: Версии расширений standby актуальны для новой инсталляции
+    - name: Версии расширений standby ниже доступной (по компонентам)
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
-        "SELECT count(*) FROM pg_extension e
-         WHERE e.extname <> 'plpgsql'
-           AND e.extversion <> (SELECT max(a.version)
-                                FROM pg_available_extension_versions a
-                                WHERE a.name = e.extname)"
+        "SELECT count(*) FROM pg_available_extensions a
+          WHERE a.installed_version IS NOT NULL
+            AND a.name <> 'plpgsql'
+            AND string_to_array(a.installed_version, '.')::int[]
+                < string_to_array(a.default_version, '.')::int[]"
       register: pg_verify_ext_ver_standby
       changed_when: false
 
-    - name: Все расширения standby на актуальной версии
+    - name: Все расширения standby на актуальной версии (verify 1701-fix)
       assert:
         that: pg_verify_ext_ver_standby.stdout | int == 0
         fail_msg: >-
-          На standby остались расширения ниже доступной версии
-          ({{ pg_verify_ext_ver_standby.stdout | trim }} шт.) —
-          физическая репликация переносит каталог вместе с primary,
-          расхождение означает расхождение самих кластеров.
+          На standby осталось {{ pg_verify_ext_ver_standby.stdout | trim }}
+          расширений ниже доступной версии (сравнение по компонентам, урок
+          1668/1701). Физическая репликация переносит каталог вместе с
+          primary — расхождение означает расхождение самих кластеров.
 
 # ----------------------------------------------------------------------------
 # Сравнение кластеров по system_identifier: standby обязан быть репликой
