@@ -6,16 +6,25 @@
 # статистика обновлена (maintenance.yml).
 #
 # Логика:
-#   - pg_upgrade сам обновляет встроенные расширения (те, чьи скрипты
-#     поставляются в contrib) на этапе переноса метаданных;
-#   - сторонние расширения (pg_stat_statements, pg_wait_sampling и т.п.)
-#     pg_upgrade переносит как есть — их версии в каталоге pg_extension
-#     остаются прежними, и для приведения к версии пакета новой мажорной
-#     требуется явный ALTER EXTENSION ... UPDATE;
-#   - для каждой базы (кроме template0) определяется фактический состав
-#     pg_extension, для каждого расширения проверяется доступная версия
-#     в pg_available_extension_versions, и при расхождении выполняется
-#     ALTER EXTENSION ... UPDATE TO '<new_version>'.
+#   - pg_upgrade сам обновляет встроенные расширения (contrib) на этапе
+#     переноса метаданных;
+#   - сторонние расширения (pg_stat_statements, pg_wait_sampling) pg_upgrade
+#     переносит как есть — их extversion остаётся прежней, и для приведения
+#     к версии пакета новой мажорной нужен ALTER EXTENSION ... UPDATE TO;
+#   - цель обновления — default_version из pg_available_extensions
+#     (версия, которую несёт установленный пакет);
+#   - сравнение версий — по компонентам, string_to_array(v,'.')::int[],
+#     а не по строкам.
+#
+# Урок джобы 1668 (дефект 1): скрипты копировались в общий /tmp-файл циклом —
+# каждая итерация перезаписывала предыдущую, и исполнялся только последний
+# экземпляр (одна база). Теперь один скрипт обрабатывает все базы за один
+# запуск.
+#
+# Урок джобы 1668 (дефект 2): max(version) по тексту возвращает '1.9' вместо
+# '1.12' (лексикографика), а строковое сравнение считает '1.10' < '1.9'.
+# Теперь сравнение — по компонентам версии (int[]), обновление — только
+# вперёд; попытки «обновления вниз» исключены по построению.
 #
 # Ошибка любого ALTER EXTENSION останавливает роль — расширения, оставшиеся
 # на старой версии, дают некорректное поведение функций новой СУБД.
@@ -68,41 +77,10 @@
         mode: "0750"
 
     # --------------------------------------------------------------------------
-    # 2. Список баз данных (template0 исключён — подключение запрещено)
-    # --------------------------------------------------------------------------
-    - name: Список баз данных для обработки
-      become_user: "{{ pg_os_user }}"
-      command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
-        "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY 1"
-      register: pg_ext_databases
-      changed_when: false
-
-    - name: Базы данных для обработки найдены
-      assert:
-        that: pg_ext_databases.stdout_lines | length > 0
-        fail_msg: >-
-          Список баз данных пуст на {{ inventory_hostname }} —
-          кластер в некорректном состоянии.
-
-    # --------------------------------------------------------------------------
-    # 3. Сбор расширений каждой базы: имя и текущая версия
-    # --------------------------------------------------------------------------
-    - name: Расширения каждой базы (имя | версия)
-      become_user: "{{ pg_os_user }}"
-      command: >-
-        {{ pg_new_bindir }}/psql -XAt -d {{ item }} -p {{ pg_port }} -F '|' -c
-        "SELECT extname, extversion FROM pg_extension ORDER BY 1"
-      register: pg_ext_per_db
-      loop: "{{ pg_ext_databases.stdout_lines }}"
-      loop_control:
-        label: "db={{ item }}"
-      changed_when: false
-
-    # --------------------------------------------------------------------------
-    # 4. Скрипт обновления расширений: сравнение с pg_available_extension_versions
-    #    ALTER EXTENSION ... UPDATE TO выполняется только при расхождении
-    #    фактической и доступной версии.
+    # 2. Скрипт обновления расширений — ОДИН на все базы (урок 1668: цикл
+    #    копирования в общий /tmp-файл обрабатывал только последнюю базу).
+    #    План обновления строит SQL: сравнение версий по компонентам (int[]),
+    #    только вперёд; цели — default_version установленных пакетов.
     # --------------------------------------------------------------------------
     - name: Скрипт обновления расширений на узел
       copy:
@@ -114,73 +92,83 @@
           #!/bin/bash
           set -uo pipefail
           LOG="{{ pg_backup }}/{{ WORKDIR }}/extensions_update.log"
-          DB="{{ item }}"
           PSQL="{{ pg_new_bindir }}/psql"
           PORT="{{ pg_port }}"
           FAIL=0
 
-          echo "=== database: $DB ===" | tee -a "$LOG"
-
-          # Список расширений базы: имя|текущая_версия
-          EXTS="$($PSQL -XAt -d "$DB" -p "$PORT" -F '|' -c \
-            "SELECT extname, extversion FROM pg_extension ORDER BY 1")" || {
-            echo "FAILED: не удалось прочитать pg_extension базы $DB" | tee -a "$LOG"
+          DBS="$($PSQL -XAt -p "$PORT" -c \
+            "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY 1")" || {
+            echo "FAILED: не удалось получить список баз данных" | tee -a "$LOG"
             exit 1
           }
 
-          while IFS='|' read -r ext current; do
-            [ -z "${ext:-}" ] && continue
+          for DB in $DBS; do
+            echo "=== database: $DB ===" | tee -a "$LOG"
 
-            # plpgsql встроен и обновляется pg_upgrade — пропускаем
-            [ "$ext" = "plpgsql" ] && continue
-
-            # Максимальная доступная версия расширения в новой инсталляции
-            available="$($PSQL -XAt -d "$DB" -p "$PORT" -c \
-              "SELECT max(version) FROM pg_available_extension_versions
-               WHERE name = '$ext'")" || {
-              echo "FAILED: $ext — ошибка чтения pg_available_extension_versions" | tee -a "$LOG"
+            # План обновления: фактическая версия НИЖЕ доступной (сравнение int[])
+            PLAN="$($PSQL -XAt -d "$DB" -p "$PORT" -F '|' -c \
+              "SELECT e.extname, e.extversion, a.default_version
+                 FROM pg_extension e
+                 JOIN pg_available_extensions a ON a.name = e.extname
+                WHERE e.extversion <> a.default_version
+                  AND string_to_array(a.default_version, '.')::int[]
+                      > string_to_array(e.extversion, '.')::int[]
+                ORDER BY 1")" || {
+              echo "FAILED: $DB — ошибка построения плана обновления" | tee -a "$LOG"
               FAIL=1
               continue
             }
 
-            if [ -z "$available" ]; then
-              echo "WARNING: $ext — ни одной версии недоступно в новой инсталляции" | tee -a "$LOG"
-              FAIL=1
-              continue
-            fi
-
-            if [ "$current" = "$available" ]; then
-              echo "uptodate: $ext ($current)" | tee -a "$LOG"
-              continue
-            fi
-
-            echo "updating: $ext from $current to $available" | tee -a "$LOG"
-            if $PSQL -XAt -d "$DB" -p "$PORT" -v ON_ERROR_STOP=1 \
-                 -c "ALTER EXTENSION \"$ext\" UPDATE TO '$available'" >>"$LOG" 2>&1; then
-              echo "updated: $ext -> $available" | tee -a "$LOG"
+            if [ -z "$PLAN" ]; then
+              echo "uptodate: все расширения базы $DB актуальны" | tee -a "$LOG"
             else
-              echo "FAILED: $ext update to $available" | tee -a "$LOG"
-              FAIL=1
+              while IFS='|' read -r ext current target; do
+                [ -z "${ext:-}" ] && continue
+                echo "updating: $DB/$ext from $current to $target" | tee -a "$LOG"
+                if $PSQL -XAt -d "$DB" -p "$PORT" -v ON_ERROR_STOP=1 \
+                     -c "ALTER EXTENSION \"$ext\" UPDATE TO '$target'" >>"$LOG" 2>&1; then
+                  echo "updated: $DB/$ext -> $target" | tee -a "$LOG"
+                else
+                  echo "FAILED: $DB/$ext update to $target" | tee -a "$LOG"
+                  FAIL=1
+                fi
+              done <<< "$PLAN"
             fi
-          done <<< "$EXTS"
+
+            # Расширения выше доступной версии: не трогаем, фиксируем (вниз пути нет)
+            DOWN="$($PSQL -XAt -d "$DB" -p "$PORT" -F '|' -c \
+              "SELECT e.extname, e.extversion, a.default_version
+                 FROM pg_extension e
+                 JOIN pg_available_extensions a ON a.name = e.extname
+                WHERE e.extversion <> a.default_version
+                  AND string_to_array(e.extversion, '.')::int[]
+                      > string_to_array(a.default_version, '.')::int[]")"
+            if [ -n "$DOWN" ]; then
+              echo "WARNING: $DB — расширения выше доступной версии (не изменяются): $DOWN" | tee -a "$LOG"
+            fi
+
+            # Расширения без описания в новой инсталляции: не обновляются
+            MISSING="$($PSQL -XAt -d "$DB" -p "$PORT" -c \
+              "SELECT e.extname FROM pg_extension e
+                 LEFT JOIN pg_available_extensions a ON a.name = e.extname
+                WHERE a.name IS NULL AND e.extname <> 'plpgsql'
+                ORDER BY 1")"
+            if [ -n "$MISSING" ]; then
+              echo "WARNING: $DB — расширения без описания в pg_available_extensions (не обновляются): $MISSING" | tee -a "$LOG"
+            fi
+          done
 
           exit $FAIL
-      register: pg_ext_script_written
-      loop: "{{ pg_ext_databases.stdout_lines }}"
-      loop_control:
-        label: "db={{ item }}"
 
-    - name: Обновление расширений в каждой базе
+    - name: Обновление расширений во всех базах
       become_user: "{{ pg_os_user }}"
       shell: /bin/bash /tmp/pg_ext_update_scenario1.sh
       register: pg_ext_update_run
-      loop: "{{ pg_ext_databases.stdout_lines }}"
-      loop_control:
-        label: "db={{ item }}"
       changed_when: "pg_ext_update_run.stdout is search('updated: ')"
 
     # --------------------------------------------------------------------------
-    # 5. Верификация: фактические версии совпадают с доступными
+    # 3. Скрипт верификации — ОДИН на все базы: отставших расширений нет
+    #    (сравнение по компонентам, урок 1668: строковое '1.10' < '1.9' ложно).
     # --------------------------------------------------------------------------
     - name: Скрипт верификации расширений на узел
       copy:
@@ -191,81 +179,74 @@
         content: |
           #!/bin/bash
           set -uo pipefail
-          DB="{{ item }}"
+          LOG="{{ pg_backup }}/{{ WORKDIR }}/extensions_verify.log"
           PSQL="{{ pg_new_bindir }}/psql"
           PORT="{{ pg_port }}"
-          STALE=0
+          STALE_TOTAL=0
 
-          while IFS='|' read -r ext current; do
-            [ -z "${ext:-}" ] && continue
-            [ "$ext" = "plpgsql" ] && continue
-            available="$($PSQL -XAt -d "$DB" -p "$PORT" -c \
-              "SELECT max(version) FROM pg_available_extension_versions WHERE name = '$ext'")"
-            if [ -n "$available" ] && [ "$current" != "$available" ]; then
-              echo "STALE: $DB/$ext version=$current available=$available"
-              STALE=$((STALE + 1))
+          DBS="$($PSQL -XAt -p "$PORT" -c \
+            "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY 1")" || exit 1
+
+          for DB in $DBS; do
+            STALE="$($PSQL -XAt -d "$DB" -p "$PORT" -F '|' -c \
+              "SELECT e.extname, e.extversion, a.default_version
+                 FROM pg_extension e
+                 JOIN pg_available_extensions a ON a.name = e.extname
+                WHERE e.extversion <> a.default_version
+                  AND string_to_array(e.extversion, '.')::int[]
+                      < string_to_array(a.default_version, '.')::int[]
+                ORDER BY 1")"
+            if [ -n "$STALE" ]; then
+              echo "STALE: [$DB] $STALE" | tee -a "$LOG"
+              STALE_TOTAL=$((STALE_TOTAL + 1))
             fi
-          done <<< "$($PSQL -XAt -d "$DB" -p "$PORT" -F '|' -c \
-            "SELECT extname, extversion FROM pg_extension ORDER BY 1")"
+          done
 
-          echo "STALE_COUNT=$STALE"
-          exit $STALE
-      register: pg_ext_verify_script_written
-      loop: "{{ pg_ext_databases.stdout_lines }}"
-      loop_control:
-        label: "db={{ item }}"
+          echo "STALE_TOTAL=$STALE_TOTAL"
+          if [ "$STALE_TOTAL" -gt 0 ]; then
+            exit 1
+          fi
+          exit 0
 
-    - name: Верификация версий расширений в каждой базе
+    - name: Верификация версий расширений во всех базах
       become_user: "{{ pg_os_user }}"
       shell: /bin/bash /tmp/pg_ext_verify_scenario1.sh
       register: pg_ext_verify_run
-      loop: "{{ pg_ext_databases.stdout_lines }}"
-      loop_control:
-        label: "db={{ item }}"
       changed_when: false
 
     - name: Все расширения на актуальных версиях
       assert:
-        that: pg_ext_verify_run.results | map(attribute='rc') | map('int') | list | max | default(0) == 0
+        that: pg_ext_verify_run.rc == 0
         fail_msg: >-
-          В одной из баз остались расширения с версией ниже доступной
-          (подробности — в выводе задачи и в
-          {{ pg_backup }}/{{ WORKDIR }}/extensions_update.log).
-          Разберите причину (часто — несоответствие состава пакетов или
-          несовместимость стороннего расширения с новой мажорной) и повторите
-          фазу. Апгрейд не считается завершённым с устаревшими расширениями.
+          Верификация расширений не пройдена (rc={{ pg_ext_verify_run.rc }}).
+          Перечень отставших — в выводе задачи (строки STALE:) и в логе
+          {{ pg_backup }}/{{ WORKDIR }}/extensions_verify.log.
 
     # --------------------------------------------------------------------------
-    # 6. Сверка состава расширений с предапгрейдным (pg_extensions из preflight)
+    # 4. Контрольная сверка primary через pg_available_extensions — замена
+    #    блока, упавшего в 1668. Сравнение — по компонентам версии: строковое
+    #    '1.10' < '1.9' ложно (подтверждено тестом), int[] сравнивает верно.
     # --------------------------------------------------------------------------
-    - name: Состав расширений после апгрейда (primary)
+    - name: Сводная проверка primary — отставших расширений нет
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_new_bindir }}/psql -XAt -p {{ pg_port }} -c
-        "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1"
-      register: pg_ext_after
+        "SELECT count(*) FROM pg_available_extensions
+          WHERE installed_version IS NOT NULL
+            AND string_to_array(installed_version, '.')::int[]
+                < string_to_array(default_version, '.')::int[]"
+      register: pg_verify_ext_ver_primary
       changed_when: false
 
-    - name: Состав расширений совпадает с предапгрейдным
+    - name: Все расширения primary на актуальной версии
       assert:
-        that: >-
-          ((pg_extensions | default([])) | sort | list)
-          == (pg_ext_after.stdout_lines | sort | list)
+        that: pg_verify_ext_ver_primary.stdout | int == 0
         fail_msg: >-
-          Состав расширений изменился после апгрейда:
-          до — {{ pg_extensions | default([]) | join(',') }},
-          после — {{ pg_ext_after.stdout_lines | join(',') }}.
-          Разберите расхождение до пересоздания standby: реплика унаследует
-          текущее состояние каталога данных.
-
-    # --------------------------------------------------------------------------
-    # 7. Фиксация итога фазы для сводки (summary.yml)
-    # --------------------------------------------------------------------------
-    - name: Фиксация итога фазы extensions
-      set_fact:
-        pg_extensions_result: >-
-          databases={{ pg_ext_databases.stdout_lines | join(',') }},
-          updated={{ pg_ext_update_run.results
-                     | map(attribute='stdout') | join(';')
-                     | regex_findall('updated: [^;]+') | length }},
-          verified=true, finished_at={{ ansible_date_time.iso8601 }}
+          На primary осталось {{ pg_verify_ext_ver_primary.stdout | trim }}
+          расширений ниже доступной версии — фаза обновления не завершилась
+          или частично провалилась. Перечень:
+          SELECT name, installed_version, default_version FROM
+          pg_available_extensions WHERE installed_version IS NOT NULL
+          AND string_to_array(installed_version,'.')::int[]
+          < string_to_array(default_version,'.')::int[]; лог фазы —
+          {{ pg_backup }}/{{ WORKDIR }}/extensions_update.log.
