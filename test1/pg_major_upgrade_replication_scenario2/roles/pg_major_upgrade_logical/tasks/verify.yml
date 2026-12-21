@@ -95,3 +95,50 @@
           version={{ pg_new_version }},
           in_recovery=true,
           verified_at={{ ansible_date_time.iso8601 }}
+
+# ----------------------------------------------------------------------------
+# Запись summary.info на диск (для guard-проверок фазы cleanup)
+# Файл пишется на psql1 (green-primary) — cleanup стартует с него.
+# ----------------------------------------------------------------------------
+- name: Формирование и запись summary.info
+  when: pg_is_green_master | bool
+  copy:
+    content: |
+      ============================================================================
+      СВОДКА МАЖОРНОГО ОБНОВЛЕНИЯ PostgreSQL — СЦЕНАРИЙ 2 (логическая репликация)
+      ============================================================================
+      scenario:              2 (logical replication, co-located)
+      finished_at:           {{ ansible_date_time.iso8601 }}
+      old_version:           {{ pg_old_version }}
+      new_version:           {{ pg_new_version }}
+      blue:                  {{ pg_blue_master }}:{{ pg_blue_port }} + {{ pg_blue_standby }}:{{ pg_blue_port }}
+      green:                 {{ pg_green_master }}:{{ pg_green_port_effective | default(pg_green_port) }} + {{ pg_green_standby }}
+      method:                {{ 'pg_createsubscriber' if pg_use_pg_createsubscriber | bool else 'CREATE SUBSCRIPTION' }}
+      port_swap:             {{ pg_port_swap | bool }}
+      preflight:             {{ pg_preflight_result | default('') | trim }}
+      green_prepare:         {{ pg_green_prepare_result | default('') | trim }}
+      lag_monitor:           {{ pg_lag_monitor_result | default('') | trim }}
+      freeze_blue:           {{ pg_freeze_result | default('') | trim }}
+      sync_sequences:        {{ pg_sync_sequences_result | default('') | trim }}
+      cutover:               {{ pg_cutover_result | default('') | trim }}
+      promote_green:         {{ pg_promote_result | default('') | trim }}
+      rebuild_standby:       {{ pg_rebuild_standby_result | default('') | trim }}
+      verify:                {{ pg_verify_result | default('') | trim }}
+    dest: "{{ pg_backup }}/{{ WORKDIR }}/summary.info"
+    owner: "{{ pg_os_user }}"
+    group: "{{ pg_os_user }}"
+    mode: "0600"
+
+- name: Подтверждение записи summary.info
+  when: pg_is_green_master | bool
+  stat:
+    path: "{{ pg_backup }}/{{ WORKDIR }}/summary.info"
+  register: summary_stat
+
+- name: summary.info существует
+  when: pg_is_green_master | bool
+  assert:
+    that: summary_stat.stat.exists
+    fail_msg: >-
+      {{ pg_backup }}/{{ WORKDIR }}/summary.info не создан — фаза verify
+      не завершена. Фаза cleanup (следующий запуск) не пройдёт guard-проверку.
