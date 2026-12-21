@@ -9,3 +9,5 @@
 - import_tasks: promote_green.yml
 - import_tasks: rebuild_standby.yml
 - import_tasks: verify.yml
+- import_tasks: cleanup.yml
+  tags: [never, cleanup]
