@@ -1,10 +1,71 @@
 ---
+# test1/pg_major_upgrade_replication_scenario2/pg_major_upgrade_replication_scenario2.yml
+# ============================================================================
+# Сценарий 2: мажорное обновление кластера репликации PostgreSQL
+# (логическая репликация Blue/Green, co-located blue и green на psql1).
+#
+# Плей 1 — инсталляция PostgreSQL {{ new_version }} ролью postgresql.
+#   Подключается ТОЛЬКО tasks/install.yml (include_role + tasks_from):
+#     - PGDG-ключ и репозиторий (pgdg.sources.j2);
+#     - пакеты postgresql-18, postgresql-client-18, contrib, расширения;
+#     - createcluster.conf с create_main_cluster=false — автосоздание
+#       кластера 18/main хуками postgresql-common исключено (механизм
+#       проверен в Job 978).
+#   Фазы dirs/configure/tune/report роли НЕ выполняются: они рассчитаны
+#   на чистый хост и затрагивали бы живой blue-кластер (маскирование
+#   юнитов, pg_createcluster в /data/pg_data, рестарт postgresql-custom).
+#   Каталоги и кластер green создаёт фаза green_prepare роли обновления.
+#
+# Плей 2 — сценарий обновления (без изменений):
+#   prepare_blue → preflight → green_prepare → … → cleanup.
+#   pre_tasks с assert на бинарники PG18 остаются как подтверждение
+#   результата инсталляции.
+# ============================================================================
+
+- name: Установка PostgreSQL {{ new_version }} на узлы кластера
+  hosts: psql_nodes
+  become: true
+  any_errors_fatal: true
+  vars_files:
+    - group_vars/all.yml
+  tasks:
+    - name: Установка пакетов PostgreSQL {{ new_version }} ролью postgresql (только install.yml)
+      ansible.builtin.include_role:
+        name: postgresql
+        tasks_from: install.yml
+      vars:
+        pg_version: "{{ new_version | int }}"
+
+    - name: Бинарники PostgreSQL {{ new_version }} установлены
+      ansible.builtin.stat:
+        path: "/usr/lib/postgresql/{{ new_version | int }}/bin/initdb"
+      register: pg18_initdb_check
+
+    - name: Подтверждение инсталляции PostgreSQL {{ new_version }}
+      ansible.builtin.assert:
+        that: pg18_initdb_check.stat.exists
+        fail_msg: >-
+          После выполнения install.yml на {{ inventory_hostname }} отсутствует
+          /usr/lib/postgresql/{{ new_version }}/bin/initdb — проверьте лог установки пакетов.
+
 - name: Мажорное обновление кластера репликации PostgreSQL — сценарий 2 (логическая репликация Blue/Green)
   hosts: psql_nodes
   gather_facts: true
   become: true
-  any_errors_fatal: true          # ← добавить эту строку
+  any_errors_fatal: true
   vars_files:
     - group_vars/all.yml
+  pre_tasks:
+    - name: Бинарники PostgreSQL {{ pg_new_version }} (initdb) присутствуют
+      ansible.builtin.stat:
+        path: "{{ pg_new_bindir }}/initdb"
+      register: pg_new_bindir_check
+
+    - name: Бинарники PostgreSQL {{ pg_new_version }} установлены на {{ inventory_hostname }}
+      ansible.builtin.assert:
+        that: pg_new_bindir_check.stat.exists
+        fail_msg: >-
+          На {{ inventory_hostname }} отсутствует {{ pg_new_bindir }}/initdb.
+          Установите пакет postgresql-{{ pg_new_version }} на оба узла до запуска сценария.
   roles:
     - pg_major_upgrade_logical
