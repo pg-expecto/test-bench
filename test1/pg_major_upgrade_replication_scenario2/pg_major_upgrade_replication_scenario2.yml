@@ -1,0 +1,9 @@
+---
+- name: Мажорное обновление кластера репликации PostgreSQL — сценарий 2 (логическая репликация Blue/Green)
+  hosts: psql_nodes
+  gather_facts: true
+  become: true
+  vars_files:
+    - group_vars/all.yml
+  roles:
+    - pg_major_upgrade_logical
