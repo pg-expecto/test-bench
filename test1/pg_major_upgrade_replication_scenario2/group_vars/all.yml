@@ -8,7 +8,8 @@ slave_node: "psql2"                # standby blue-кластера
 is_need_backup: true
 pg_run_reindex: false
 pg_port_swap: false                # ← Survey: не переносить green на 5432
-pg_use_pg_createsubscriber: true   # ← Survey: использовать pg_createsubscriber (PG 17+)
+pg_use_pg_createsubscriber: false  # Survey: false → ветка B (initdb + pg_dump --schema-only)
+
 
 # ============================================================================
 # Версии
