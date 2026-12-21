@@ -1,4 +1,5 @@
 ---
+# tasks/prepare_blue.yml
 # ============================================================================
 # Фаза prepare_blue — приведение blue-кластера к требованиям логической репликации
 #
@@ -24,6 +25,15 @@
 # (типовые connection pools). Если окно НЕ допускает даже этого —
 # установите wal_level=logical вручную заранее: playbook обнаружит
 # готовый wal_level и перезапуск НЕ выполнит.
+#
+# Изменения после Job 1781:
+#   1) Разбор pg_settings выполняется через map('split', '|') без
+#      select('match', ...) — разбор больше не зависит от экранирования
+#      регэкспов (устраняет класс ошибок «wal_level=10» и восстанавливает
+#      идемпотентность: при wal_level=logical перезапуск пропускается).
+#   2) Каталог логов blue создаётся перед pg_ctl restart — устраняет
+#      причину сбоя Job 1781: «cannot create /var/log/postgresql/blue/
+#      pg_blue.log: Directory nonexistent» (stop прошёл, start упал).
 # ============================================================================
 
 # ----------------------------------------------------------------------------
@@ -110,22 +120,18 @@
       register: blue_params_before
       changed_when: false
 
-    - name: Разбор текущих параметров blue
+    - name: Разбор текущих параметров blue (без регэкспов)
       set_fact:
-        blue_wal_level_before: >-
-          {{ (blue_params_before.stdout_lines
-              | select('match', '^wal_level\\|') | first | default('wal_level|'))
-             .split('|')[1] | default('') | trim }}
-        blue_max_slots_before: >-
-          {{ (blue_params_before.stdout_lines
-              | select('match', '^max_replication_slots\\|') | first
-              | default('max_replication_slots|0')).split('|')[1]
-             | default('0') | int }}
-        blue_max_senders_before: >-
-          {{ (blue_params_before.stdout_lines
-              | select('match', '^max_wal_senders\\|') | first
-              | default('max_wal_senders|0')).split('|')[1]
-             | default('0') | int }}
+        blue_params_map: >-
+          {{ dict(blue_params_before.stdout_lines
+                  | map('split', '|')) }}
+
+    - name: Извлечение значений параметров blue
+      set_fact:
+        blue_wal_level_before: "{{ blue_params_map.get('wal_level', '') | trim }}"
+        blue_max_slots_before: "{{ blue_params_map.get('max_replication_slots', '0') | trim | int }}"
+        blue_max_senders_before: "{{ blue_params_map.get('max_wal_senders', '0') | trim | int }}"
+
 
     - name: Отчёт о текущих параметрах blue
       debug:
@@ -147,6 +153,15 @@
             {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
             "ALTER SYSTEM SET wal_level = 'logical'"
           changed_when: true
+
+        - name: Каталог логов blue существует (перед pg_ctl restart)
+          become: true
+          file:
+            path: "{{ pg_blue_log }}"
+            state: directory
+            owner: "{{ pg_os_user }}"
+            group: "{{ pg_os_user }}"
+            mode: "0750"
 
         - name: Перезапуск blue-primary (pg_ctl restart)
           become_user: "{{ pg_os_user }}"
