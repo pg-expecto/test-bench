@@ -1,0 +1,97 @@
+---
+# ============================================================================
+# Фаза verify — пост-проверки кластера после миграции
+# ============================================================================
+
+# ------------------------------------------------------------------------
+# Green-primary
+# ------------------------------------------------------------------------
+- name: Пост-проверки на green-primary
+  when: pg_is_green_master | bool
+  block:
+
+    - name: Версия green = целевая
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port_effective }} -c
+        "SELECT current_setting('server_version_num')::int / 10000"
+      register: v_version
+      changed_when: false
+
+    - name: Версия подтверждена
+      assert:
+        that: v_version.stdout | int == pg_new_version | int
+
+    - name: Green не в recovery
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port_effective }} -c
+        "SELECT pg_is_in_recovery()"
+      register: v_recovery
+      changed_when: false
+
+    - name: Green является primary
+      assert:
+        that: v_recovery.stdout | trim == 'f'
+
+    - name: Таблицы присутствуют (целостность данных)
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port_effective }} -c
+        "SELECT count(*) FROM pg_stat_user_tables"
+      register: v_tables
+      changed_when: false
+
+    - name: Таблицы на green присутствуют
+      assert:
+        that: v_tables.stdout | int > 0
+
+    - name: Streaming-репликация на green активна
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port_effective }} -c
+        "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'"
+      register: v_streaming
+      changed_when: false
+
+    - name: Физическая репликация работает
+      assert:
+        that: v_streaming.stdout | int >= 1
+
+    - name: Фиксация итога verify (primary)
+      set_fact:
+        pg_verify_result: >-
+          node={{ inventory_hostname }}, role=primary,
+          version={{ pg_new_version }},
+          effective_port={{ pg_green_port_effective }},
+          tables={{ v_tables.stdout | trim }},
+          streaming_replicas={{ v_streaming.stdout | trim }},
+          verified_at={{ ansible_date_time.iso8601 }}
+
+# ------------------------------------------------------------------------
+# Green-standby
+# ------------------------------------------------------------------------
+- name: Пост-проверки на green-standby
+  when: pg_is_green_standby | bool
+  block:
+
+    - name: Standby в recovery
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p
+        {{ hostvars[pg_green_master]['pg_green_port_effective'] | default(pg_green_port) }} -c
+        "SELECT pg_is_in_recovery()"
+      register: v_sb_recovery
+      changed_when: false
+
+    - name: Green-standby в recovery
+      assert:
+        that: v_sb_recovery.stdout | trim == 't'
+
+    - name: Фиксация итога verify (standby)
+      set_fact:
+        pg_verify_result: >-
+          node={{ inventory_hostname }}, role=standby,
+          version={{ pg_new_version }},
+          in_recovery=true,
+          verified_at={{ ansible_date_time.iso8601 }}
