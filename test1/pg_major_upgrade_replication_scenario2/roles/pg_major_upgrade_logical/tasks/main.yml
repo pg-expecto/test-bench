@@ -1,5 +1,6 @@
 ---
-- import_tasks: preflight.yml
+- import_tasks: prepare_blue.yml        # ← НОВОЕ: wal_level=logical + перезапуск blue ДО preflight
+- import_tasks: preflight.yml           # предпроверки (blue уже готов)
 - import_tasks: green_prepare.yml
 - import_tasks: logical_replication.yml
 - import_tasks: lag_monitor.yml
