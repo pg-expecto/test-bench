@@ -1,0 +1,154 @@
+---
+# ============================================================================
+# Фаза cutover — переключение трафика на green
+#
+# Co-located: blue-primary (5432) и green-primary (5433) на psql1.
+# Порядок:
+#   1) убедиться, что lag=0 (green догнал blue);
+#   2) отключить подписку (уже не нужна — данные синхронизированы);
+#   3) удалить публикацию на blue;
+#   4) остановить blue-primary (5432 освобождается);
+#   5) остановить blue-standby на psql2 (потерял источник);
+#   6) [опционально, pg_port_swap=true] — перевести green на 5432.
+# ============================================================================
+
+# ------------------------------------------------------------------------
+# 1. Финальная проверка лага (green)
+# ------------------------------------------------------------------------
+- name: Финальный контроль лага перед cutover
+  when: pg_is_green_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+    "SELECT coalesce(max(pg_wal_lsn_diff(pg_current_wal_lsn(), latest_end_lsn)), 0)::bigint
+     FROM pg_stat_subscription
+     WHERE subname = '{{ pg_subscription_name }}'"
+  register: lag_before_cutover
+  changed_when: false
+
+- name: Лаг перед cutover = 0
+  when: pg_is_green_master | bool
+  assert:
+    that: lag_before_cutover.stdout | int == 0
+    fail_msg: >-
+      Лаг перед cutover = {{ lag_before_cutover.stdout }} байт.
+      Дождитесь полной синхронизации.
+
+# ------------------------------------------------------------------------
+# 2. Отключение подписки на green
+# ------------------------------------------------------------------------
+- name: Отключение подписки на green
+  when: pg_is_green_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+    "ALTER SUBSCRIPTION {{ pg_subscription_name }} DISABLE"
+  changed_when: true
+
+# ------------------------------------------------------------------------
+# 3. Удаление публикации на blue
+# ------------------------------------------------------------------------
+- name: Удаление публикации на blue
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "DROP PUBLICATION IF EXISTS {{ pg_publication_name }}"
+  changed_when: true
+
+# ------------------------------------------------------------------------
+# 4. Остановка blue-primary на psql1 (освобождает порт 5432)
+# ------------------------------------------------------------------------
+- name: Остановка blue-primary
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/pg_ctl stop -D {{ pg_blue_data }}
+    -m fast -t {{ pg_start_stop_timeout }} -w
+  register: blue_stop
+
+- name: Blue-primary остановлен штатно
+  when: pg_is_blue_master | bool
+  assert:
+    that: blue_stop.rc == 0
+
+- name: Порт blue ({{ pg_blue_port }}) свободен
+  when: pg_is_blue_master | bool
+  wait_for:
+    host: 127.0.0.1
+    port: "{{ pg_blue_port }}"
+    state: stopped
+    timeout: 30
+
+# ------------------------------------------------------------------------
+# 5. Остановка blue-standby на psql2
+# ------------------------------------------------------------------------
+- name: Остановка blue-standby
+  when: pg_is_blue_standby | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/pg_ctl stop -D {{ pg_blue_data }}
+    -m fast -t {{ pg_start_stop_timeout }} -w
+  register: blue_standby_stop
+  failed_when: >-
+    blue_standby_stop.rc != 0
+    and 'not running' not in (blue_standby_stop.stderr | default(''))
+
+- name: Порт blue на psql2 освобождён
+  when: pg_is_blue_standby | bool
+  wait_for:
+    host: 127.0.0.1
+    port: "{{ pg_blue_port }}"
+    state: stopped
+    timeout: 30
+
+# ------------------------------------------------------------------------
+# 6. Port swap (опционально): green переходит с 5433 на 5432
+# ------------------------------------------------------------------------
+- name: Port swap — green переводится на порт blue ({{ pg_blue_port }})
+  when:
+    - pg_is_green_master | bool
+    - pg_port_swap | bool
+  block:
+    - name: Установка нового порта для green (ALTER SYSTEM)
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        "ALTER SYSTEM SET port = {{ pg_blue_port }}"
+      changed_when: true
+
+    - name: Перезапуск green (применение нового порта)
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/pg_ctl restart -D {{ pg_green_data }}
+        -l {{ pg_green_log }}/pg_green.log -w -t {{ pg_start_stop_timeout }}
+      register: green_restart_swap
+
+    - name: Green перезапущен на порту {{ pg_blue_port }}
+      assert:
+        that: green_restart_swap.rc == 0
+
+    - name: Ожидание готовности green на новом порту
+      wait_for:
+        host: 127.0.0.1
+        port: "{{ pg_blue_port }}"
+        state: started
+        timeout: 60
+
+    - name: Обновление факта эффективного порта green
+      set_fact:
+        pg_green_port_effective: "{{ pg_blue_port }}"
+
+- name: Без port swap — green остаётся на {{ pg_green_port }}
+  when:
+    - pg_is_green_master | bool
+    - not pg_port_swap | bool
+  set_fact:
+    pg_green_port_effective: "{{ pg_green_port }}"
+
+- name: Фиксация итога cutover
+  set_fact:
+    pg_cutover_result: >-
+      blue_stopped=true, port_swap={{ pg_port_swap | bool }},
+      green_effective_port={{ pg_green_port_effective | default(pg_green_port) }},
+      finished_at={{ ansible_date_time.iso8601 }}
