@@ -4,46 +4,163 @@
 #
 # Co-located: blue-primary (5432) и green-primary (5433) на psql1.
 # Порядок:
-#   1) убедиться, что lag=0 (green догнал blue);
-#   2) отключить подписку (уже не нужна — данные синхронизированы);
+#   0) fail-fast барьеры: подписка активна; начальная синхронизация
+#      завершена (srsubstate = r); таблицы публикации реплицируют
+#      UPDATE/DELETE (PK или REPLICA IDENTITY FULL);
+#   1) убедиться, что лаг в пределах порога (green догнал blue);
+#   2) удалить подписку на green (DROP, а не DISABLE — DISABLE сохранял бы
+#      репликационный слот на blue, и blue продолжал бы удерживать WAL);
 #   3) удалить публикацию на blue;
 #   4) остановить blue-primary (5432 освобождается);
 #   5) остановить blue-standby на psql2 (потерял источник);
 #   6) [опционально, pg_port_swap=true] — перевести green на 5432.
+#
+# Изменения после разбора (для чистого кластера):
+#   - лаг считается НА BLUE: pg_current_wal_lsn() должен измеряться на том
+#     же кластере, что и второй аргумент. В прежней версии оба берлись с
+#     green (pg_current_wal_lsn() green против latest_end_lsn blue) —
+#     проверка всегда проходила впустую;
+#   - критерий == 0 заменён на порог pg_max_lag_bytes: blue непрерывно
+#     генерирует фоновый WAL (autovacuum, контрольные точки), ноль
+#     недостижим;
+#   - отсутствие строки подписки в pg_stat_subscription больше не считается
+#     лагом 0 — это отказ проверки, а не её успешное завершение;
+#   - добавлен барьер завершённости начальной синхронизации
+#     (pg_subscription_rel.srsubstate <> 'r' — пусто);
+#   - добавлен барьер replica identity: таблицы без PK и без
+#     REPLICA IDENTITY FULL не реплицируют UPDATE/DELETE — cutover
+#     останавливается с явным списком таких таблиц.
 # ============================================================================
 
 # ------------------------------------------------------------------------
-# 1. Финальная проверка лага (green)
+# 0. Fail-fast барьеры перед переключением
 # ------------------------------------------------------------------------
-- name: Финальный контроль лага перед cutover
+- name: Барьеры cutover на green-primary
+  when: pg_is_green_master | bool
+  block:
+
+    - name: Подписка присутствует и активна на green
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -F '|' -c
+        "SELECT subname, subenabled FROM pg_subscription
+         WHERE subname = '{{ pg_subscription_name }}'"
+      register: sub_gate
+      changed_when: false
+
+    - name: Подписка активна — cutover разрешён
+      assert:
+        that:
+          - sub_gate.stdout | trim | length > 0
+          - (sub_gate.stdout | trim).split('|') | length == 2
+          - (sub_gate.stdout | trim).split('|')[1] == 't'
+        fail_msg: >-
+          Подписка {{ pg_subscription_name }} не найдена или отключена на
+          green (вывод: '{{ sub_gate.stdout | trim }}'). Cutover невозможен:
+          начальная синхронизация не подтверждена.
+
+    - name: Таблицы с незавершённой начальной синхронизацией
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -F '|' -c
+        "SELECT s.srsubid, r.srsubstate
+         FROM pg_subscription_rel r
+         JOIN pg_subscription s ON s.oid = r.srsubid
+         WHERE s.subname = '{{ pg_subscription_name }}'
+           AND r.srsubstate <> 'r'"
+      register: not_ready_tables
+      changed_when: false
+
+    - name: Начальная синхронизация всех таблиц завершена (srsubstate = r)
+      assert:
+        that: not_ready_tables.stdout | trim | length == 0
+        fail_msg: >-
+          Не все таблицы прошли начальную синхронизацию (srsubstate <> 'r'):
+          {{ not_ready_tables.stdout | trim }}.
+          Дождитесь завершения (см. отчёт фазы logical_replication) и
+          повторите прогон, либо увеличьте pg_replication_wait_retries.
+
+    - name: Таблицы публикации без PK и без REPLICA IDENTITY FULL
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        "SELECT n.nspname || '.' || c.relname
+         FROM pg_publication_tables t
+         JOIN pg_class c ON c.oid = t.relid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
+         WHERE i.indexrelid IS NULL
+           AND c.relreplident = 'd'
+         ORDER BY 1"
+      register: no_pk_tables
+      changed_when: false
+
+    - name: Все таблицы публикации реплицируют UPDATE/DELETE
+      assert:
+        that: no_pk_tables.stdout | trim | length == 0
+        fail_msg: >-
+          Таблицы без первичного ключа и без REPLICA IDENTITY FULL —
+          UPDATE/DELETE для них не реплицируются логической подпиской:
+          {{ no_pk_tables.stdout_lines | join(', ') }}.
+          Выполните на blue: ALTER TABLE ... REPLICA IDENTITY FULL
+          (и дождитесь догоняющего WAL), затем повторите прогон.
+
+# ------------------------------------------------------------------------
+# 1. Финальная проверка лага (latest_end_lsn с green, diff на blue)
+# ------------------------------------------------------------------------
+- name: Чтение latest_end_lsn подписки на green
   when: pg_is_green_master | bool
   become_user: "{{ pg_os_user }}"
   command: >-
     {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
-    "SELECT coalesce(max(pg_wal_lsn_diff(pg_current_wal_lsn(), latest_end_lsn)), 0)::bigint
+    "SELECT coalesce(max(latest_end_lsn)::text, '')
      FROM pg_stat_subscription
      WHERE subname = '{{ pg_subscription_name }}'"
+  register: green_latest_lsn
+  changed_when: false
+
+- name: Подписка передаёт позицию WAL (latest_end_lsn не пуст)
+  when: pg_is_green_master | bool
+  assert:
+    that: green_latest_lsn.stdout | trim | length > 0
+    fail_msg: >-
+      В pg_stat_subscription нет строки с latest_end_lsn для подписки
+      {{ pg_subscription_name }} — воркер не отвечает. Лаг не может быть
+      проверен; cutover отменяется (это НЕ «лаг = 0»).
+
+- name: Расчёт лага на blue (pg_current_wal_lsn против latest_end_lsn)
+  when: pg_is_green_master | bool
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '{{ green_latest_lsn.stdout | trim }}')::bigint"
   register: lag_before_cutover
   changed_when: false
 
-- name: Лаг перед cutover = 0
+- name: Лаг перед cutover в пределах порога
   when: pg_is_green_master | bool
   assert:
-    that: lag_before_cutover.stdout | int == 0
+    that: lag_before_cutover.stdout | int <= pg_max_lag_bytes | int
     fail_msg: >-
-      Лаг перед cutover = {{ lag_before_cutover.stdout }} байт.
-      Дождитесь полной синхронизации.
+      Лаг перед cutover = {{ lag_before_cutover.stdout }} байт
+      (порог {{ pg_max_lag_bytes }}). Дождитесь догоняющей репликации.
 
 # ------------------------------------------------------------------------
-# 2. Отключение подписки на green
+# 2. Удаление подписки на green (DROP, а не DISABLE — слот освобождается
+#    на blue штатно, пока blue ещё отвечает)
 # ------------------------------------------------------------------------
-- name: Отключение подписки на green
+- name: Удаление подписки на green
   when: pg_is_green_master | bool
   become_user: "{{ pg_os_user }}"
   command: >-
     {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
-    "ALTER SUBSCRIPTION {{ pg_subscription_name }} DISABLE"
-  changed_when: true
+    "DROP SUBSCRIPTION {{ pg_subscription_name }}"
+  register: sub_drop
+  failed_when: >-
+    sub_drop.rc != 0
+    and 'does not exist' not in (sub_drop.stderr | default(''))
+  changed_when: sub_drop.rc == 0
 
 # ------------------------------------------------------------------------
 # 3. Удаление публикации на blue
@@ -146,7 +263,12 @@
   set_fact:
     pg_green_port_effective: "{{ pg_green_port }}"
 
+# ------------------------------------------------------------------------
+# 7. Фиксация итога (только на green-primary — при падении blue-primary
+#    факт не должен создаваться на psql2: Job 1814)
+# ------------------------------------------------------------------------
 - name: Фиксация итога cutover
+  when: pg_is_green_master | bool
   set_fact:
     pg_cutover_result: >-
       blue_stopped=true, port_swap={{ pg_port_swap | bool }},
