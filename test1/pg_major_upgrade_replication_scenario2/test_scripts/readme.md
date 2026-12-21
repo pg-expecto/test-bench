@@ -2,7 +2,7 @@
 
 populate_blue_test.sh — тестовое наполнение blue
 
-№# Порядок запуска populate_blue_test.sh
+# Порядок запуска populate_blue_test.sh
 После создания исходного кластера репликации, до запуска роли мажорного обновления. Точнее — между двумя этими шагами:
 
 Развёртывание исходного кластера (роль physical_replication): blue-primary 17.12 на psql1:5432 + standby на psql2, streaming подтверждён.
