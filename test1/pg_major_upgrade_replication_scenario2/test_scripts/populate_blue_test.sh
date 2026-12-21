@@ -29,6 +29,8 @@ PORT="${PORT:-5432}"
 DB="${DB:-postgres}"
 TABLE="${TABLE:-bench_log}"
 ROWS="${ROWS:-100}"
+REPLICATION_USER="${REPLICATION_USER:-replicator}"
+
 
 log() { echo "[populate_blue_test] $*"; }
 
@@ -41,6 +43,13 @@ log "Создание таблицы ${TABLE} (IF NOT EXISTS)..."
     created_at  timestamptz NOT NULL DEFAULT now()
   )"
 log "Таблица ${TABLE} готова."
+
+# --- 1a. Права SELECT для replicator (условие начальной синхронизации) -----
+log "Выдача SELECT на ${TABLE} для ${REPLICATION_USER}..."
+"$PSQL" -XAt -v ON_ERROR_STOP=1 -p "$PORT" -d "$DB" -c \
+  "GRANT SELECT ON ${TABLE} TO ${REPLICATION_USER}"
+log "Права SELECT выданы."
+
 
 # --- 2. Вставка данных (только в пустую таблицу) ----------------------------
 COUNT=$("$PSQL" -XAt -p "$PORT" -d "$DB" -c "SELECT count(*) FROM ${TABLE}")
