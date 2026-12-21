@@ -13,6 +13,21 @@
 # ----------------------------------------------------------------------------
 # Blue-кластер должен быть жив, здоров, в streaming (на psql2)
 # ----------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Гейт: фаза prepare_blue должна завершиться успешно на blue-primary.
+# Без этого green-фаза может готовиться при лежащем blue (как в Job 1781,
+# где после неудачного перезапуска пьес продолжил работу на psql2).
+# ----------------------------------------------------------------------------
+- name: Результат prepare_blue зафиксирован на blue-primary
+  assert:
+    that: hostvars[pg_blue_master].pg_prepare_blue_result is defined
+    fail_msg: >-
+      Фаза prepare_blue не завершилась успешно на {{ pg_blue_master }}
+      (факт pg_prepare_blue_result не зафиксирован). Blue-primary мог
+      остаться остановлен после неудачного перезапуска (Job 1781).
+      Проверьте статус blue на {{ pg_blue_master }} и повторите запуск:
+      prepare_blue идёт первой и идемпотентна.
+
 - name: Blue-кластер отвечает на psql1
   when: pg_is_blue_master | bool
   become_user: "{{ pg_os_user }}"
@@ -166,7 +181,7 @@
   command: >-
     {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
     "SELECT count(*) FROM pg_stat_activity
-     WHERE query ~* '^\\s*(ALTER|CREATE|DROP|TRUNCATE)\\s'
+     WHERE query ~* '^\s*(ALTER|CREATE|DROP|TRUNCATE)\s'
        AND state = 'active'"
   register: blue_ddl_active
   changed_when: false
@@ -211,16 +226,29 @@
 # Обход проверки: pg_skip_space_check = true (только для стенда
 # или осознанного риска).
 # ----------------------------------------------------------------------------
-- name: Измерение размера blue-кластера (pg_blue_data + pg_blue_wal)
+- name: Определение фактического каталога WAL blue
+  shell: |
+    if [ -d "{{ pg_blue_wal }}" ]; then
+      echo "{{ pg_blue_wal }}"
+    else
+      echo "{{ pg_blue_data }}/pg_wal"
+    fi
+  register: blue_wal_dir
+  changed_when: false
+
+- name: Измерение размера blue-кластера (data + WAL, без двойного счёта)
   shell: |
     set -e
-    TOTAL=0
-    for d in "{{ pg_blue_data }}" "{{ pg_blue_wal }}"; do
-      if [ -d "$d" ]; then
-        SZ=$(du -sb "$d" 2>/dev/null | awk '{print $1}')
-        TOTAL=$((TOTAL + SZ))
-      fi
-    done
+    DATA="{{ pg_blue_data }}"
+    WAL="{{ blue_wal_dir.stdout | trim }}"
+    TOTAL=$(du -sb "$DATA" 2>/dev/null | awk '{print $1}')
+    case "$WAL" in
+      "$DATA"|"$DATA"/*) ;;
+      *) if [ -d "$WAL" ]; then
+           SZ=$(du -sb "$WAL" 2>/dev/null | awk '{print $1}')
+           TOTAL=$((TOTAL + SZ))
+         fi ;;
+    esac
     echo "$TOTAL"
   register: blue_size_local
   changed_when: false
@@ -234,7 +262,7 @@
   debug:
     msg: >-
       Узел {{ inventory_hostname }}: blue-кластер ({{ pg_blue_data }}
-      + {{ pg_blue_wal }}) = {{ pg_blue_size_mb }} MB.
+      + {{ blue_wal_dir.stdout | trim }}) = {{ pg_blue_size_mb }} MB.
 
 # ----------------------------------------------------------------------------
 # Файловая система, на которой разместится green-кластер
@@ -253,7 +281,7 @@
     while [ ! -d "$TARGET" ] && [ "$TARGET" != "/" ]; do
       TARGET=$(dirname "$TARGET")
     done
-    df -B1 --noheader --output=avail,target "$TARGET" | tail -1
+    df -B1 --output=avail,target "$TARGET" | tail -1
   register: df_green_fs
   changed_when: false
   failed_when: >-
@@ -272,12 +300,6 @@
       stderr='{{ df_green_fs.stderr | default('') | trim }}'.
       Не удалось определить свободное место для green-кластера.
 
-- name: Параметры файловой системы green (avail_bytes, mountpoint)
-  when: not pg_skip_space_check | bool
-  set_fact:
-    pg_green_avail_bytes: "{{ df_green_fs.stdout.split()[0] | int }}"
-    pg_green_mountpoint: "{{ df_green_fs.stdout.split()[1] | default('?') }}"
-    
 - name: Параметры файловой системы green (avail_bytes, mountpoint)
   when: not pg_skip_space_check | bool
   set_fact:
