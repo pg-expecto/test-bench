@@ -1,0 +1,196 @@
+---
+- name: Контроль входных переменных
+  assert:
+    that:
+      - new_version | int != pg_old_version | int
+      - pg_blue_port | int > 0
+      - pg_green_port | int > 0
+      - pg_blue_port | int != pg_green_port | int
+    fail_msg: >-
+      Некорректные параметры: blue_port={{ pg_blue_port }},
+      green_port={{ pg_green_port }}. Порты должны различаться.
+
+- name: Определение ролей и проверка состава
+  import_tasks: _detect_roles.yml
+
+# ----------------------------------------------------------------------------
+# Blue-кластер должен быть жив, здоров, в streaming (на psql2)
+# ----------------------------------------------------------------------------
+- name: Blue-кластер отвечает на psql1
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: "{{ pg_old_bindir }}/pg_isready -p {{ pg_blue_port }}"
+  register: blue_isready
+  changed_when: false
+
+- name: Blue-primary доступен
+  when: pg_is_blue_master | bool
+  assert:
+    that: blue_isready.rc == 0
+    fail_msg: >-
+      Blue-primary на {{ inventory_hostname }} (порт {{ pg_blue_port }})
+      не отвечает — запуск невозможен.
+
+- name: Фактическая версия blue = pg_old_version
+  when: pg_is_blue_master | bool
+  command: cat {{ pg_blue_data }}/PG_VERSION
+  register: blue_version_file
+  changed_when: false
+
+- name: Версия blue подтверждена
+  when: pg_is_blue_master | bool
+  assert:
+    that: blue_version_file.stdout | trim == pg_old_version | string
+    fail_msg: >-
+      В {{ pg_blue_data }}/PG_VERSION записано
+      {{ blue_version_file.stdout | trim }}, ожидается {{ pg_old_version }}.
+
+- name: Streaming-репликация blue подтверждена
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'"
+  register: blue_streaming
+  changed_when: false
+
+- name: Blue-standby в streaming
+  when: pg_is_blue_master | bool
+  assert:
+    that: blue_streaming.stdout | int >= 1
+    fail_msg: >-
+      На blue-primary нет standby в streaming — репликация нарушена до миграции.
+
+# ----------------------------------------------------------------------------
+# Требования логической репликации к blue
+# ----------------------------------------------------------------------------
+- name: wal_level = logical на blue
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SHOW wal_level"
+  register: blue_wal_level
+  changed_when: false
+
+- name: wal_level подтверждён для логической репликации
+  when: pg_is_blue_master | bool
+  assert:
+    that: blue_wal_level.stdout | trim == 'logical'
+    fail_msg: >-
+      wal_level = {{ blue_wal_level.stdout | trim }}, требуется 'logical'.
+      Установите wal_level = logical в blue и перезапустите кластер
+      ДО запуска playbook.
+
+- name: max_replication_slots достаточен
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SHOW max_replication_slots"
+  register: blue_max_slots
+  changed_when: false
+
+- name: Есть свободные слоты для логической репликации
+  when: pg_is_blue_master | bool
+  assert:
+    that: blue_max_slots.stdout | int >= 2
+    fail_msg: >-
+      max_replication_slots = {{ blue_max_slots.stdout | trim }} — недостаточно
+      для логической репликации (нужно ≥ 2: физический слот + логический).
+
+# ----------------------------------------------------------------------------
+# Список расширений blue (для переноса на green)
+# ----------------------------------------------------------------------------
+- name: Список расширений blue
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1"
+  register: blue_extensions
+  changed_when: false
+
+- name: Сохранение списка расширений для green
+  when: pg_is_blue_master | bool
+  set_fact:
+    pg_extensions_list: "{{ blue_extensions.stdout_lines | default([]) }}"
+
+- name: Проброс списка расширений на green-узел
+  when: pg_is_blue_master | bool
+  set_fact:
+    pg_extensions_list_propagated: "{{ blue_extensions.stdout_lines | default([]) }}"
+  delegate_to: "{{ pg_blue_standby }}"
+  delegate_facts: true
+
+# ----------------------------------------------------------------------------
+# Отсутствие активных DDL на blue
+# ----------------------------------------------------------------------------
+- name: Активных DDL-запросов на blue нет
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SELECT count(*) FROM pg_stat_activity
+     WHERE query ~* '^\\s*(ALTER|CREATE|DROP|TRUNCATE)\\s'
+       AND state = 'active'"
+  register: blue_ddl_active
+  changed_when: false
+
+- name: DDL-запросов нет
+  when: pg_is_blue_master | bool
+  assert:
+    that: blue_ddl_active.stdout | int == 0
+    fail_msg: >-
+      На blue обнаружено {{ blue_ddl_active.stdout | trim }} активных DDL —
+      заморозьте миграцию и повторите запуск.
+
+# ----------------------------------------------------------------------------
+# Свежесть бэкапа (при is_need_backup = false)
+# ----------------------------------------------------------------------------
+- name: Лог бэкапа существует (is_need_backup = false)
+  when:
+    - pg_is_blue_master | bool
+    - not is_need_backup | bool
+    - not pg_allow_no_backup | bool
+  stat:
+    path: "{{ pg_backup_log_file }}"
+  register: backup_log_stat
+
+- name: Лог бэкапа на месте
+  when:
+    - pg_is_blue_master | bool
+    - not is_need_backup | bool
+    - not pg_allow_no_backup | bool
+  assert:
+    that: backup_log_stat.stat.exists
+
+# ----------------------------------------------------------------------------
+# Свободное место для green (pg_green_data на psql1, pg_green_data на psql2)
+# ----------------------------------------------------------------------------
+- name: Свободное место под green-кластер
+  when: not pg_skip_space_check | bool
+  command: "df -B1 --output=avail /var/lib/postgresql"
+  register: df_pgdir
+  changed_when: false
+
+- name: Места достаточно под green-кластер
+  when: not pg_skip_space_check | bool
+  assert:
+    that: df_pgdir.stdout_lines[1] | int > (pg_min_free_space_mb | int) * 1024 * 1024
+    fail_msg: >-
+      Свободного места в /var/lib/postgresql меньше {{ pg_min_free_space_mb }} MB —
+      green-кластер не поместится. Освободите место.
+
+# ----------------------------------------------------------------------------
+# Итог
+# ----------------------------------------------------------------------------
+- name: Фиксация результата preflight
+  set_fact:
+    pg_preflight_result: >-
+      blue_master={{ pg_blue_master }}:{{ pg_blue_port }},
+      blue_standby={{ pg_blue_standby }}:{{ pg_blue_port }},
+      green_master={{ pg_green_master }}:{{ pg_green_port }},
+      green_standby={{ pg_green_standby }}:{{ pg_green_port }},
+      old_version={{ pg_old_version }},
+      extensions={{ pg_extensions_list | default([]) | join(',') }}
