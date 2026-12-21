@@ -4,47 +4,21 @@
 #
 # Исправленная версия (замена tasks/green_prepare.yml). Учитывает:
 #   - Job 1781/1814: каталоги, df, гейты, pg_createsubscriber=false (Survey);
-#   - Job 1918: из pg_dump убран "-v ON_ERROR_STOP=1" — у pg_dump -v это
-#     --verbose без аргумента, опция давала "invalid connection option";
-#     контроль ошибок на стороне dump обеспечивает set -o pipefail;
-#     ON_ERROR_STOP=1 остаётся только на стороне psql;
-#   - Job 1928: добавлена секция 0c — гашение остаточного green от
-#     предыдущего аварийного прогона (постмастер остался жить на 5433,
-#     pg_ctl start падал мгновенно на занятом порту/сокете);
-#   - задача загрузки схемы переписана с корректной вложенностью
-#     (shell/args/register/changed_when на уровне задачи).
+#   - Job 1918: из pg_dump убран "-v ON_ERROR_STOP=1"; контроль ошибок —
+#     set -o pipefail, ON_ERROR_STOP=1 только на стороне psql;
+#   - Job 1928: секция 0c — гашение остаточного green от предыдущего прогона;
+#   - Job 1933: секция 0a-2 — роль replicator на blue (условие подписки);
+#   - Job 1972: 0a переведён на DROP+CREATE — каноническая форма FOR ALL
+#     TABLES на каждом прогоне; 0c-2 расширен: гасятся ВСЕ pgoutput-слоты,
+#     включая сироты sync-воркеров (pg_*_sync_*), оставшиеся после гибели
+#     начальной синхронизации; физический слот standby не затрагивается
+#     (plugin IS NULL). Внимание: на проде с иной логической репликацией
+#     такой DROP недопустим — здесь это норма тестового стенда;
+#   - задача загрузки схемы — с корректной вложенностью.
 #
-# Две ветки в зависимости от pg_use_pg_createsubscriber:
-#
-#   B) false (АКТИВНА при Survey=false): очистка каталога green, initdb,
-#      сетевые настройки + pg_hba green, роль replicator на green,
-#      запуск green, загрузка схемы blue (pg_dump --schema-only | psql).
-#      Подписка создаётся затем в logical_replication.yml.
-#
-#   A) true (запасной путь, при Survey=false не исполняется):
-#      pg_basebackup из blue + pg_createsubscriber.
-#
-# Общее: публикация на blue создаётся в этой фазе ДО веток, блок pg_hba
-# на blue перенесён ВЫШЕ веток (Job 1814: и pg_createsubscriber, и
-# подписка подключаются к blue как replicator).
-#
-# Изменения ветки B:
-#   - родительский каталог green создаётся до initdb (initdb не создаёт
-#     родителей — тот же класс сбоя, что "Directory nonexistent" Job 1781);
-#   - green получает listen_addresses='*', port=5433 и pg_hba с правами
-#     физической репликации со standby — иначе rebuild_standby после
-#     cutover не подключится к green-primary;
-#   - роль replicator создаётся на green ЯВНО: pg_dump --schema-only
-#     не переносит роли, а pg_basebackup от green его требует;
-#   - pg_dump | psql с set -o pipefail и ON_ERROR_STOP=1 на стороне psql,
-#     --no-publications --no-subscriptions (публикация создана выше, и
-#     дамп не должен протаскивать её в green при повторном прогоне);
-#   - запуск green идемпотентен: 'already running' не считается ошибкой;
-#   - результат фазы фиксируется фактом pg_green_prepare_result.
-#
-# На чистом кластере первый прогон делает однократный ALTER SYSTEM +
-# перезапуск blue в prepare_blue (wal_level=replica → logical) — это
-# ожидаемое поведение, а не ошибка.
+# Ветки: B (активна, Survey=false) — initdb + pg_dump --schema-only;
+#        A (запасная) — pg_basebackup + pg_createsubscriber.
+# Данные в blue вносит тестовый скрипт populate_blue_test.sh (вне роли).
 # ============================================================================
 - name: Фаза green_prepare выполняется только на psql1 (green-primary)
   when: pg_is_green_master | bool
@@ -72,43 +46,41 @@
         mode: "0750"
 
     # ------------------------------------------------------------------------
-    # 0a. Создание публикации на blue (обе ветки)
+    # 0a. Публикация на blue — детерминированное пересоздание FOR ALL TABLES
     # ------------------------------------------------------------------------
-    - name: Создание публикации на blue
+    - name: Публикация blue пересоздаётся в канонической форме FOR ALL TABLES
       delegate_to: "{{ pg_blue_master }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
-        "CREATE PUBLICATION {{ pg_publication_name }} FOR ALL TABLES"
+        {{ pg_old_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_blue_port }} -c
+        "DROP PUBLICATION IF EXISTS {{ pg_publication_name }};
+         CREATE PUBLICATION {{ pg_publication_name }} FOR ALL TABLES"
       register: pub_create
-      failed_when: >-
-        pub_create.rc != 0
-        and 'already exists' not in (pub_create.stderr | default(''))
       changed_when: pub_create.rc == 0
 
-    - name: Публикация blue подтверждена
+    - name: Публикация объявлена FOR ALL TABLES (assert по определению)
       delegate_to: "{{ pg_blue_master }}"
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
-        "SELECT pubname FROM pg_publication WHERE pubname = '{{ pg_publication_name }}'"
-      register: pub_check
+        "SELECT puballtables FROM pg_publication
+         WHERE pubname = '{{ pg_publication_name }}'"
+      register: pub_alltables
       changed_when: false
 
-    - name: Публикация присутствует в blue
+    - name: Публикация присутствует в blue и охватывает все таблицы
       delegate_to: "{{ pg_blue_master }}"
       assert:
-        that: pub_check.stdout | trim == pg_publication_name
-        
+        that: pub_alltables.stdout | trim == 't'
+        fail_msg: >-
+          Публикация {{ pg_publication_name }} не FOR ALL TABLES —
+          определение публикации неканонично.
+
     # ------------------------------------------------------------------------
     # 0a-2. Роль replicator на blue — обязательное условие подписки.
-    #     Стриминг х physical standby идёт под replication_role (Job 1933
-    #     показал это в pg_stat_replication), а логическая подписка green →
-    #     blue подключается под pg_replication_user. Роль должна существовать
-    #     на blue ДО CREATE SUBSCRIPTION (Job 1933: password authentication
-    #     failed — роли не было). Модуль идемпотентен: создаёт или обновляет
-    #     пароль существующей роли. python3-psycopg2 установлен ролью
-    #     инсталляции (pg_packages).
+    #     Стриминг к physical standby идёт под replication_role, а логическая
+    #     подписка green → blue подключается под pg_replication_user.
+    #     Модуль идемпотентен: создаёт или обновляет пароль роли.
     # ------------------------------------------------------------------------
     - name: Роль replicator существует на blue (условие логической подписки)
       delegate_to: "{{ pg_blue_master }}"
@@ -122,9 +94,7 @@
       no_log: true
 
     # ------------------------------------------------------------------------
-    # 0b. pg_hba на blue: доступ replicator с green (перенесено ВЫШЕ веток)
-    #     Ветка A: подключение pg_createsubscriber к blue.
-    #     Ветка B: подключение подписки green к blue.
+    # 0b. pg_hba на blue: доступ replicator с green (обе ветки)
     # ------------------------------------------------------------------------
     - name: Разрешение подключения green к blue в pg_hba (обе ветки)
       delegate_to: "{{ pg_blue_master }}"
@@ -148,10 +118,6 @@
 
     # ------------------------------------------------------------------------
     # 0c. Гашение остаточного green от предыдущего прогона (Job 1928)
-    #     Аварийный прогон может оборваться ПОСЛЕ запуска green — постмастер
-    #     останется жить на порту 5433, и следующий pg_ctl start упадёт
-    #     мгновенно (занятый порт/сокет). Обе ветки пишут в один каталог
-    #     green-data, поэтому гасим остаточный кластер ДО любой ветки.
     # ------------------------------------------------------------------------
     - name: Каталог green существует (проверка перед остановкой)
       stat:
@@ -177,25 +143,32 @@
         timeout: 30
 
     # ------------------------------------------------------------------------
-    # 0c-2. Гашение сиротливого логического слота на blue.
-    #     Пересоздание green (0c) стирает каталог вместе с подпиской, но слот
-    #     на blue остаётся. CREATE SUBSCRIPTION с create_slot=true упадёт на
-    #     "slot already exists". Green уже остановлен — слот неактивен.
+    # 0c-2. Гашение ВСЕХ логических слотов на blue (Job 1972).
+    #     Пересоздание green стирает каталог вместе с подпиской, но слоты на
+    #     blue остаются: основной (upgrade_sub) и сироты sync-воркеров
+    #     (pg_*_sync_* — слот-сирота виден в Job 1972 при srsubstate='d').
+    #     CREATE SUBSCRIPTION с create_slot=true упадёт на
+    #     "slot already exists". Green уже остановлен — все слоты неактивны.
+    #     Фильтр plugin='pgoutput' исключает физический слот standby.
     # ------------------------------------------------------------------------
-    - name: Удаление сиротливого слота подписки на blue (если остался)
+    - name: Удаление всех логических слотов-сирот на blue (pgoutput)
       delegate_to: "{{ pg_blue_master }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
-        "SELECT pg_drop_replication_slot('{{ pg_subscription_name }}')"
-      register: orphan_slot_drop
-      failed_when: >-
-        orphan_slot_drop.rc != 0
-        and 'does not exist' not in (orphan_slot_drop.stderr | default(''))
-      changed_when: orphan_slot_drop.rc == 0
+        {{ pg_old_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_blue_port }} -c
+        "DO $$
+         DECLARE r record;
+         BEGIN
+           FOR r IN SELECT slot_name FROM pg_replication_slots
+                    WHERE plugin = 'pgoutput' AND NOT active LOOP
+             PERFORM pg_drop_replication_slot(r.slot_name);
+           END LOOP;
+         END $$"
+      register: orphan_slots_drop
+      changed_when: orphan_slots_drop.rc == 0
 
     # ------------------------------------------------------------------------
-    # ВЕТКА A: pg_use_pg_createsubscriber = true (при Survey=false не исполняется)
+    # ВЕТКА A: pg_use_pg_createsubscriber = true (не исполняется)
     # ------------------------------------------------------------------------
     - name: "ВЕТКА A: pg_createsubscriber"
       when: pg_use_pg_createsubscriber | bool
@@ -321,7 +294,7 @@
       when: not pg_use_pg_createsubscriber | bool
       block:
 
-        - name: Каталог green отсутствует (детерминированная пересоздание)
+        - name: Каталог green отсутствует (детерминированное пересоздание)
           file:
             path: "{{ pg_green_data }}"
             state: absent
