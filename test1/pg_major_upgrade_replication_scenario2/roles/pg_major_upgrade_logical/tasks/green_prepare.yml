@@ -1,0 +1,144 @@
+---
+# ============================================================================
+# Фаза green_prepare — инициализация green-кластера на psql1 (co-located)
+#
+# На psql1 blue-primary работает на 5432. Здесь создаётся green-primary
+# на 5433 и в отдельном каталоге pg_green_data. Blue НЕ останавливается —
+# продолжает обслуживать приложения.
+# ============================================================================
+- name: Фаза green_prepare выполняется только на psql1 (green-primary)
+  when: pg_is_green_master | bool
+  block:
+
+    - name: Каталог green-data ещё не инициализирован
+      stat:
+        path: "{{ pg_green_data }}/PG_VERSION"
+      register: green_data_initialized
+
+    - name: Каталог green-data не существует (первый запуск)
+      when: not green_data_initialized.stat.exists
+      block:
+        - name: Создание каталога green-data
+          file:
+            path: "{{ pg_green_data }}"
+            state: directory
+            owner: "{{ pg_os_user }}"
+            group: "{{ pg_os_user }}"
+            mode: "0700"
+
+        - name: Инициализация green-кластера (initdb)
+          become_user: "{{ pg_os_user }}"
+          command: >-
+            {{ pg_new_bindir }}/initdb -D {{ pg_green_data }}
+            --encoding=UTF8 --locale=C
+          register: green_initdb
+
+    - name: Каталог green-data уже инициализирован (повторный запуск)
+      when: green_data_initialized.stat.exists
+      debug:
+        msg: >-
+          {{ pg_green_data }}/PG_VERSION уже существует — initdb пропускается.
+          Если требуется пересоздать green, удалите каталог вручную.
+
+    # ------------------------------------------------------------------------
+    # Запуск green-primary на временном порту 5433
+    # ------------------------------------------------------------------------
+    - name: Запуск green-primary (порт {{ pg_green_port }})
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/pg_ctl start -D {{ pg_green_data }}
+        -l {{ pg_green_log }}/pg_green.log
+        -o "-p {{ pg_green_port }}"
+        -w -t {{ pg_start_stop_timeout }}
+      register: green_start
+
+    - name: Green-primary запущен штатно
+      assert:
+        that: green_start.rc == 0
+        fail_msg: >-
+          pg_ctl start green вернул rc={{ green_start.rc }}. Лог:
+          {{ pg_green_log }}/pg_green.log.
+
+    - name: Ожидание готовности green-primary
+      wait_for:
+        host: 127.0.0.1
+        port: "{{ pg_green_port }}"
+        state: started
+        timeout: 60
+
+    # ------------------------------------------------------------------------
+    # Перенос схемы из blue (pg_dump --schema-only)
+    # Не блокирует blue, выполняется в фоне, занимает секунды-минуты.
+    # ------------------------------------------------------------------------
+    - name: Создание схемы на green (pg_dump --schema-only с blue)
+      become_user: "{{ pg_os_user }}"
+      shell: >-
+        {{ pg_old_bindir }}/pg_dump --schema-only --no-owner --no-privileges
+        -h 127.0.0.1 -p {{ pg_blue_port }} -U postgres
+        | {{ pg_new_bindir }}/psql -p {{ pg_green_port }} -U postgres
+      register: schema_load
+      changed_when: true
+      no_log: false
+
+    - name: Схема загружена на green
+      assert:
+        that: schema_load.rc == 0
+        fail_msg: >-
+          Загрузка схемы завершилась с rc={{ schema_load.rc }}.
+          Stderr: {{ schema_load.stderr | default('—') | truncate(400) }}.
+
+    # ------------------------------------------------------------------------
+    # Установка расширений, перенесённых из blue (список получен preflight'ом)
+    # ------------------------------------------------------------------------
+    - name: Установка расширений на green
+      when: pg_extensions_list | default([]) | length > 0
+      become_user: "{{ pg_os_user }}"
+      shell: |
+        set -e
+        for ext in {{ pg_extensions_list | default([]) | join(' ') }}; do
+          echo "creating extension: $ext"
+          {{ pg_new_bindir }}/psql -p {{ pg_green_port }} -c \
+            "CREATE EXTENSION IF NOT EXISTS \"$ext\""
+        done
+      register: extensions_load
+      changed_when: true
+
+    - name: Расширения установлены
+      when: pg_extensions_list | default([]) | length > 0
+      assert:
+        that: extensions_load.rc == 0
+
+    # ------------------------------------------------------------------------
+    # Разрешение роли репликации подключаться с логической репликации
+    # ------------------------------------------------------------------------
+    - name: Настройка pg_hba на blue для приёма логической репликации
+      delegate_to: "{{ pg_blue_master }}"
+      become_user: "{{ pg_os_user }}"
+      blockinfile:
+        path: "{{ pg_blue_data }}/pg_hba.conf"
+        marker: "# {mark} ANSIBLE MANAGED: logical replication from green"
+        block: |
+          # Разрешение для логической репликации green → blue
+          host    replication    {{ pg_replication_user }}    127.0.0.1/32    md5
+          host    all            {{ pg_replication_user }}    127.0.0.1/32    md5
+      register: pg_hba_blue_updated
+
+    - name: Перезагрузка pg_hba.conf на blue
+      delegate_to: "{{ pg_blue_master }}"
+      when: pg_hba_blue_updated is changed
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "SELECT pg_reload_conf()"
+      changed_when: true
+
+    # ------------------------------------------------------------------------
+    # Фиксация результата
+    # ------------------------------------------------------------------------
+    - name: Фиксация итога фазы green_prepare
+      set_fact:
+        pg_green_prepare_result: >-
+          node={{ inventory_hostname }}, green_data={{ pg_green_data }},
+          green_port={{ pg_green_port }},
+          extensions_loaded={{ pg_extensions_list | default([]) | length }},
+          finished_at={{ ansible_date_time.iso8601 }}
