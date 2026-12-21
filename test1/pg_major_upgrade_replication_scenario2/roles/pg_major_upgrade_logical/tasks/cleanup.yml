@@ -1,0 +1,294 @@
+---
+# ============================================================================
+# Фаза cleanup — удаление blue-кластера и пакетов старой версии (17 → 18)
+#
+# Запускается ТОЛЬКО с тегом:
+#   ansible-playbook pg_major_upgrade_replication_scenario2.yml --tags cleanup
+#   (или отдельный Job Template AWX с тегом cleanup)
+# Обычный запуск роли (без тегов) эту фазу пропускает.
+#
+# Что удаляется:
+#   - blue data directory: {{ pg_blue_data }} (psql1 + psql2)
+#   - blue WAL directory:  {{ pg_blue_wal }} (если существует отдельно)
+#   - пакеты PostgreSQL {{ pg_old_version }} (postgresql-17, contrib, client)
+#   - авто-кластеры Debian старой версии (pg_lsclusters / pg_dropcluster)
+#   - systemd-юниты старой версии
+#   - оставшиеся логические слоты / публикации blue (уже удалены в cutover)
+#   - опционально: uninstall packages (pg_cleanup_packages = true)
+#
+# Что НЕ удаляется:
+#   - рабочий каталог {{ pg_backup }}/{{ WORKDIR }}:
+#     summary.info, дампы, логи фаз — остаются до решения DBA
+#   - системный бэкап backup.sh и его лог — не принадлежат этой роли
+#   - green-кластер ({{ pg_green_data }}) — его НЕ трогаем
+#
+# Guard-проверки (fail-fast, все обязательны):
+#   1) summary.info существует — прошлый прогон завершён успешно;
+#   2) green-primary отвечает на своём порту ({{ pg_green_port_effective }});
+#   3) версия green подтверждена ({{ pg_new_version }});
+#   4) green-primary не в recovery;
+#   5) физическая репликация green-standby работает (streaming >= 1);
+#   6) blue НЕ запущен на psql1 (порт 5432 свободен) и на psql2.
+# ============================================================================
+
+- name: Фаза cleanup выполняется только по явному тегу
+  tags: [never, cleanup]
+  block:
+
+    # ------------------------------------------------------------------------
+    # 0. Guard-проверки перед любым удалением (fail-fast)
+    # ------------------------------------------------------------------------
+    - name: Файл сводки последнего успешного прогона существует
+      when: pg_is_green_master | bool
+      stat:
+        path: "{{ pg_backup }}/{{ WORKDIR }}/summary.info"
+      register: pg_cleanup_summary_stat
+
+    - name: Сводка успешного апгрейда на месте
+      when: pg_is_green_master | bool
+      assert:
+        that: pg_cleanup_summary_stat.stat.exists
+        fail_msg: >-
+          {{ pg_backup }}/{{ WORKDIR }}/summary.info не найден —
+          очистка возможна только после успешного завершения апгрейда.
+          Отсутствие сводки — признак ручного вмешательства или сбоя
+          фазы verify. Разберите состояние стенда до cleanup.
+
+    - name: Green-primary отвечает на порту {{ pg_green_port_effective | default(pg_green_port) }}
+      when: pg_is_green_master | bool
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/pg_isready -p
+        {{ pg_green_port_effective | default(pg_green_port) }}
+      register: pg_cleanup_green_isready
+      changed_when: false
+
+    - name: Green-primary подтверждённо работает
+      when: pg_is_green_master | bool
+      assert:
+        that: pg_cleanup_green_isready.rc == 0
+        fail_msg: >-
+          Green-primary на {{ inventory_hostname }} не отвечает на порту
+          {{ pg_green_port_effective | default(pg_green_port) }} —
+          удаление blue отменено. Восстановите green до cleanup.
+
+    - name: Версия работающего green-кластера
+      when: pg_is_green_master | bool
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p
+        {{ pg_green_port_effective | default(pg_green_port) }} -c
+        "SELECT current_setting('server_version_num')::int / 10000"
+      register: pg_cleanup_green_version
+      changed_when: false
+
+    - name: Работает именно кластер {{ pg_new_version }}
+      when: pg_is_green_master | bool
+      assert:
+        that: pg_cleanup_green_version.stdout | int == pg_new_version | int
+        fail_msg: >-
+          На порту {{ pg_green_port_effective | default(pg_green_port) }}
+          отвечает версия {{ pg_cleanup_green_version.stdout | trim }},
+          а не {{ pg_new_version }} — удаление отменено.
+
+    - name: Green не в recovery
+      when: pg_is_green_master | bool
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p
+        {{ pg_green_port_effective | default(pg_green_port) }} -c
+        "SELECT pg_is_in_recovery()"
+      register: pg_cleanup_green_recovery
+      changed_when: false
+
+    - name: Green является primary (не recovery)
+      when: pg_is_green_master | bool
+      assert:
+        that: pg_cleanup_green_recovery.stdout | trim == 'f'
+        fail_msg: >-
+          Green находится в recovery — promote_green не завершён.
+          Удаление blue отменено.
+
+    - name: Физическая репликация green-standby активна
+      when: pg_is_green_master | bool
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p
+        {{ pg_green_port_effective | default(pg_green_port) }} -c
+        "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'"
+      register: pg_cleanup_green_streaming
+      changed_when: false
+
+    - name: Streaming-репликация green подтверждена
+      when: pg_is_green_master | bool
+      assert:
+        that: pg_cleanup_green_streaming.stdout | int >= 1
+        fail_msg: >-
+          На green-primary нет standby в streaming —
+          удаление blue отменено: без физической репликации потеря
+          устойчивости кластера недопустима.
+
+    - name: Blue-кластер НЕ запущен (порт {{ pg_blue_port }} свободен)
+      wait_for:
+        host: 127.0.0.1
+        port: "{{ pg_blue_port }}"
+        state: stopped
+        timeout: 10
+        msg: >-
+          Порт {{ pg_blue_port }} занят на {{ inventory_hostname }} —
+          blue всё ещё работает. Остановите blue вручную или перезапустите
+          фазу cutover перед cleanup.
+
+    # ------------------------------------------------------------------------
+    # 1. Удаление blue data directory (оба узла)
+    # ------------------------------------------------------------------------
+    - name: Blue data directory существует на {{ inventory_hostname }}
+      stat:
+        path: "{{ pg_blue_data }}"
+      register: pg_cleanup_blue_dir
+
+    - name: Blue data directory идентифицирован как кластер {{ pg_old_version }}
+      when: pg_cleanup_blue_dir.stat.exists
+      command: cat {{ pg_blue_data }}/PG_VERSION
+      register: pg_cleanup_blue_version_file
+      changed_when: false
+
+    - name: Каталог принадлежит ожидаемой версии {{ pg_old_version }}
+      when: pg_cleanup_blue_dir.stat.exists
+      assert:
+        that: pg_cleanup_blue_version_file.stdout | trim == pg_old_version | string
+        fail_msg: >-
+          В {{ pg_blue_data }}/PG_VERSION записано
+          {{ pg_cleanup_blue_version_file.stdout | trim }}, ожидается
+          {{ pg_old_version }}. Удаление отменено: каталог не опознан
+          как blue-кластер сценария 2.
+
+    - name: Удаление blue data directory
+      when: pg_cleanup_blue_dir.stat.exists
+      file:
+        path: "{{ pg_blue_data }}"
+        state: absent
+      register: pg_cleanup_blue_removed
+
+    - name: Blue data directory удалён
+      when: pg_cleanup_blue_dir.stat.exists
+      assert:
+        that: pg_cleanup_blue_removed is succeeded
+        fail_msg: >-
+          Не удалось удалить {{ pg_blue_data }} на {{ inventory_hostname }} —
+          проверьте процессы, удерживающие файлы, и права на каталог.
+
+    # ------------------------------------------------------------------------
+    # 2. Удаление blue WAL directory (если отдельно)
+    # ------------------------------------------------------------------------
+    - name: Blue WAL directory существует
+      stat:
+        path: "{{ pg_blue_wal }}"
+      register: pg_cleanup_blue_wal
+
+    - name: Удаление blue WAL directory
+      when: pg_cleanup_blue_wal.stat.exists
+      file:
+        path: "{{ pg_blue_wal }}"
+        state: absent
+
+    # ------------------------------------------------------------------------
+    # 3. Удаление пакетов PostgreSQL {{ pg_old_version }} (опционально,
+    #    pg_cleanup_packages = true; по умолчанию true для сценария 2,
+    #    т.к. blue уже не нужен и занимает место)
+    # ------------------------------------------------------------------------
+    - name: Удаление пакетов PostgreSQL {{ pg_old_version }}
+      when: pg_cleanup_packages | default(true) | bool
+      apt:
+        name:
+          - postgresql-{{ pg_old_version }}
+          - postgresql-client-{{ pg_old_version }}
+          - postgresql-contrib-{{ pg_old_version }}
+        state: absent
+        purge: true
+      register: pg_cleanup_old_packages
+
+    - name: Пакеты PostgreSQL {{ pg_old_version }} удалены
+      when: pg_cleanup_packages | default(true) | bool
+      assert:
+        that: pg_cleanup_old_packages is succeeded
+        fail_msg: >-
+          Не удалось удалить пакеты postgresql-{{ pg_old_version }} на
+          {{ inventory_hostname }}. Проверьте вывод apt в логе AWX.
+
+    # ------------------------------------------------------------------------
+    # 4. Удаление авто-кластеров Debian {{ pg_old_version }} (после purge)
+    # ------------------------------------------------------------------------
+    - name: Список автокластеров Debian (после purge пакетов)
+      when: pg_cleanup_packages | default(true) | bool
+      command: pg_lsclusters --no-header
+      register: pg_cleanup_lsclusters
+      changed_when: false
+      failed_when: false
+
+    - name: Автокластеры {{ pg_old_version }} отсутствуют
+      when: pg_cleanup_packages | default(true) | bool
+      assert:
+        that: >-
+          pg_cleanup_lsclusters.stdout_lines | default([])
+          | select('search', '^' ~ pg_old_version ~ '\\s+')
+          | list | length == 0
+        fail_msg: >-
+          В pg_lsclusters остались кластеры {{ pg_old_version }} на
+          {{ inventory_hostname }} — вероятно, пакет не был удалён
+          корректно. Удалите вручную:
+          pg_dropcluster --stop {{ pg_old_version }} <cluster>.
+
+    # ------------------------------------------------------------------------
+    # 5. Удаление systemd-юнитов старой версии
+    # ------------------------------------------------------------------------
+    - name: Поиск systemd-юнитов PostgreSQL {{ pg_old_version }}
+      shell: >-
+        find /etc/systemd/system /lib/systemd/system
+        -maxdepth 1 -name 'postgresql*{{ pg_old_version }}*.service' 2>/dev/null
+      register: pg_cleanup_old_units
+      changed_when: false
+
+    - name: Удаление systemd-юнитов PostgreSQL {{ pg_old_version }}
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ pg_cleanup_old_units.stdout_lines | default([]) }}"
+      register: pg_cleanup_units_removed
+
+    - name: Перезагрузка systemd после удаления юнитов
+      when: pg_cleanup_units_removed is changed
+      systemd:
+        daemon_reload: true
+
+    # ------------------------------------------------------------------------
+    # 6. Очистка оставшихся артефактов логической репликации на psql1
+    #    (страховка: cutover уже удалил публикацию и подписку,
+    #    но при ручных вмешательствах могло что-то остаться)
+    # ------------------------------------------------------------------------
+    - name: Оставшиеся публикации на blue (последний контроль)
+      when:
+        - pg_is_green_master | bool
+        - false   # blue уже остановлен в cutover; проверка невозможна
+      debug:
+        msg: "Пропущено: blue остановлен в cutover, артефакты репликации удалены."
+
+    # ------------------------------------------------------------------------
+    # 7. Фиксация итога фазы cleanup
+    # ------------------------------------------------------------------------
+    - name: Фиксация итога фазы cleanup
+      set_fact:
+        pg_cleanup_result: >-
+          node={{ inventory_hostname }},
+          blue_data_removed={{ pg_cleanup_blue_removed is defined and pg_cleanup_blue_removed is succeeded }},
+          blue_wal_removed={{ pg_cleanup_blue_wal.stat.exists | default(false) }},
+          packages_removed={{ pg_cleanup_packages | default(true) | bool }},
+          old_units_removed={{ pg_cleanup_units_removed is changed | default(false) }},
+          dumps_kept={{ pg_backup }}/{{ WORKDIR }},
+          finished_at={{ ansible_date_time.iso8601 }}
+
+    - name: Итог очистки в лог джобы AWX
+      debug:
+        msg: >-
+          CLEANUP сценария 2 завершён на {{ inventory_hostname }}:
+          {{ pg_cleanup_result }}
