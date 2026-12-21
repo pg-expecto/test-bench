@@ -13,44 +13,37 @@
 #       (pg_dump --schema-only не переносит last_value);
 #   2) удалить подписку на green (DROP, а не DISABLE — DISABLE сохранял бы
 #      репликационный слот на blue, и blue продолжал бы удерживать WAL);
-#   3) удалить публикацию на blue;
+#   3) снять read-only с blue и удалить публикацию на blue (Job 2041:
+#      DROP PUBLICATION — DDL, в read-only транзакции запрещён; после
+#      DROP SUBSCRIPTION публикация не нужна, а blue готовится к остановке
+#      — восстанавливать read-only не требуется);
 #   4) остановить blue-primary (5432 освобождается);
 #   5) остановить blue-standby на psql2 (потерял источник);
 #   6) [опционально, pg_port_swap=true] — перевести green на 5432.
 #
 # Изменения после разбора (для чистого кластера):
+#   - Job 2041: шаг 3 дополнен снятием read-only с blue перед DROP
+#     PUBLICATION. freeze_blue устанавливает default_transaction_read_only
+#     = on, и cutover не мог выполнить DDL на blue. Снятие безопасно:
+#     к этому моменту подписка удалена, blue выводится из эксплуатации;
+#     ALTER SYSTEM и pg_reload_conf — в отдельных вызовах psql (Job 2021:
+#     ALTER SYSTEM нельзя объединять с другими операторами в одном -c);
 #   - Job 2036: барьер PK/replica identity исправлен. У представления
-#     pg_publication_tables нет колонки relid (только строковые
-#     pubname/schemaname/tablename) — прежний JOIN по c.oid = t.relid
-#     падал с "column t.relid does not exist". JOIN теперь по имени
-#     таблицы и схемы, добавлен фильтр pubname. Запрос исполняется на
-#     BLUE: публикация живёт там (green создавался через pg_dump
-#     --no-publications, на green pg_publication_tables пуст, проверка
-#     проходила бы впустую при любом состоянии таблиц);
+#     pg_publication_tables нет колонки relid — JOIN по имени таблицы и
+#     схемы, фильтр pubname, запрос исполняется на BLUE (публикация
+#     живёт там; на green pg_publication_tables пуст);
 #   - Job 2031: в барьере синхронизации исправлен псевдоним s.srsubid →
 #     r.srsubid (srsubid — колонка pg_subscription_rel);
-#   - лаг считается НА BLUE: pg_current_wal_lsn() должен измеряться на том
-#     же кластере, что и второй аргумент. В прежней версии оба берлись с
-#     green (pg_current_wal_lsn() green против latest_end_lsn blue) —
-#     проверка всегда проходила впустую;
-#   - критерий == 0 заменён на порог pg_max_lag_bytes: blue непрерывно
-#     генерирует фоновый WAL (autovacuum, контрольные точки), ноль
-#     недостижим;
-#   - отсутствие строки подписки в pg_stat_subscription больше не считается
-#     лагом 0 — это отказ проверки, а не её успешное завершение;
-#   - добавлен барьер завершённости начальной синхронизации
-#     (pg_subscription_rel.srsubstate <> 'r' — пусто);
-#   - Job 1939/1972/2005/2011: барьер пишущих сессий учёл walsender-ы.
-#     Физический (replication_role → standby) и логический
-#     (upgrade_sub → green) walsender всегда state='active' с запросом
-#     START_REPLICATION — старый фильтр (state='active' AND
-#     query !~* '^\s*SELECT') считал их «пишущими сессиями», и цикл из
-#     60 попыток всегда падал на 2. Исправление: backend_type =
-#     'client backend' — счётятся только клиентские пишущие сессии.
-#     Дубль барьера в freeze_blue допустим: обе проверки возвращают 0;
-#   - добавлено выравнивание последовательностей: без него первый INSERT
-#     в green после cutover берёт id=1 и падает на конфликте PK со
-#     скопированными строками (setval — это данные, дамп их не переносит).
+#   - лаг считается НА BLUE; критерий == 0 заменён на порог
+#     pg_max_lag_bytes; отсутствие строки подписки — отказ, а не «лаг = 0»;
+#   - добавлены барьер завершённости начальной синхронизации
+#     (srsubstate <> 'r' — пусто) и барьер replica identity;
+#   - Job 1939/1972/2005/2011: барьер пишущих сессий учёл walsender-ы —
+#     backend_type = 'client backend'. Дубль барьера в freeze_blue
+#     допустим: обе проверки возвращают 0;
+#   - добавлено выравнивание последовательностей (setval не переносится
+#     pg_dump --schema-only; без него первый INSERT после cutover падает
+#     на конфликте PK).
 # ============================================================================
 
 # ------------------------------------------------------------------------
@@ -247,8 +240,32 @@
   changed_when: sub_drop.rc == 0
 
 # ------------------------------------------------------------------------
-# 3. Удаление публикации на blue
+# 3. Снятие read-only с blue и удаление публикации на blue.
+#    blue к этому моменту де-факто выведен из эксплуатации: подписка
+#    удалена, применять изменения некому, blue готовится к остановке.
+#    DROP PUBLICATION — DDL, в read-only транзакции запрещён (Job 2041:
+#    "cannot execute DROP PUBLICATION in a read-only transaction"), поэтому
+#    перед удалением публикации read-only снимается. Восстанавливать
+#    параметр не требуется: blue-primary останавливается на шаге 4.
+#    ALTER SYSTEM — в отдельном вызове psql (Job 2021: нельзя объединять
+#    с другими операторами в одном -c).
 # ------------------------------------------------------------------------
+- name: Снятие read-only с blue (ALTER SYSTEM, отдельный вызов)
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "ALTER SYSTEM SET default_transaction_read_only = off"
+  changed_when: true
+
+- name: Применение снятия read-only (pg_reload_conf, отдельный вызов)
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SELECT pg_reload_conf()"
+  changed_when: true
+
 - name: Удаление публикации на blue
   when: pg_is_blue_master | bool
   become_user: "{{ pg_os_user }}"
