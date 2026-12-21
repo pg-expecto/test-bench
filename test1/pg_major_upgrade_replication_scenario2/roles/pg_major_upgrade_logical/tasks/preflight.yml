@@ -239,12 +239,48 @@
       Узел {{ inventory_hostname }}: blue-кластер ({{ pg_blue_data }}
       + {{ pg_blue_wal }}) = {{ pg_blue_size_mb }} MB.
 
+# ----------------------------------------------------------------------------
+# Файловая система, на которой разместится green-кластер
+# Целевой каталог pg_green_data (/var/lib/postgresql/18) ещё не создан —
+# df по несуществующему пути вернёт ошибку. Обходим: идём вверх по дереву
+# до первого существующего предка (обычно /var/lib/postgresql).
+# Это гарантированно та же ФС, что и будущий pg_green_data, если
+# предок не окажется на другом монтировании (проверяется монтированием
+# данных /var/lib/postgresql).
+# ----------------------------------------------------------------------------
 - name: Файловая система, на которой разместится green-кластер
   when: not pg_skip_space_check | bool
-  shell: "df -B1 --output=avail,target {{ pg_green_data | dirname }} | tail -1"
+  shell: |
+    set -euo pipefail
+    TARGET="{{ pg_green_data | dirname }}"
+    while [ ! -d "$TARGET" ] && [ "$TARGET" != "/" ]; do
+      TARGET=$(dirname "$TARGET")
+    done
+    df -B1 --noheader --output=avail,target "$TARGET" | tail -1
   register: df_green_fs
   changed_when: false
+  failed_when: >-
+    df_green_fs.rc != 0
+    or (df_green_fs.stdout | trim) == ''
 
+- name: Проверка, что df вернул корректные данные
+  when: not pg_skip_space_check | bool
+  assert:
+    that: >-
+      df_green_fs.stdout.split() | length >= 2
+      and df_green_fs.stdout.split()[0] | int > 0
+    fail_msg: >-
+      df вернул некорректный вывод на {{ inventory_hostname }}:
+      stdout='{{ df_green_fs.stdout | trim }}',
+      stderr='{{ df_green_fs.stderr | default('') | trim }}'.
+      Не удалось определить свободное место для green-кластера.
+
+- name: Параметры файловой системы green (avail_bytes, mountpoint)
+  when: not pg_skip_space_check | bool
+  set_fact:
+    pg_green_avail_bytes: "{{ df_green_fs.stdout.split()[0] | int }}"
+    pg_green_mountpoint: "{{ df_green_fs.stdout.split()[1] | default('?') }}"
+    
 - name: Параметры файловой системы green (avail_bytes, mountpoint)
   when: not pg_skip_space_check | bool
   set_fact:
