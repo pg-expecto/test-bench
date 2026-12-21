@@ -52,21 +52,29 @@
     # ------------------------------------------------------------------------
     # 0a-0. Снятие read-only с blue — автооткат от предыдущего прогона.
     #     freeze_blue устанавливает default_transaction_read_only = on и не
-    #     снимает его при аварийном обрыве (Job 2011: freeze отработал,
-    #     прогон упал на барьере — blue остался read-only, и Job 2016 упал
-    #     в 0a на DROP PUBLICATION). ALTER SYSTEM идемпотентен: при чистом
-    #     кластере просто подтверждает off; при остаточном — снимает
-    #     блокировку до любых DDL к blue.
+    #     снимает его при аварийном обрыве (Job 2011, 2016). ВАЖНО: ALTER
+    #     SYSTEM не исполняется внутри транзакционного блока, поэтому два
+    #     оператора разнесены по отдельным вызовам psql (Job 2021: объединение
+    #     через ';' в одном -c давало "ALTER SYSTEM cannot run inside a
+    #     transaction block"). Идемпотентно: при чистом кластере подтверждает
+    #     off; при остаточном — снимает блокировку до любых DDL к blue.
     # ------------------------------------------------------------------------
-    - name: Снятие read-only с blue (автооткат предыдущего прогона)
+    - name: Снятие read-only с blue (ALTER SYSTEM, отдельный вызов)
       delegate_to: "{{ pg_blue_master }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_old_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_blue_port }} -c
-        "ALTER SYSTEM SET default_transaction_read_only = off;
-         SELECT pg_reload_conf()"
-      register: ro_unfreeze
-      changed_when: ro_unfreeze.rc == 0
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "ALTER SYSTEM SET default_transaction_read_only = off"
+      register: ro_unfreeze_set
+      changed_when: ro_unfreeze_set.rc == 0
+
+    - name: Применение снятия read-only (pg_reload_conf, отдельный вызов)
+      delegate_to: "{{ pg_blue_master }}"
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "SELECT pg_reload_conf()"
+      changed_when: true
 
     
     # ------------------------------------------------------------------------
