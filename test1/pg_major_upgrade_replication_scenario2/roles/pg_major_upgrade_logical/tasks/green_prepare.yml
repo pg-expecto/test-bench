@@ -99,6 +99,27 @@
       delegate_to: "{{ pg_blue_master }}"
       assert:
         that: pub_check.stdout | trim == pg_publication_name
+        
+    # ------------------------------------------------------------------------
+    # 0a-2. Роль replicator на blue — обязательное условие подписки.
+    #     Стриминг х physical standby идёт под replication_role (Job 1933
+    #     показал это в pg_stat_replication), а логическая подписка green →
+    #     blue подключается под pg_replication_user. Роль должна существовать
+    #     на blue ДО CREATE SUBSCRIPTION (Job 1933: password authentication
+    #     failed — роли не было). Модуль идемпотентен: создаёт или обновляет
+    #     пароль существующей роли. python3-psycopg2 установлен ролью
+    #     инсталляции (pg_packages).
+    # ------------------------------------------------------------------------
+    - name: Роль replicator существует на blue (условие логической подписки)
+      delegate_to: "{{ pg_blue_master }}"
+      become: true
+      become_user: "{{ pg_os_user }}"
+      community.postgresql.postgresql_user:
+        name: "{{ pg_replication_user }}"
+        password: "{{ pg_replication_password }}"
+        role_attr_flags: LOGIN,REPLICATION
+      register: blue_replicator_role
+      no_log: true
 
     # ------------------------------------------------------------------------
     # 0b. pg_hba на blue: доступ replicator с green (перенесено ВЫШЕ веток)
