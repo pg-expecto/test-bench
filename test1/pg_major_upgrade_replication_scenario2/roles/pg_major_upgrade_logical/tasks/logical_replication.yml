@@ -1,0 +1,93 @@
+---
+# ============================================================================
+# Фаза logical_replication — настройка публикации (blue) и подписки (green)
+#
+# Co-located схема: blue и green на одном хосте (psql1), но на разных портах.
+# Подписка создаётся с green (5433) на blue (5432), оба на 127.0.0.1.
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# 1. Публикация на blue (FOR ALL TABLES — включает все таблицы, включая будущие)
+# ----------------------------------------------------------------------------
+- name: Создание публикации на blue
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "CREATE PUBLICATION {{ pg_publication_name }} FOR ALL TABLES"
+  register: pub_create
+  failed_when: >-
+    pub_create.rc != 0
+    and 'already exists' not in (pub_create.stderr | default(''))
+  changed_when: pub_create.rc == 0
+
+- name: Публикация blue подтверждена
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SELECT pubname FROM pg_publication WHERE pubname = '{{ pg_publication_name }}'"
+  register: pub_check
+  changed_when: false
+
+- name: Публикация присутствует в blue
+  when: pg_is_blue_master | bool
+  assert:
+    that: pub_check.stdout | trim == pg_publication_name
+
+# ----------------------------------------------------------------------------
+# 2. Подписка на green (подключается к blue на 127.0.0.1:5432)
+# ----------------------------------------------------------------------------
+- name: Создание подписки на green (классический CREATE SUBSCRIPTION)
+  when:
+    - pg_is_green_master | bool
+    - not pg_use_pg_createsubscriber | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+    "CREATE SUBSCRIPTION {{ pg_subscription_name }}
+     CONNECTION 'host=127.0.0.1 port={{ pg_blue_port }} user={{ pg_replication_user }} password={{ pg_replication_password }} dbname=postgres'
+     PUBLICATION {{ pg_publication_name }}"
+  register: sub_create
+  failed_when: >-
+    sub_create.rc != 0
+    and 'already exists' not in (sub_create.stderr | default(''))
+  changed_when: sub_create.rc == 0
+  no_log: true
+
+- name: Использовать pg_createsubscriber (PG 17+, если включено)
+  when:
+    - pg_is_green_master | bool
+    - pg_use_pg_createsubscriber | bool
+  include_tasks: _pg_createsubscriber.yml
+
+# ----------------------------------------------------------------------------
+# 3. Проверка подписки
+# ----------------------------------------------------------------------------
+- name: Подписка активна на green
+  when: pg_is_green_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+    "SELECT subname, subenabled FROM pg_subscription
+     WHERE subname = '{{ pg_subscription_name }}'"
+  register: sub_status
+  changed_when: false
+
+- name: Подписка подтверждена
+  when: pg_is_green_master | bool
+  assert:
+    that: >-
+      sub_status.stdout is search(pg_subscription_name)
+      and sub_status.stdout is search('t')
+    fail_msg: >-
+      Подписка {{ pg_subscription_name }} не активна. Вывод:
+      {{ sub_status.stdout | trim }}. Проверьте логи green и сетевое
+      взаимодействие 127.0.0.1:{{ pg_blue_port }}.
+
+- name: Фиксация итога фазы logical_replication
+  set_fact:
+    pg_logical_replication_result: >-
+      publication={{ pg_publication_name }} (blue:{{ pg_blue_port }}),
+      subscription={{ pg_subscription_name }} (green:{{ pg_green_port }}),
+      finished_at={{ ansible_date_time.iso8601 }}
