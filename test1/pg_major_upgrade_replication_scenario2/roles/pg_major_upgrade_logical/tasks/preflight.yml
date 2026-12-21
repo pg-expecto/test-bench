@@ -10,6 +10,18 @@
       Некорректные параметры: blue_port={{ pg_blue_port }},
       green_port={{ pg_green_port }}. Порты должны различаться.
 
+- name: Бинарники PostgreSQL {{ pg_new_version }} установлены на узле
+  stat:
+    path: "{{ pg_new_bindir }}/initdb"
+  register: pg_new_bindir_check
+
+- name: Бинарники PostgreSQL {{ pg_new_version }} (initdb) присутствуют
+  assert:
+    that: pg_new_bindir_check.stat.exists
+    fail_msg: >-
+      На {{ inventory_hostname }} отсутствует {{ pg_new_bindir }}/initdb.
+      Установите пакет postgresql-{{ pg_new_version }} на оба узла до запуска сценария.
+
 # ----------------------------------------------------------------------------
 # Blue-кластер должен быть жив, здоров, в streaming (на psql2)
 # ----------------------------------------------------------------------------
