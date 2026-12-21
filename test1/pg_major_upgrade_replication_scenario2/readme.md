@@ -1,25 +1,30 @@
-```
-pg_major_upgrade_replication_scenario2/
-├── inventory/
-│   └── hosts.yml
-├── group_vars/
-│   └── all.yml
-├── pg_major_upgrade_replication_scenario2.yml
-└── roles/
-    └── pg_major_upgrade_logical/
-        ├── defaults/
-        │   └── main.yml
-        ├── tasks/
-        │   ├── main.yml
-        │   ├── preflight.yml
-        │   ├── green_prepare.yml
-        │   ├── logical_replication.yml
-        │   ├── lag_monitor.yml
-        │   ├── freeze_blue.yml
-        │   ├── sync_sequences.yml
-        │   ├── cutover.yml
-        │   ├── promote_green.yml
-        │   ├── rebuild_standby.yml
-        │   └── verify.yml
-        └── templates/
-            └── pg_createsubscriber.sh.j2
+Хороший вопрос — терминология в сценарии закреплена условно, и полезно зафиксировать её явно, тем более что она отталкивается не от имён узлов, а от ролей в обновлении.
+
+## Blue — действующий (старый) кластер, Green — новый
+
+Blue/Green — модель обновления, заимствованная из деплоя приложений: **blue** — текущая, работающая конфигурация; **green** — новая, которая строится рядом, догоняет данные, а затем «перехватывает» трафик (в нашем случае — cutover). В сценарии мажорного обновления PostgreSQL это транслируется так:
+
+| | Blue | Green |
+|---|---|---|
+| Версия | PostgreSQL **17.12** (старая) | PostgreSQL **18.7** (новая) |
+| Роль | Primary + физический standby | Отдельный кластер, созданный с нуля |
+| Primary узел | psql1, порт 5432 | psql1, порт 5433 |
+| Standby узел | psql2 (192.168.0.108) | нет — после cutover на psql2 будет развёрнут standby от green |
+| Каталог данных | `/data/pg_data` | `pg_green_data` (пересоздаётся каждый прогон) |
+| Как получен | Существующий кластер, был до сценария | initdb (ветка B) или pg_basebackup + pg_createsubscriber (ветка A) |
+
+## Почему green-primary — на psql1, а не на psql2
+
+Это следствие выбранной архитектуры **co-located** — ключевой точки сценария 2. Оба кластера (blue и green) живут на одном узле psql1, потому что:
+
+1. **Направление репликации** — логическая подписка всегда подключается «к издателю». Green подписывается на blue (`CREATE SUBSCRIPTION ... PUBLICATION upgrade_pub` на green читает слот на blue), поэтому green обязан видеть blue. На psql1 blue-primary, значит, green рядом с ним — и оба хода по `127.0.0.1`, без сети между узлами.
+2. **Смена направления после cutover** — после переключения green становится primary, и физический standby на psql2 пересоздаётся уже от green (фаза rebuild_standby). Направление физической репликации разворачивается, но оба primaries исторически живут на psql1 — так перестройка standby остаётся простым pg_basebackup с узла на узел.
+3. **Порты вместо узлов** — различие blue/green на одном хосте реализовано портами: 5432 (blue) и 5433 (green). Именно поэтому так важна задача «Порт green свободен перед пересозданием» из секции 0c — конфликт портов это тот самый класс сбоя зомби-постмастера из Job 1928.
+
+## Как это выражено в роли и подтверждено логами
+
+- Гейт `pg_is_green_master | bool` — фаза green_prepare исполняется только там, где определена переменная `pg_green_master`; по логам джоб это psql1 (`skipping: [psql2]` во всех green-задачах, `ok: [psql1]`).
+- `pg_blue_master` / `pg_blue_port` — адресуют действующий primary: все задачи публикации, pg_hba и запросов идут `delegate_to: "{{ pg_blue_master }}"` на порт 5432.
+- Проверки вручную это тоже подтвердили: `psql -p 5432` на psql1 — сервер 17.12 (blue), там же `pg_stat_replication` показал walreceiver с 192.168.0.108 (standby на psql2); `psql -p 5433` — сервер 18.7 (green), там живёт подписка `upgrade_sub`.
+
+То есть мнемоника простая: **blue — то, что обновляем (старое, работает сейчас); green — то, на что переключаемся (новое, строится); green всегда на порту 5433 того же узла, что и blue-primary**. Сами имена узлов psql1/psql2 — лишь текущая физика стенда; после cutover «действующим» станет green, а «запасным» — его свежепостроенный standby на psql2.
