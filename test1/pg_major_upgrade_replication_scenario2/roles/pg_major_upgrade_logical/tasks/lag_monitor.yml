@@ -1,0 +1,54 @@
+---
+# ============================================================================
+# Фаза lag_monitor — ожидание приемлемого лага логической репликации
+# Проверка выполняется на green (по pg_subscription_rel / pg_stat_subscription).
+# ============================================================================
+- name: Фаза lag_monitor выполняется на green-primary
+  when: pg_is_green_master | bool
+  block:
+
+    - name: Ожидание синхронизации данных (lag <= pg_max_lag_bytes)
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        "SELECT coalesce(max(pg_wal_lsn_diff(pg_current_wal_lsn(), latest_end_lsn)), 0)::bigint
+         FROM pg_stat_subscription
+         WHERE subname = '{{ pg_subscription_name }}'"
+      register: logical_lag
+      until: logical_lag.stdout | int <= pg_max_lag_bytes | int
+      retries: "{{ pg_replication_wait_retries }}"
+      delay: "{{ pg_replication_wait_delay }}"
+      changed_when: false
+
+    - name: Лаг логической репликации в допустимых пределах
+      assert:
+        that: logical_lag.stdout | int <= pg_max_lag_bytes | int
+        fail_msg: >-
+          Лаг логической репликации {{ logical_lag.stdout }} байт превышает
+          pg_max_lag_bytes={{ pg_max_lag_bytes }}.
+
+    # ------------------------------------------------------------------------
+    # Дополнительная проверка: подписка не в состоянии ошибки
+    # ------------------------------------------------------------------------
+    - name: Проверка состояния подписки
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        "SELECT count(*) FROM pg_stat_subscription
+         WHERE subname = '{{ pg_subscription_name }}' AND pid IS NOT NULL"
+      register: sub_active
+      changed_when: false
+
+    - name: Подписка активна (worker запущен)
+      assert:
+        that: sub_active.stdout | int >= 1
+        fail_msg: >-
+          Подписка {{ pg_subscription_name }} не имеет активного worker.
+          Проверьте pg_stat_subscription и логи green.
+
+    - name: Фиксация итога lag_monitor
+      set_fact:
+        pg_lag_monitor_result: >-
+          lag_bytes={{ logical_lag.stdout | trim }},
+          subscription_active=true,
+          finished_at={{ ansible_date_time.iso8601 }}
