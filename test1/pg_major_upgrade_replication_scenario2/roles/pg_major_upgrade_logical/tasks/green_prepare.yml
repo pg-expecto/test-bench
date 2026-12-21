@@ -50,6 +50,26 @@
         mode: "0750"
 
     # ------------------------------------------------------------------------
+    # 0a-0. Снятие read-only с blue — автооткат от предыдущего прогона.
+    #     freeze_blue устанавливает default_transaction_read_only = on и не
+    #     снимает его при аварийном обрыве (Job 2011: freeze отработал,
+    #     прогон упал на барьере — blue остался read-only, и Job 2016 упал
+    #     в 0a на DROP PUBLICATION). ALTER SYSTEM идемпотентен: при чистом
+    #     кластере просто подтверждает off; при остаточном — снимает
+    #     блокировку до любых DDL к blue.
+    # ------------------------------------------------------------------------
+    - name: Снятие read-only с blue (автооткат предыдущего прогона)
+      delegate_to: "{{ pg_blue_master }}"
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_blue_port }} -c
+        "ALTER SYSTEM SET default_transaction_read_only = off;
+         SELECT pg_reload_conf()"
+      register: ro_unfreeze
+      changed_when: ro_unfreeze.rc == 0
+
+    
+    # ------------------------------------------------------------------------
     # 0a. Публикация на blue — детерминированное пересоздание FOR ALL TABLES
     # ------------------------------------------------------------------------
     - name: Публикация blue пересоздаётся в канонической форме FOR ALL TABLES
