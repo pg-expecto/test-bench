@@ -7,7 +7,10 @@
 #   0) fail-fast барьеры: подписка активна; начальная синхронизация
 #      завершена (srsubstate = r); таблицы публикации реплицируют
 #      UPDATE/DELETE (PK или REPLICA IDENTITY FULL);
+#   0b) ожидание завершения пишущих сессий на blue (барьер записи);
 #   1) убедиться, что лаг в пределах порога (green догнал blue);
+#   1b) выравнивание значений последовательностей blue → green
+#       (pg_dump --schema-only не переносит last_value);
 #   2) удалить подписку на green (DROP, а не DISABLE — DISABLE сохранял бы
 #      репликационный слот на blue, и blue продолжал бы удерживать WAL);
 #   3) удалить публикацию на blue;
@@ -29,7 +32,19 @@
 #     (pg_subscription_rel.srsubstate <> 'r' — пусто);
 #   - добавлен барьер replica identity: таблицы без PK и без
 #     REPLICA IDENTITY FULL не реплицируют UPDATE/DELETE — cutover
-#     останавливается с явным списком таких таблиц.
+#     останавливается с явным списком таких таблиц;
+#   - Job 1939/1972: барьер пишущих сессий учёл walsender-ы. Физический
+#     (replication_role → standby) и логический (upgrade_sub → green)
+#     walsender всегда state='active' с запросом START_REPLICATION —
+#     старый фильтр (state='active' AND query !~* '^\s*SELECT') считал их
+#     «пишущими сессиями», и цикл из 60 попыток всегда падал на 2.
+#     Исправление: backend_type = 'client backend' — счётятся только
+#     клиентские пишущие сессии, репликационные механизмы исключены.
+#     Примечание: если старая версия этой задачи живёт в другом файле
+#     пайплайна (logical_replication.yml и т. п.) — удалить её там;
+#   - добавлено выравнивание последовательностей: без него первый INSERT
+#     в green после cutover берёт id=1 и падает на конфликте PK со
+#     скопированными строками (setval — это данные, дамп их не переносит).
 # ============================================================================
 
 # ------------------------------------------------------------------------
@@ -106,6 +121,30 @@
           (и дождитесь догоняющего WAL), затем повторите прогон.
 
 # ------------------------------------------------------------------------
+# 0b. Ожидание завершения пишущих сессий на blue (барьер записи).
+#     Считаются только КЛИЕНТСКИЕ активные сессии: backend_type =
+#     'client backend' исключает физический и логический walsender
+#     (Job 1939/1972: старый фильтр стабильно видел 2) и sync-воркеров
+#     начальной синхронизации — они не являются пользовательской записью.
+# ------------------------------------------------------------------------
+- name: Ожидание завершения пишущих сессий на blue
+  when: pg_is_green_master | bool
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SELECT count(*) FROM pg_stat_activity
+     WHERE backend_type = 'client backend'
+       AND state = 'active'
+       AND query !~* '^\\s*SELECT'
+       AND pid <> pg_backend_pid()"
+  register: writers_wait
+  until: writers_wait.stdout | trim == '0'
+  retries: 60
+  delay: 10
+  changed_when: false
+
+# ------------------------------------------------------------------------
 # 1. Финальная проверка лага (latest_end_lsn с green, diff на blue)
 # ------------------------------------------------------------------------
 - name: Чтение latest_end_lsn подписки на green
@@ -145,6 +184,42 @@
     fail_msg: >-
       Лаг перед cutover = {{ lag_before_cutover.stdout }} байт
       (порог {{ pg_max_lag_bytes }}). Дождитесь догоняющей репликации.
+
+# ------------------------------------------------------------------------
+# 1b. Выравнивание значений последовательностей blue → green.
+#     pg_dump --schema-only не переносит last_value (это данные, не схема);
+#     после cutover первый INSERT в green взял бы id=1 и упал на конфликте
+#     PK со скопированными строками. Выполняется ДО остановки blue и ДО
+#     DROP SUBSCRIPTION: только последовательности с фактически
+#     использованным значением (last_value IS NOT NULL). setval на green —
+#     локальная операция, последовательности логической репликацией не
+#     переносятся, конфликтов с apply нет.
+# ------------------------------------------------------------------------
+- name: Выравнивание последовательностей green по blue
+  when: pg_is_green_master | bool
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
+  shell: |
+    set -o pipefail
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c \
+      "SELECT 'SELECT setval(' || quote_literal(quote_ident(sequencename)) ||
+               ', ' || last_value || ');'
+         FROM pg_sequences
+        WHERE schemaname = 'public' AND last_value IS NOT NULL" \
+    | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -U postgres
+  args:
+    executable: /bin/bash
+  register: seq_sync
+  changed_when: seq_sync.rc == 0
+
+- name: Последовательности выровнены
+  when: pg_is_green_master | bool
+  assert:
+    that: seq_sync.rc == 0
+    fail_msg: >-
+      Выравнивание последовательностей завершилось с ошибкой
+      rc={{ seq_sync.rc }}.
+      stderr: {{ seq_sync.stderr | default('') | trim }}.
 
 # ------------------------------------------------------------------------
 # 2. Удаление подписки на green (DROP, а не DISABLE — слот освобождается
