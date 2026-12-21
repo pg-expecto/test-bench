@@ -1,0 +1,67 @@
+---
+# ============================================================================
+# Survey-переменные AWX (не изменяются)
+# ============================================================================
+new_version: 17                    # целевая мажорная версия
+master_node: "psql1"               # primary blue-кластера
+slave_node: "psql2"                # standby blue-кластера
+is_need_backup: true               # выполнять системный бэкап
+pg_run_reindex: false              # пересоздавать индексы после апгрейда
+
+# ============================================================================
+# Разделение кластеров по портам и каталогам (co-located схема)
+# ============================================================================
+pg_old_version: 16
+pg_new_version: "{{ new_version | int }}"
+
+# Blue-кластер (текущий продуктивный)
+pg_blue_port: 5432
+pg_blue_data: "/var/lib/postgresql/{{ pg_old_version }}/main"
+pg_blue_wal: "/var/lib/postgresql/{{ pg_old_version }}/wal"
+pg_blue_log: "/var/log/postgresql/blue"
+
+# Green-кластер (новый, сосуществует с blue до cutover)
+pg_green_port: 5433
+pg_green_data: "/var/lib/postgresql/{{ pg_new_version }}/main"
+pg_green_wal: "/var/lib/postgresql/{{ pg_new_version }}/wal"
+pg_green_log: "/var/log/postgresql/green"
+
+# ============================================================================
+# Управление port swap после cutover
+# ============================================================================
+pg_port_swap: true                 # после promote green перевести на 5432 (минимальные изменения для приложений)
+
+# ============================================================================
+# Утилиты и бэкап
+# ============================================================================
+pg_os_user: postgres
+pg_os_user_home: "/var/lib/postgresql"
+pg_old_bindir: "/usr/lib/postgresql/{{ pg_old_version }}/bin"
+pg_new_bindir: "/usr/lib/postgresql/{{ pg_new_version }}/bin"
+
+pg_backup: /postgres/backup
+pg_backup_script: /postgres/scripts/backup.sh
+pg_backup_log_file: /postgres/scripts/backup.cron.log
+WORKDIR: "scenario2_{{ ansible_date_time.date }}_{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}"
+
+# ============================================================================
+# Логическая репликация
+# ============================================================================
+pg_publication_name: "upgrade_pub"
+pg_subscription_name: "upgrade_sub"
+pg_replication_user: "replicator"
+pg_replication_password: "{{ vault_replication_password | default('') }}"
+pg_use_pg_createsubscriber: false
+
+# ============================================================================
+# Таймауты и пороги
+# ============================================================================
+pg_start_stop_timeout: 120
+pg_replication_wait_retries: 60
+pg_replication_wait_delay: 5
+pg_max_lag_bytes: 1048576
+pg_backup_max_age_hours: 24
+pg_allow_no_backup: false
+pg_skip_space_check: false
+pg_min_free_space_mb: 1024
+pg_parallel_jobs: 4
