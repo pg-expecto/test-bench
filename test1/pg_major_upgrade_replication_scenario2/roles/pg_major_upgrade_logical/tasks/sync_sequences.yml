@@ -5,6 +5,18 @@
 # Логическая репликация НЕ реплицирует значения последовательностей.
 # Выполняется после freeze_blue (когда blue read-only и все изменения
 # уже доехали до green).
+#
+# Изменения после разбора (для чистого кластера):
+#   1) SQL-скрипт setval формируется одной задачей copy (Jinja-цикл по
+#      stdout_lines) — устранён приём {{ '{{' }} item … {{ '}}' }} внутри
+#      shell, чьё поведение зависит от версии ansible-core;
+#   2) psql запускается с ON_ERROR_STOP=1 — ошибка setval больше не
+#      проходит незамеченной; идентификаторы экранируются format('%I.%I');
+#   3) проверка на green сверяется с числом НЕИСПОЛЬЗОВАННЫХ
+#      последовательностей blue (last_value IS NULL), а не с нулём:
+#      последовательность, ни разу не вызванная на blue, на green
+#      легитимно остаётся с NULL — прежний assert падал на чистом
+#      кластере с пустыми таблицами.
 # ============================================================================
 - name: Фаза sync_sequences выполняется на green-primary (управляет blue через delegate)
   when: pg_is_green_master | bool
@@ -27,27 +39,65 @@
 
     - name: Число последовательностей для синхронизации
       debug:
-        msg: "Найдено последовательностей: {{ blue_sequences.stdout_lines | length }}"
+        msg: "Найдено использованных последовательностей на blue: {{ blue_sequences.stdout_lines | length }}"
+
+    # Число последовательностей blue, ни разу не использованных (last_value
+    # IS NULL). На green они тоже останутся NULL — это не ошибка синхронизации.
+    - name: Число неиспользованных последовательностей на blue
+      delegate_to: "{{ pg_blue_master }}"
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "SELECT count(*) FROM pg_sequences WHERE last_value IS NULL"
+      register: blue_never_used
+      changed_when: false
 
     # ------------------------------------------------------------------------
-    # 2. Установка значений на green
+    # 2. Формирование SQL-скрипта установки значений (одна задача, без
+    #    двойного шаблонирования внутри shell)
     # ------------------------------------------------------------------------
-    - name: Установка значений последовательностей на green
+    - name: Формирование SQL-скрипта установки значений последовательностей
+      become: true
+      copy:
+        content: |
+          -- Автогенерировано фазой sync_sequences (Ansible).
+          -- setval(..., true): is_called=true — следующее nextval() вернёт
+          -- значение выше зафиксированного, дубликаты id исключены.
+          \set ON_ERROR_STOP on
+          {% for s in blue_sequences.stdout_lines %}
+          {% set parts = s.split('|') %}
+          SELECT setval(format('%I.%I', '{{ parts[0] }}', '{{ parts[1] }}'), {{ parts[2] }}, true);
+          {% endfor %}
+        dest: "{{ pg_phase_log_dir }}/sync_sequences.sql"
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0600"
+      register: seq_script
+      when: blue_sequences.stdout_lines | length > 0
+
+    - name: Установка значений последовательностей на green (одним сеансом psql)
       when: blue_sequences.stdout_lines | length > 0
       become_user: "{{ pg_os_user }}"
-      shell: |
-        set -e
-        {{ pg_new_bindir }}/psql -p {{ pg_green_port }} -c \
-          "SELECT setval('{{ '{{' }} item.split('|')[0] {{ '}}' }}.{{ '{{' }} item.split('|')[1] {{ '}}' }}', {{ '{{' }} item.split('|')[2] {{ '}}' }}, true)"
-      loop: "{{ blue_sequences.stdout_lines }}"
-      loop_control:
-        label: "{{ item }}"
-      changed_when: true
+      command: >-
+        {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1
+        -p {{ pg_green_port }} -f {{ pg_phase_log_dir }}/sync_sequences.sql
+      register: setval_result
+      changed_when: setval_result.rc == 0
+      failed_when: setval_result.rc != 0
+
+    - name: Отчёт о применённых значениях последовательностей
+      when: blue_sequences.stdout_lines | length > 0
+      debug:
+        msg: >-
+          Установлено последовательностей: {{ blue_sequences.stdout_lines | length }};
+          неиспользованных на blue (остались NULL на green — это норма):
+          {{ blue_never_used.stdout | trim }}.
 
     # ------------------------------------------------------------------------
-    # 3. Проверка: все последовательности green имеют last_value
+    # 3. Проверка: на green число NULL-последовательностей совпадает
+    #    с числом неиспользованных на blue
     # ------------------------------------------------------------------------
-    - name: Проверка синхронизации последовательностей
+    - name: Проверка синхронизации последовательностей на green
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
@@ -57,14 +107,20 @@
 
     - name: Все последовательности синхронизированы
       assert:
-        that: unsynced_seq.stdout | int == 0
+        that: unsynced_seq.stdout | int == blue_never_used.stdout | int
         fail_msg: >-
-          Осталось {{ unsynced_seq.stdout | trim }} последовательностей с NULL
-          last_value на green. Синхронизация не завершена.
+          На green последовательностей с NULL last_value: {{ unsynced_seq.stdout | trim }},
+          неиспользованных на blue: {{ blue_never_used.stdout | trim }}.
+          Числа не совпадают — часть последовательностей не перенесена.
+          Проверьте вывод задачи setval и список pg_sequences на обоих узлах.
 
+    # ------------------------------------------------------------------------
+    # 4. Фиксация итога
+    # ------------------------------------------------------------------------
     - name: Фиксация итога sync_sequences
       set_fact:
         pg_sync_sequences_result: >-
           sequences_synced={{ blue_sequences.stdout_lines | length }},
-          unsynced=0,
+          never_used_on_blue={{ blue_never_used.stdout | trim }},
+          unsynced_on_green={{ unsynced_seq.stdout | trim }},
           finished_at={{ ansible_date_time.iso8601 }}
