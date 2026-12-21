@@ -1,0 +1,58 @@
+---
+# ============================================================================
+# Фаза promote_green — подтверждение green как primary
+#
+# После cutover green-primary уже работает как primary (не в recovery).
+# Здесь — финальная верификация и фиксация.
+# ============================================================================
+- name: Фаза promote_green выполняется на green-primary
+  when: pg_is_green_master | bool
+  block:
+
+    - name: Green не в recovery
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port_effective }} -c
+        "SELECT pg_is_in_recovery()"
+      register: green_recovery
+      changed_when: false
+
+    - name: Green подтверждён как primary
+      assert:
+        that: green_recovery.stdout | trim == 'f'
+        fail_msg: >-
+          pg_is_in_recovery() = {{ green_recovery.stdout | trim }}.
+          Green не является primary.
+
+    - name: Версия green соответствует целевой
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port_effective }} -c
+        "SELECT current_setting('server_version_num')::int / 10000"
+      register: green_version
+      changed_when: false
+
+    - name: Версия green = {{ pg_new_version }}
+      assert:
+        that: green_version.stdout | int == pg_new_version | int
+
+    - name: Восстановление параметра default_transaction_read_only для green
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port_effective }} -c
+        "ALTER SYSTEM RESET default_transaction_read_only"
+      changed_when: true
+
+    - name: Применение параметра
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port_effective }} -c
+        "SELECT pg_reload_conf()"
+      changed_when: true
+
+    - name: Фиксация итога promote_green
+      set_fact:
+        pg_promote_result: >-
+          green_primary=true, effective_port={{ pg_green_port_effective }},
+          version={{ pg_new_version }},
+          finished_at={{ ansible_date_time.iso8601 }}
