@@ -166,21 +166,83 @@
     that: backup_log_stat.stat.exists
 
 # ----------------------------------------------------------------------------
-# Свободное место для green (pg_green_data на psql1, pg_green_data на psql2)
+# Проверка достаточности дискового пространства под green-кластер
+#
+# Выполняется на КАЖДОМ узле (psql1 и psql2):
+#   - psql1: green-primary (pg_green_data) сосуществует с blue-primary
+#   - psql2: green-standby (pg_green_data) сосуществует с blue-standby
+# Требуется: свободно ≥ (размер blue × pg_space_margin_factor)
+#            + pg_min_free_space_mb (запас на WAL, временные файлы, рост)
+#
+# Обход проверки: pg_skip_space_check = true (только для стенда
+# или осознанного риска).
 # ----------------------------------------------------------------------------
-- name: Свободное место под green-кластер
-  when: not pg_skip_space_check | bool
-  command: "df -B1 --output=avail /var/lib/postgresql"
-  register: df_pgdir
+- name: Измерение размера blue-кластера (pg_blue_data + pg_blue_wal)
+  shell: |
+    set -e
+    TOTAL=0
+    for d in "{{ pg_blue_data }}" "{{ pg_blue_wal }}"; do
+      if [ -d "$d" ]; then
+        SZ=$(du -sb "$d" 2>/dev/null | awk '{print $1}')
+        TOTAL=$((TOTAL + SZ))
+      fi
+    done
+    echo "$TOTAL"
+  register: blue_size_local
   changed_when: false
 
-- name: Места достаточно под green-кластер
+- name: Сохранение измеренного размера blue
+  set_fact:
+    pg_blue_size_bytes: "{{ blue_size_local.stdout | int }}"
+    pg_blue_size_mb: "{{ (blue_size_local.stdout | int / 1024 / 1024) | round(1) }}"
+
+- name: Отчёт о размере blue (контроль глазами DBA)
+  debug:
+    msg: >-
+      Узел {{ inventory_hostname }}: blue-кластер ({{ pg_blue_data }}
+      + {{ pg_blue_wal }}) = {{ pg_blue_size_mb }} MB.
+
+- name: Файловая система, на которой разместится green-кластер
+  when: not pg_skip_space_check | bool
+  shell: "df -B1 --output=avail,target {{ pg_green_data | dirname }} | tail -1"
+  register: df_green_fs
+  changed_when: false
+
+- name: Параметры файловой системы green (avail_bytes, mountpoint)
+  when: not pg_skip_space_check | bool
+  set_fact:
+    pg_green_avail_bytes: "{{ df_green_fs.stdout.split()[0] | int }}"
+    pg_green_mountpoint: "{{ df_green_fs.stdout.split()[1] | default('?') }}"
+
+- name: Расчёт требуемого пространства
+  when: not pg_skip_space_check | bool
+  set_fact:
+    pg_green_required_bytes: >-
+      {{ (pg_blue_size_bytes | int * (pg_space_margin_factor | float))
+         + (pg_min_free_space_mb | int * 1024 * 1024) }}
+
+- name: Свободного места под green-кластер достаточно
   when: not pg_skip_space_check | bool
   assert:
-    that: df_pgdir.stdout_lines[1] | int > (pg_min_free_space_mb | int) * 1024 * 1024
+    that: pg_green_avail_bytes | int >= pg_green_required_bytes | int
     fail_msg: >-
-      Свободного места в /var/lib/postgresql меньше {{ pg_min_free_space_mb }} MB —
-      green-кластер не поместится. Освободите место.
+      Недостаточно дискового пространства на {{ inventory_hostname }}:
+      файловая система {{ pg_green_mountpoint }} — свободно
+      {{ (pg_green_avail_bytes | int / 1024 / 1024) | round(1) }} MB,
+      требуется ≥ {{ (pg_green_required_bytes | int / 1024 / 1024) | round(1) }} MB
+      (blue = {{ pg_blue_size_mb }} MB × {{ pg_space_margin_factor }}
+      + {{ pg_min_free_space_mb }} MB запаса).
+      Освободите место или увеличьте pg_min_free_space_mb.
+
+- name: Сводка по дисковому пространству
+  when: not pg_skip_space_check | bool
+  debug:
+    msg: >-
+      [{{ inventory_hostname }}] green_data={{ pg_green_data }}
+      → mount={{ pg_green_mountpoint }},
+      avail={{ (pg_green_avail_bytes | int / 1024 / 1024) | round(1) }} MB,
+      need={{ (pg_green_required_bytes | int / 1024 / 1024) | round(1) }} MB,
+      ok=true
 
 # ----------------------------------------------------------------------------
 # Итог
@@ -193,4 +255,8 @@
       green_master={{ pg_green_master }}:{{ pg_green_port }},
       green_standby={{ pg_green_standby }}:{{ pg_green_port }},
       old_version={{ pg_old_version }},
-      extensions={{ pg_extensions_list | default([]) | join(',') }}
+      extensions={{ pg_extensions_list | default([]) | join(',') }},
+      blue_size_mb={{ pg_blue_size_mb | default('n/a') }},
+      green_avail_mb={{ (pg_green_avail_bytes | default(0) | int / 1024 / 1024) | round(1) }},
+      green_required_mb={{ (pg_green_required_bytes | default(0) | int / 1024 / 1024) | round(1) }}
+      
