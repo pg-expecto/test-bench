@@ -1,19 +1,44 @@
 ---
 # ============================================================================
-# Фаза logical_replication — верификация подписки на green
+# Фаза logical_replication — подписка green на blue
 #
-# В ветке pg_createsubscriber=true подписка уже создана инструментом
-# pg_createsubscriber (в green_prepare). Здесь — только проверка.
-# В ветке pg_createsubscriber=false подписка создаётся здесь.
+# Исправленная версия (замена tasks/logical_replication.yml). Учитывает
+# запуск на ЧИСТОМ повторно созданном тестовом кластере.
+#
+#   Ветка B (АКТИВНА при Survey: pg_use_pg_createsubscriber=false):
+#     подписка создаётся здесь на green с copy_data (initdb-кластер пуст,
+#     начальная синхронизация наполняет таблицы из blue).
+#
+#   Ветка A (запасной путь): подписки уже созданы pg_createsubscriber
+#     с автогенерируемыми именами (pg_createsubscriber_<db>_<oid>) —
+#     проверка по имени upgrade_sub для них некорректна, поэтому
+#     проверка ветвится (исправление Job 1814).
+#
+# Изменения:
+#   - явный контроль pg_replication_password перед CREATE SUBSCRIPTION;
+#   - проверка подписки разделена по веткам (имя vs число);
+#   - добавлен отчёт о состоянии начальной синхронизации (pg_subscription_rel);
+#   - фиксация итога — как в оригинале.
 # ============================================================================
 - name: Фаза logical_replication выполняется на green-primary
   when: pg_is_green_master | bool
   block:
 
     # ------------------------------------------------------------------------
-    # 1. Создание подписки (только в классической ветке)
+    # 1. Контроль пароля подписки (ветка B: пароль уходит в строку подключения)
     # ------------------------------------------------------------------------
-    - name: Создание подписки на green (классический путь)
+    - name: Пароль репликации задан
+      assert:
+        that: (pg_replication_password | default('')) | length > 0
+        fail_msg: >-
+          pg_replication_password пуста: vault_replication_password не задан
+          в Survey/Extra vars AWX. Без пароля CREATE SUBSCRIPTION не сможет
+          подключиться к blue (ошибка аутентификации replicator).
+
+    # ------------------------------------------------------------------------
+    # 2. Создание подписки (только ветка B)
+    # ------------------------------------------------------------------------
+    - name: Создание подписки на green (классический путь, ветка B)
       when: not pg_use_pg_createsubscriber | bool
       become_user: "{{ pg_os_user }}"
       command: >-
@@ -29,33 +54,34 @@
       no_log: true
 
     # ------------------------------------------------------------------------
-    # 2. Проверка подписки (обе ветки)
+    # 3a. Проверка именованной подписки (ветка B)
     # ------------------------------------------------------------------------
-    - name: Проверка подписки на green
+    - name: Проверка именованной подписки на green (ветка B)
+      when: not pg_use_pg_createsubscriber | bool
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -F '|' -c
         "SELECT subname, subenabled FROM pg_subscription
          WHERE subname = '{{ pg_subscription_name }}'"
-      register: sub_status
+      register: sub_status_named
       changed_when: false
 
-    - name: Подписка активна на green
+    - name: Подписка upgrade_sub активна на green (ветка B)
+      when: not pg_use_pg_createsubscriber | bool
       assert:
         that:
-          - sub_status.stdout is search(pg_subscription_name)
-          - sub_status.stdout is search('t')
+          - sub_status_named.stdout is search(pg_subscription_name)
+          - sub_status_named.stdout is search('t')
         fail_msg: >-
           Подписка {{ pg_subscription_name }} не активна. Вывод:
-          {{ sub_status.stdout | trim }}.
-          Способ={{ 'pg_createsubscriber' if pg_use_pg_createsubscriber | bool else 'CREATE SUBSCRIPTION' }}.
+          {{ sub_status_named.stdout | trim }}.
+          Способ=CREATE SUBSCRIPTION. Проверьте pg_hba blue
+          (127.0.0.1/32 replicator) и пароль replicator.
 
     # ------------------------------------------------------------------------
-    # 3. Дополнительная проверка (в ветке pg_createsubscriber)
-    #    pg_createsubscriber создаёт подписку для КАЖДОЙ базы blue;
-    #    проверяем, что подписок столько же, сколько баз.
+    # 3b. Проверка числа подписок (ветка A: имена автогенерируются)
     # ------------------------------------------------------------------------
-    - name: Число активных подписок на green
+    - name: Число активных подписок на green (ветка A)
       when: pg_use_pg_createsubscriber | bool
       become_user: "{{ pg_os_user }}"
       command: >-
@@ -64,15 +90,40 @@
       register: sub_count
       changed_when: false
 
-    - name: Подписок не меньше, чем баз blue
+    - name: Подписок не меньше, чем баз blue (ветка A)
       when: pg_use_pg_createsubscriber | bool
       assert:
         that: sub_count.stdout | int >= (pg_blue_databases | default(['postgres'])) | length
         fail_msg: >-
           Активных подписок: {{ sub_count.stdout | trim }},
           баз blue: {{ pg_blue_databases | default(['postgres']) | length }}.
-          pg_createsubscriber создал не все подписки — проверьте его вывод.
+          pg_createsubscriber создал не все подписки — проверьте его лог:
+          {{ pg_green_log }}/pg_createsubscriber.log.
 
+    # ------------------------------------------------------------------------
+    # 4. Состояние начальной синхронизации таблиц (ветка B, информативно)
+    #    i=init, d=копирование, f=финализация, s=sync, r=replicating.
+    # ------------------------------------------------------------------------
+    - name: Состояние отношений подписки (ветка B)
+      when: not pg_use_pg_createsubscriber | bool
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -F '|' -c
+        "SELECT srrelid::regclass, srsubstate FROM pg_subscription_rel ORDER BY 1"
+      register: sub_rel_state
+      changed_when: false
+      failed_when: false
+
+    - name: Отчёт о начальной синхронизации (ветка B)
+      when: not pg_use_pg_createsubscriber | bool
+      debug:
+        msg: >-
+          Начальная синхронизация таблиц (srsubstate): {{ sub_rel_state.stdout_lines | default(['(пусто)']) | join('; ') }}.
+          Завершение контролирует фаза lag_monitor.
+
+    # ------------------------------------------------------------------------
+    # 5. Фиксация итога
+    # ------------------------------------------------------------------------
     - name: Фиксация итога логической репликации
       set_fact:
         pg_logical_replication_result: >-
