@@ -348,15 +348,14 @@
 
         - name: Загрузка схемы blue на green (pg_dump | psql с контролем ошибок)
           become_user: "{{ pg_os_user }}"
-          shell: |
-            set -o pipefail
-            {{ pg_old_bindir }}/pg_dump --schema-only --no-owner --no-privileges \
-              --no-publications --no-subscriptions \
-              -v ON_ERROR_STOP=1 -p {{ pg_blue_port }} -U postgres \
-            | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 \
-              -p {{ pg_green_port }} -U postgres
-          args:
-            executable: /bin/bash
+        shell: |
+          set -o pipefail
+          {{ pg_old_bindir }}/pg_dump --schema-only --no-owner --no-privileges \
+            --no-publications --no-subscriptions \
+            -p {{ pg_blue_port }} -U postgres \
+          | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -U postgres
+        args:
+          executable: /bin/bash
           register: green_schema_load
           changed_when: green_schema_load.rc == 0
 
