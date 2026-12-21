@@ -1,0 +1,70 @@
+---
+# ============================================================================
+# Фаза sync_sequences — синхронизация последовательностей blue → green
+#
+# Логическая репликация НЕ реплицирует значения последовательностей.
+# Выполняется после freeze_blue (когда blue read-only и все изменения
+# уже доехали до green).
+# ============================================================================
+- name: Фаза sync_sequences выполняется на green-primary (управляет blue через delegate)
+  when: pg_is_green_master | bool
+  block:
+
+    # ------------------------------------------------------------------------
+    # 1. Сбор значений последовательностей с blue
+    # ------------------------------------------------------------------------
+    - name: Получение значений последовательностей с blue
+      delegate_to: "{{ pg_blue_master }}"
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -F '|' -c
+        "SELECT schemaname, sequencename, last_value
+         FROM pg_sequences
+         WHERE last_value IS NOT NULL
+         ORDER BY schemaname, sequencename"
+      register: blue_sequences
+      changed_when: false
+
+    - name: Число последовательностей для синхронизации
+      debug:
+        msg: "Найдено последовательностей: {{ blue_sequences.stdout_lines | length }}"
+
+    # ------------------------------------------------------------------------
+    # 2. Установка значений на green
+    # ------------------------------------------------------------------------
+    - name: Установка значений последовательностей на green
+      when: blue_sequences.stdout_lines | length > 0
+      become_user: "{{ pg_os_user }}"
+      shell: |
+        set -e
+        {{ pg_new_bindir }}/psql -p {{ pg_green_port }} -c \
+          "SELECT setval('{{ '{{' }} item.split('|')[0] {{ '}}' }}.{{ '{{' }} item.split('|')[1] {{ '}}' }}', {{ '{{' }} item.split('|')[2] {{ '}}' }}, true)"
+      loop: "{{ blue_sequences.stdout_lines }}"
+      loop_control:
+        label: "{{ item }}"
+      changed_when: true
+
+    # ------------------------------------------------------------------------
+    # 3. Проверка: все последовательности green имеют last_value
+    # ------------------------------------------------------------------------
+    - name: Проверка синхронизации последовательностей
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        "SELECT count(*) FROM pg_sequences WHERE last_value IS NULL"
+      register: unsynced_seq
+      changed_when: false
+
+    - name: Все последовательности синхронизированы
+      assert:
+        that: unsynced_seq.stdout | int == 0
+        fail_msg: >-
+          Осталось {{ unsynced_seq.stdout | trim }} последовательностей с NULL
+          last_value на green. Синхронизация не завершена.
+
+    - name: Фиксация итога sync_sequences
+      set_fact:
+        pg_sync_sequences_result: >-
+          sequences_synced={{ blue_sequences.stdout_lines | length }},
+          unsynced=0,
+          finished_at={{ ansible_date_time.iso8601 }}
