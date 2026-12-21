@@ -82,13 +82,14 @@
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -F '|' -c
-        "SELECT s.srsubid, r.srsubstate
+        "SELECT r.srsubid, r.srsubstate
          FROM pg_subscription_rel r
          JOIN pg_subscription s ON s.oid = r.srsubid
          WHERE s.subname = '{{ pg_subscription_name }}'
            AND r.srsubstate <> 'r'"
       register: not_ready_tables
       changed_when: false
+
 
     - name: Начальная синхронизация всех таблиц завершена (srsubstate = r)
       assert:
