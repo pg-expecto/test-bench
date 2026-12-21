@@ -1,0 +1,20 @@
+---
+pg_new_version: "{{ new_version | default(17) }}"
+pg_old_version: "{{ pg_old_version | default(16) }}"
+
+# Роли blue-кластера (из Survey)
+pg_blue_master: "{{ master_node | default('') }}"
+pg_blue_standby: "{{ slave_node | default('') }}"
+
+# Роли green-кластера (co-located: green живет на тех же хостах)
+pg_green_master: "{{ master_node | default('') }}"
+pg_green_standby: "{{ slave_node | default('') }}"
+
+# Флаги ролей по узлу
+pg_is_blue_master: "{{ inventory_hostname == pg_blue_master }}"
+pg_is_blue_standby: "{{ inventory_hostname == pg_blue_standby }}"
+pg_is_green_master: "{{ inventory_hostname == pg_green_master }}"
+pg_is_green_standby: "{{ inventory_hostname == pg_green_standby }}"
+
+# Пути логов фаз
+pg_phase_log_dir: "{{ pg_backup }}/{{ WORKDIR }}"
