@@ -30,6 +30,43 @@
     fail_msg: >-
       Blue-primary на {{ inventory_hostname }} (порт {{ pg_blue_port }})
       не отвечает — запуск невозможен.
+# ----------------------------------------------------------------------------
+# Определение фактического data_directory blue через SQL
+# Выполняется на ОБОИХ узлах (psql1 и psql2): синий кластер работает
+# на обоих, но раскладка каталогов может отличаться от дефолтной
+# (/var/lib/postgresql/{{ pg_old_version }}/main).
+# Результат переопределяет pg_blue_data для всех последующих задач.
+# ----------------------------------------------------------------------------
+- name: Определение фактического data_directory blue через SQL
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SHOW data_directory"
+  register: blue_datadir_detected
+  changed_when: false
+
+- name: Фактический data_directory blue определён
+  assert:
+    that:
+      - blue_datadir_detected.rc == 0
+      - (blue_datadir_detected.stdout | trim) | length > 0
+    fail_msg: >-
+      Не удалось определить data_directory blue на {{ inventory_hostname }}:
+      rc={{ blue_datadir_detected.rc }},
+      stdout='{{ blue_datadir_detected.stdout | trim }}',
+      stderr='{{ blue_datadir_detected.stderr | default('') | trim }}'.
+      Проверьте, что blue отвечает на порту {{ pg_blue_port }} и psql
+      может подключиться (peer/trust/md5).
+
+- name: Переопределение pg_blue_data фактическим значением
+  set_fact:
+    pg_blue_data: "{{ blue_datadir_detected.stdout | trim }}"
+
+- name: Фактический data_directory blue (контроль глазами DBA)
+  debug:
+    msg: >-
+      [{{ inventory_hostname }}] pg_blue_data =
+      {{ pg_blue_data }} (обнаружено через SHOW data_directory).
 
 - name: Фактическая версия blue = pg_old_version
   when: pg_is_blue_master | bool
