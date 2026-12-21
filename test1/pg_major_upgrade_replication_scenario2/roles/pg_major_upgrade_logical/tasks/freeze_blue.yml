@@ -1,0 +1,66 @@
+---
+# ============================================================================
+# Фаза freeze_blue — перевод blue в режим только чтения
+#
+# Выполняется на blue-primary (psql1:5432). DDL и запись замораживаются.
+# Green продолжает получать уже накопленные изменения через подписку.
+# ============================================================================
+- name: Фаза freeze_blue выполняется на blue-primary
+  when: pg_is_blue_master | bool
+  block:
+
+    - name: Установка default_transaction_read_only = on
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "ALTER SYSTEM SET default_transaction_read_only = on"
+      changed_when: true
+
+    - name: Применение параметра (pg_reload_conf)
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "SELECT pg_reload_conf()"
+      changed_when: true
+
+    - name: Подтверждение режима read-only
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "SHOW default_transaction_read_only"
+      register: ro_check
+      changed_when: false
+
+    - name: Blue переведён в read-only
+      assert:
+        that: ro_check.stdout | trim == 'on'
+
+    # ------------------------------------------------------------------------
+    # Ожидание завершения активных пишущих транзакций
+    # ------------------------------------------------------------------------
+    - name: Ожидание завершения пишущих сессий
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE state = 'active'
+           AND query !~* '^\\s*SELECT'
+           AND pid <> pg_backend_pid()"
+      register: active_writers
+      until: active_writers.stdout | int == 0
+      retries: 60
+      delay: 5
+      changed_when: false
+
+    - name: Пишущих сессий на blue не осталось
+      assert:
+        that: active_writers.stdout | int == 0
+        fail_msg: >-
+          Осталось {{ active_writers.stdout | trim }} активных пишущих сессий.
+          Дождитесь их завершения или принудительно разорвите (pg_terminate_backend).
+
+    - name: Фиксация итога freeze_blue
+      set_fact:
+        pg_freeze_result: >-
+          blue_read_only=true, active_writers=0,
+          finished_at={{ ansible_date_time.iso8601 }}
