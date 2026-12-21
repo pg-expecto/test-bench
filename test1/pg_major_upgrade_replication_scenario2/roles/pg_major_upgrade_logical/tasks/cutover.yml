@@ -19,6 +19,16 @@
 #   6) [опционально, pg_port_swap=true] — перевести green на 5432.
 #
 # Изменения после разбора (для чистого кластера):
+#   - Job 2036: барьер PK/replica identity исправлен. У представления
+#     pg_publication_tables нет колонки relid (только строковые
+#     pubname/schemaname/tablename) — прежний JOIN по c.oid = t.relid
+#     падал с "column t.relid does not exist". JOIN теперь по имени
+#     таблицы и схемы, добавлен фильтр pubname. Запрос исполняется на
+#     BLUE: публикация живёт там (green создавался через pg_dump
+#     --no-publications, на green pg_publication_tables пуст, проверка
+#     проходила бы впустую при любом состоянии таблиц);
+#   - Job 2031: в барьере синхронизации исправлен псевдоним s.srsubid →
+#     r.srsubid (srsubid — колонка pg_subscription_rel);
 #   - лаг считается НА BLUE: pg_current_wal_lsn() должен измеряться на том
 #     же кластере, что и второй аргумент. В прежней версии оба берлись с
 #     green (pg_current_wal_lsn() green против latest_end_lsn blue) —
@@ -30,22 +40,14 @@
 #     лагом 0 — это отказ проверки, а не её успешное завершение;
 #   - добавлен барьер завершённости начальной синхронизации
 #     (pg_subscription_rel.srsubstate <> 'r' — пусто);
-#   - добавлен барьер replica identity: таблицы без PK и без
-#     REPLICA IDENTITY FULL не реплицируют UPDATE/DELETE — cutover
-#     останавливается с явным списком таких таблиц;
-#   - Job 1939/1972/2005: барьер пишущих сессий учёл walsender-ы. Физический
-#     (replication_role → standby) и логический (upgrade_sub → green)
-#     walsender всегда state='active' с запросом START_REPLICATION —
-#     старый фильтр (state='active' AND query !~* '^\s*SELECT') считал их
-#     «пишущими сессиями», и цикл из 60 попыток всегда падал на 2.
-#     Исправление: backend_type = 'client backend' — счётятся только
-#     клиентские пишущие сессии, репликационные механизмы исключены.
-#     ВАЖНО: старая версия этой задачи исполнялась в Job 1939/1972/2005,
-#     но в настоящем файле отсутствует — она живёт в другом файле
-#     пайплайна (logical_replication.yml или ревизия другой фазы).
-#     После деплоя настоящего файла удалить задачу барьера там, либо
-#     заменить её тем же SQL — иначе прогон упадёт на старой задаче,
-#     не дойдя до cutover;
+#   - Job 1939/1972/2005/2011: барьер пишущих сессий учёл walsender-ы.
+#     Физический (replication_role → standby) и логический
+#     (upgrade_sub → green) walsender всегда state='active' с запросом
+#     START_REPLICATION — старый фильтр (state='active' AND
+#     query !~* '^\s*SELECT') считал их «пишущими сессиями», и цикл из
+#     60 попыток всегда падал на 2. Исправление: backend_type =
+#     'client backend' — счётятся только клиентские пишущие сессии.
+#     Дубль барьера в freeze_blue допустим: обе проверки возвращают 0;
 #   - добавлено выравнивание последовательностей: без него первый INSERT
 #     в green после cutover берёт id=1 и падает на конфликте PK со
 #     скопированными строками (setval — это данные, дамп их не переносит).
@@ -90,7 +92,6 @@
       register: not_ready_tables
       changed_when: false
 
-
     - name: Начальная синхронизация всех таблиц завершена (srsubstate = r)
       assert:
         that: not_ready_tables.stdout | trim | length == 0
@@ -101,15 +102,17 @@
           повторите прогон, либо увеличьте pg_replication_wait_retries.
 
     - name: Таблицы публикации без PK и без REPLICA IDENTITY FULL
+      delegate_to: "{{ pg_blue_master }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
-        "SELECT n.nspname || '.' || c.relname
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "SELECT t.schemaname || '.' || t.tablename
          FROM pg_publication_tables t
-         JOIN pg_class c ON c.oid = t.relid
-         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_class c ON c.relname = t.tablename
+         JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.schemaname
          LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
-         WHERE i.indexrelid IS NULL
+         WHERE t.pubname = '{{ pg_publication_name }}'
+           AND i.indexrelid IS NULL
            AND c.relreplident = 'd'
          ORDER BY 1"
       register: no_pk_tables
@@ -129,8 +132,9 @@
 # 0b. Ожидание завершения пишущих сессий на blue (барьер записи).
 #     Считаются только КЛИЕНТСКИЕ активные сессии: backend_type =
 #     'client backend' исключает физический и логический walsender
-#     (Job 1939/1972/2005: старый фильтр стабильно видел 2) и sync-воркеров
-#     начальной синхронизации — они не являются пользовательской записью.
+#     (Job 1939/1972/2005/2011: старый фильтр стабильно видел 2) и
+#     sync-воркеров начальной синхронизации — они не являются
+#     пользовательской записью.
 # ------------------------------------------------------------------------
 - name: Ожидание завершения пишущих сессий на blue
   when: pg_is_green_master | bool
