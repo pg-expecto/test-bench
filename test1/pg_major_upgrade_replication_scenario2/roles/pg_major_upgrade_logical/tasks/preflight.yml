@@ -10,9 +10,6 @@
       Некорректные параметры: blue_port={{ pg_blue_port }},
       green_port={{ pg_green_port }}. Порты должны различаться.
 
-- name: Определение ролей и проверка состава
-  import_tasks: _detect_roles.yml
-
 # ----------------------------------------------------------------------------
 # Blue-кластер должен быть жив, здоров, в streaming (на psql2)
 # ----------------------------------------------------------------------------
@@ -101,7 +98,7 @@
 # ----------------------------------------------------------------------------
 # Требования логической репликации к blue
 # ----------------------------------------------------------------------------
-- name: wal_level = logical на blue
+- name: wal_level = logical на blue (sanity-проверка после prepare_blue)
   when: pg_is_blue_master | bool
   become_user: "{{ pg_os_user }}"
   command: >-
@@ -116,8 +113,8 @@
     that: blue_wal_level.stdout | trim == 'logical'
     fail_msg: >-
       wal_level = {{ blue_wal_level.stdout | trim }}, требуется 'logical'.
-      Установите wal_level = logical в blue и перезапустите кластер
-      ДО запуска playbook.
+      Фаза prepare_blue должна была установить его. Проверьте:
+      pg_settings, лог {{ pg_blue_log }}/pg_blue.log, статус blue.
 
 - name: max_replication_slots достаточен
   when: pg_is_blue_master | bool
