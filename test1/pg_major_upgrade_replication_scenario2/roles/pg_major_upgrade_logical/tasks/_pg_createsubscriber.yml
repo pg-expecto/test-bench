@@ -1,0 +1,33 @@
+---
+# ============================================================================
+# Вспомогательный файл: преобразование physical standby в logical через
+# pg_createsubscriber (PostgreSQL 17+).
+# Используется ТОЛЬКО если pg_use_pg_createsubscriber = true.
+# ============================================================================
+- name: Получение списка баз blue
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SELECT datname FROM pg_database
+     WHERE datallowconn AND NOT datistemplate ORDER BY 1"
+  register: blue_dbs
+  changed_when: false
+
+- name: Запуск pg_createsubscriber.sh (шаблон)
+  become_user: "{{ pg_os_user }}"
+  shell: |
+    {{ lookup('template', 'pg_createsubscriber.sh.j2') }}
+  args:
+    chdir: /tmp
+  environment:
+    BLUE_CONN: "host=127.0.0.1 port={{ pg_blue_port }} user={{ pg_replication_user }} password={{ pg_replication_password }}"
+    GREEN_DATA: "{{ pg_green_data }}"
+    GREEN_PORT: "{{ pg_green_port }}"
+    PUBLICATION_NAME: "{{ pg_publication_name }}"
+  register: pg_createsubscriber_run
+  no_log: true
+
+- name: pg_createsubscriber завершён
+  assert:
+    that: pg_createsubscriber_run.rc == 0
