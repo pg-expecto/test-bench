@@ -38,20 +38,42 @@
     # ------------------------------------------------------------------------
     # 2. Создание подписки (только ветка B)
     # ------------------------------------------------------------------------
+    # ------------------------------------------------------------------------
+    # Подписка green → blue: пароль через .pgpass, не через conninfo.
+    # Job 1933: при ошибке CREATE SUBSCRIPTION PostgreSQL печатает statement
+    # в лог кластера (log_min_error_statement), и пароль из conninfo попадал
+    # в файл на диске. Перенос пароля в .pgpass убирает его и из conninfo,
+    # и из логов; no_log для самой команды подписки больше не нужен.
+    # Формат .pgpass: hostname:port:database:username:password.
+    # Apply-воркеры и воркеры начальной синхронизации green читают .pgpass
+    # пользователя pg_os_user — тот же механизм, что и в ветке A
+    # (PGPASSFILE там задаётся явно).
+    # ------------------------------------------------------------------------
+    - name: Запись .pgpass на green для подключения подписки к blue
+      become_user: "{{ pg_os_user }}"
+      lineinfile:
+        path: "{{ pg_os_user_home }}/.pgpass"
+        line: "127.0.0.1:{{ pg_blue_port }}:*:{{ pg_replication_user }}:{{ pg_replication_password }}"
+        regexp: '^127\.0\.0\.1:{{ pg_blue_port }}:\*:{{ pg_replication_user }}:'
+        create: true
+        mode: "0600"
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+      no_log: true   # no_log только здесь: в line строка с паролем
+
     - name: Создание подписки на green (классический путь, ветка B)
-      when: not pg_use_pg_createsubscriber | bool
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        {{ pg_new_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -c
         "CREATE SUBSCRIPTION {{ pg_subscription_name }}
-         CONNECTION 'host=127.0.0.1 port={{ pg_blue_port }} user={{ pg_replication_user }} password={{ pg_replication_password }} dbname=postgres'
-         PUBLICATION {{ pg_publication_name }}"
+         CONNECTION 'host=127.0.0.1 port={{ pg_blue_port }} user={{ pg_replication_user }} dbname=postgres'
+         PUBLICATION {{ pg_publication_name }}
+         WITH (copy_data = true, create_slot = true, enabled = true)"
       register: sub_create
       failed_when: >-
         sub_create.rc != 0
         and 'already exists' not in (sub_create.stderr | default(''))
       changed_when: sub_create.rc == 0
-      no_log: true
 
     # ------------------------------------------------------------------------
     # 3a. Проверка именованной подписки (ветка B)
