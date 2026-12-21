@@ -8,17 +8,21 @@
 #     set -o pipefail, ON_ERROR_STOP=1 только на стороне psql;
 #   - Job 1928: секция 0c — гашение остаточного green от предыдущего прогона;
 #   - Job 1933: секция 0a-2 — роль replicator на blue (условие подписки);
-#   - Job 1972: 0a переведён на DROP+CREATE — каноническая форма FOR ALL
-#     TABLES на каждом прогоне; 0c-2 расширен: гасятся ВСЕ pgoutput-слоты,
-#     включая сироты sync-воркеров (pg_*_sync_*), оставшиеся после гибели
-#     начальной синхронизации; физический слот standby не затрагивается
-#     (plugin IS NULL). Внимание: на проде с иной логической репликацией
-#     такой DROP недопустим — здесь это норма тестового стенда;
+#   - Job 1972: 0a переведён на DROP+CREATE — детерминированная каноническая
+#     форма FOR ALL TABLES на каждом прогоне; 0c-2 — гашение ВСЕХ
+#     pgoutput-слотов на blue (основной и сироты sync-воркеров);
+#     0a-3 (НОВОЕ) — права SELECT для replicator: sync-воркер начальной
+#     синхронизации выполняет COPY под учётной записью подписки и требует
+#     SELECT на публикуемые таблицы. Без права копия падала с
+#     "permission denied for table bench_log", таблица оставалась в
+#     srsubstate='d', слот pg_*_sync_* оставался сиротой.
 #   - задача загрузки схемы — с корректной вложенностью.
 #
 # Ветки: B (активна, Survey=false) — initdb + pg_dump --schema-only;
 #        A (запасная) — pg_basebackup + pg_createsubscriber.
-# Данные в blue вносит тестовый скрипт populate_blue_test.sh (вне роли).
+#
+# Тестовые данные в blue вносит скрипт populate_blue_test.sh (вне роли,
+# запускается после создания исходного кластера, до запуска роли).
 # ============================================================================
 - name: Фаза green_prepare выполняется только на psql1 (green-primary)
   when: pg_is_green_master | bool
@@ -94,6 +98,25 @@
       no_log: true
 
     # ------------------------------------------------------------------------
+    # 0a-3. Права SELECT для replicator на публикуемые таблицы (Job 1972).
+    #     Sync-воркер начальной синхронизации копирует таблицы под учётной
+    #     записью подписки и требует SELECT на них. GRANT ON ALL TABLES
+    #     идемпотентен и покрывает уже существующие таблицы (в т.ч. bench_log
+    #     тестового скрипта). ALTER DEFAULT PRIVILEGES покрывает таблицы,
+    #     созданные позже пользователем postgres.
+    # ------------------------------------------------------------------------
+    - name: Право SELECT на таблицы схемы public для replicator
+      delegate_to: "{{ pg_blue_master }}"
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_blue_port }} -c
+        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO {{ pg_replication_user }};
+         ALTER DEFAULT PRIVILEGES IN SCHEMA public
+           GRANT SELECT ON TABLES TO {{ pg_replication_user }}"
+      register: replicator_grants
+      changed_when: replicator_grants.rc == 0
+
+    # ------------------------------------------------------------------------
     # 0b. pg_hba на blue: доступ replicator с green (обе ветки)
     # ------------------------------------------------------------------------
     - name: Разрешение подключения green к blue в pg_hba (обе ветки)
@@ -146,8 +169,7 @@
     # 0c-2. Гашение ВСЕХ логических слотов на blue (Job 1972).
     #     Пересоздание green стирает каталог вместе с подпиской, но слоты на
     #     blue остаются: основной (upgrade_sub) и сироты sync-воркеров
-    #     (pg_*_sync_* — слот-сирота виден в Job 1972 при srsubstate='d').
-    #     CREATE SUBSCRIPTION с create_slot=true упадёт на
+    #     (pg_*_sync_*). CREATE SUBSCRIPTION с create_slot=true упадёт на
     #     "slot already exists". Green уже остановлен — все слоты неактивны.
     #     Фильтр plugin='pgoutput' исключает физический слот standby.
     # ------------------------------------------------------------------------
