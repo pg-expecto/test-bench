@@ -1,35 +1,33 @@
 ---
 # ============================================================================
-# Survey-переменные AWX (не изменяются)
+# Survey-переменные AWX (обновлённый список)
 # ============================================================================
-new_version: 17                    # целевая мажорная версия
+new_version: 18                    # ← целевая мажорная версия (17 → 18)
 master_node: "psql1"               # primary blue-кластера
 slave_node: "psql2"                # standby blue-кластера
-is_need_backup: true               # выполнять системный бэкап
-pg_run_reindex: false              # пересоздавать индексы после апгрейда
+is_need_backup: true
+pg_run_reindex: false
+pg_port_swap: false                # ← Survey: не переносить green на 5432
+pg_use_pg_createsubscriber: true   # ← Survey: использовать pg_createsubscriber (PG 17+)
 
 # ============================================================================
-# Разделение кластеров по портам и каталогам (co-located схема)
+# Версии
 # ============================================================================
-pg_old_version: 16
+pg_old_version: 17                 # ← blue-кластер сейчас на 17
 pg_new_version: "{{ new_version | int }}"
 
-# Blue-кластер (текущий продуктивный)
+# ============================================================================
+# Разделение кластеров по портам и каталогам (co-located)
+# ============================================================================
 pg_blue_port: 5432
 pg_blue_data: "/var/lib/postgresql/{{ pg_old_version }}/main"
 pg_blue_wal: "/var/lib/postgresql/{{ pg_old_version }}/wal"
 pg_blue_log: "/var/log/postgresql/blue"
 
-# Green-кластер (новый, сосуществует с blue до cutover)
 pg_green_port: 5433
 pg_green_data: "/var/lib/postgresql/{{ pg_new_version }}/main"
 pg_green_wal: "/var/lib/postgresql/{{ pg_new_version }}/wal"
 pg_green_log: "/var/log/postgresql/green"
-
-# ============================================================================
-# Управление port swap после cutover
-# ============================================================================
-pg_port_swap: true                 # после promote green перевести на 5432 (минимальные изменения для приложений)
 
 # ============================================================================
 # Утилиты и бэкап
@@ -51,7 +49,6 @@ pg_publication_name: "upgrade_pub"
 pg_subscription_name: "upgrade_sub"
 pg_replication_user: "replicator"
 pg_replication_password: "{{ vault_replication_password | default('') }}"
-pg_use_pg_createsubscriber: false
 
 # ============================================================================
 # Таймауты и пороги
@@ -64,4 +61,5 @@ pg_backup_max_age_hours: 24
 pg_allow_no_backup: false
 pg_skip_space_check: false
 pg_min_free_space_mb: 1024
+pg_space_margin_factor: 1.3        # ← запас 30% к размеру blue под green
 pg_parallel_jobs: 4
