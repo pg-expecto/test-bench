@@ -177,6 +177,24 @@
         timeout: 30
 
     # ------------------------------------------------------------------------
+    # 0c-2. Гашение сиротливого логического слота на blue.
+    #     Пересоздание green (0c) стирает каталог вместе с подпиской, но слот
+    #     на blue остаётся. CREATE SUBSCRIPTION с create_slot=true упадёт на
+    #     "slot already exists". Green уже остановлен — слот неактивен.
+    # ------------------------------------------------------------------------
+    - name: Удаление сиротливого слота подписки на blue (если остался)
+      delegate_to: "{{ pg_blue_master }}"
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "SELECT pg_drop_replication_slot('{{ pg_subscription_name }}')"
+      register: orphan_slot_drop
+      failed_when: >-
+        orphan_slot_drop.rc != 0
+        and 'does not exist' not in (orphan_slot_drop.stderr | default(''))
+      changed_when: orphan_slot_drop.rc == 0
+
+    # ------------------------------------------------------------------------
     # ВЕТКА A: pg_use_pg_createsubscriber = true (при Survey=false не исполняется)
     # ------------------------------------------------------------------------
     - name: "ВЕТКА A: pg_createsubscriber"
