@@ -4,7 +4,13 @@
 #
 # Исправленная версия (замена tasks/green_prepare.yml). Учитывает:
 #   - Job 1781/1814: каталоги, df, гейты, pg_createsubscriber=false (Survey);
-#   - запуск на ЧИСТОМ повторно созданном тестовом кластере репликации.
+#   - Job 1918: из pg_dump убран "-v ON_ERROR_STOP=1" — у pg_dump -v это
+#     --verbose без аргумента, опция давала "invalid connection option";
+#     контроль ошибок на стороне dump обеспечивает set -o pipefail;
+#   - Job 1913/1918 follow-up: задача загрузки схемы переписана с корректной
+#     вложенностью (shell/args/register/changed_when на уровне задачи).
+#
+# Запуск на ЧИСТОМ повторно созданном тестовом кластере репликации.
 #
 # Две ветки в зависимости от pg_use_pg_createsubscriber:
 #
@@ -16,9 +22,9 @@
 #   A) true (запасной путь, при Survey=false не исполняется):
 #      pg_basebackup из blue + pg_createsubscriber.
 #
-# Общее: публикация на blue создаётся в этой фазе ДО веток, блок pg_hba
-# на blue перенесён ВЫШЕ веток (Job 1814: и pg_createsubscriber, и
-# подписка подключаются к blue как replicator).
+# Общее: публикация на blue и блок pg_hba на blue создаются ДО веток
+# (Job 1814: и pg_createsubscriber, и подписка подключаются к blue как
+# replicator — запись должна существовать до любой из веток).
 #
 # Изменения ветки B:
 #   - родительский каталог green создаётся до initdb (initdb не создаёт
@@ -27,11 +33,12 @@
 #     физической репликации со standby — иначе rebuild_standby после
 #     cutover не подключится к green-primary;
 #   - роль replicator создаётся на green ЯВНО: pg_dump --schema-only
-#     не переносит роли, а pg_basebackup от green его требует;
-#   - pg_dump | psql с set -o pipefail и ON_ERROR_STOP=1 с обеих сторон,
-#     --no-publications (публикация уже создана на blue выше);
+#     не переносит роли, а pg_basebackup от green её требует;
+#   - pg_dump | psql с set -o pipefail и ON_ERROR_STOP=1 на стороне psql,
+#     --no-publications --no-subscriptions (публикация создана выше, и
+#     дамп не должен протаскивать её в green при повторном прогоне);
 #   - запуск green идемпотентен: 'already running' не считается ошибкой;
-#   - результат фазы фиксируется фактом pg_green_prepare_result.
+#   - результат фазы фиксируется фактом pg_green_prepare_result в каждой ветке.
 #
 # На чистом кластере первый прогон делает однократный ALTER SYSTEM +
 # перезапуск blue в prepare_blue (wal_level=replica → logical) — это
@@ -190,16 +197,18 @@
             export PGPASSFILE="{{ pg_os_user_home }}/.pgpass"
             {{ pg_new_bindir }}/pg_createsubscriber \
               --pgdata="{{ pg_green_data }}" \
-              --publisher-server="host=127.0.0.1 port={{ pg_blue_port }} user={{ pg_replication_user }} dbname=postgres" \
+              --publisher-connstr="host=127.0.0.1 port={{ pg_blue_port }} user={{ pg_replication_user }} dbname=postgres" \
               --subscriber-port="{{ pg_green_port }}" \
               {% for db in pg_blue_databases %}
               --database="{{ db }}" \
               {% endfor %}
               --logfile="{{ pg_green_log }}/pg_createsubscriber.log" \
-              --timeout="60"
+              --timeout="60" \
+              --verbose
           args:
             executable: /bin/bash
           register: green_createsubscriber
+          no_log: true
 
         - name: pg_createsubscriber завершился штатно
           assert:
@@ -207,6 +216,11 @@
             fail_msg: >-
               pg_createsubscriber rc={{ green_createsubscriber.rc }}.
               Лог: {{ pg_green_log }}/pg_createsubscriber.log.
+
+        - name: Закрепление роли green как logical replica (снятие standby.signal)
+          file:
+            path: "{{ pg_green_data }}/standby.signal"
+            state: absent
 
         - name: Порт green закреплён в конфигурации (ветка A)
           become_user: "{{ pg_os_user }}"
@@ -235,6 +249,13 @@
           retries: 30
           delay: 2
           changed_when: false
+
+        - name: Фиксация результата ветки pg_createsubscriber
+          set_fact:
+            pg_green_prepare_result: >-
+              node={{ inventory_hostname }}, method=pg_createsubscriber,
+              databases={{ pg_blue_databases | length }},
+              port={{ pg_green_port }}, finished_at={{ ansible_date_time.iso8601 }}
 
     # ------------------------------------------------------------------------
     # ВЕТКА B: классическая инициализация (АКТИВНА при Survey=false)
@@ -348,14 +369,14 @@
 
         - name: Загрузка схемы blue на green (pg_dump | psql с контролем ошибок)
           become_user: "{{ pg_os_user }}"
-        shell: |
-          set -o pipefail
-          {{ pg_old_bindir }}/pg_dump --schema-only --no-owner --no-privileges \
-            --no-publications --no-subscriptions \
-            -p {{ pg_blue_port }} -U postgres \
-          | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -U postgres
-        args:
-          executable: /bin/bash
+          shell: |
+            set -o pipefail
+            {{ pg_old_bindir }}/pg_dump --schema-only --no-owner --no-privileges \
+              --no-publications --no-subscriptions \
+              -p {{ pg_blue_port }} -U postgres \
+            | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -U postgres
+          args:
+            executable: /bin/bash
           register: green_schema_load
           changed_when: green_schema_load.rc == 0
 
@@ -367,13 +388,20 @@
               rc={{ green_schema_load.rc }}.
               stderr: {{ green_schema_load.stderr | default('') | trim }}.
 
-    # ------------------------------------------------------------------------
-    # Финал: результат фазы фиксируется для последующих фаз и отчётов
-    # ------------------------------------------------------------------------
-    - name: Фиксация результата green_prepare
-      set_fact:
-        pg_green_prepare_result: >-
-          method={{ 'pg_createsubscriber' if pg_use_pg_createsubscriber | bool else 'initdb+schema' }},
-          green_port={{ pg_green_port }},
-          green_data={{ pg_green_data }},
-          finished_at={{ ansible_date_time.iso8601 }}
+        - name: Установка расширений на green
+          when: pg_extensions_list | default([]) | length > 0
+          become_user: "{{ pg_os_user }}"
+          shell: |
+            set -e
+            for ext in {{ pg_extensions_list | default([]) | join(' ') }}; do
+              {{ pg_new_bindir }}/psql -p {{ pg_green_port }} -c \
+                "CREATE EXTENSION IF NOT EXISTS \"$ext\""
+            done
+          changed_when: true
+
+        - name: Фиксация результата ветки классического CREATE SUBSCRIPTION
+          set_fact:
+            pg_green_prepare_result: >-
+              node={{ inventory_hostname }}, method=initdb+schema,
+              extensions={{ pg_extensions_list | default([]) | length }},
+              port={{ pg_green_port }}, finished_at={{ ansible_date_time.iso8601 }}
