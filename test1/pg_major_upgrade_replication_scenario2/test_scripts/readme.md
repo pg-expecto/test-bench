@@ -7,7 +7,7 @@ populate_blue_test.sh — тестовое наполнение blue
 # Точнее — между двумя этими шагами:
 ## Развёртывание исходного кластера (роль physical_replication): blue-primary 17.12 на psql1:5432 + standby на psql2, streaming подтверждён.
 # sudo -u postgres ./populate_blue_test.sh на psql1.
-##Запуск джобы роли мажорного обновления.
+## Запуск шаблона роли мажорного обновления.
 
 # Почему так:
 
