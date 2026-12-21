@@ -3,6 +3,7 @@
   hosts: psql_nodes
   gather_facts: true
   become: true
+  any_errors_fatal: true          # ← добавить эту строку
   vars_files:
     - group_vars/all.yml
   roles:
