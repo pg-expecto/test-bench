@@ -1,3 +1,4 @@
+```
 pg_major_upgrade_replication_scenario2/
 ├── inventory/
 │   └── hosts.yml
