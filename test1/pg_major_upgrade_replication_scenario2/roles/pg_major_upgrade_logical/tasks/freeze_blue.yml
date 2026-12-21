@@ -4,6 +4,24 @@
 #
 # Выполняется на blue-primary (psql1:5432). DDL и запись замораживаются.
 # Green продолжает получать уже накопленные изменения через подписку.
+#
+# Изменения (Job 1939/1972/2005/2011):
+#   - барьер пишущих сессий учёл walsender-ы. Физический (replication_role
+#     → standby на psql2) и логический (upgrade_sub → green) walsender
+#     всегда state='active' с запросом START_REPLICATION — старый фильтр
+#     (state='active' AND query !~* '^\s*SELECT') стабильно считал их
+#     «пишущими сессиями», и цикл из 60 попыток всегда падал на счётчике 2.
+#     Исправление: backend_type = 'client backend' — счётятся только
+#     клиентские активные сессии, репликационные механизмы исключены.
+#     Тот же фильтр применён в барьере 0b фазы cutover (дубль допустим:
+#     задача после read-only возвращает 0 мгновенно);
+#   - барьер выполняется ПОСЛЕ установки read-only — новые пишущие
+#     транзакции блокируются на входе, остаётся дождаться завершения
+#     уже открытых;
+#   - откат read-only из роли не выполняется: после успешного cutover
+#     blue останавливается (параметр неактуален), а при аварийном обрыве
+#     прогона параметр снимается вручную
+#     (ALTER SYSTEM SET default_transaction_read_only = off; reload).
 # ============================================================================
 - name: Фаза freeze_blue выполняется на blue-primary
   when: pg_is_blue_master | bool
@@ -34,30 +52,41 @@
     - name: Blue переведён в read-only
       assert:
         that: ro_check.stdout | trim == 'on'
+        fail_msg: >-
+          default_transaction_read_only не применён (SHOW вернул
+          '{{ ro_check.stdout | trim }}'). Запись в blue не заморожена —
+          cutover при активной записи на blue опасен рассинхронизацией.
 
     # ------------------------------------------------------------------------
-    # Ожидание завершения активных пишущих транзакций
+    # Ожидание завершения активных пишущих транзакций.
+    # Считаются только КЛИЕНТСКИЕ активные сессии: backend_type =
+    # 'client backend' исключает физический и логический walsender
+    # (Job 1939/1972/2005/2011: старый фильтр стабильно видел 2) и
+    # sync-воркеров начальной синхронизации — они не являются
+    # пользовательской записью.
     # ------------------------------------------------------------------------
     - name: Ожидание завершения пишущих сессий
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
         "SELECT count(*) FROM pg_stat_activity
-         WHERE state = 'active'
+         WHERE backend_type = 'client backend'
+           AND state = 'active'
            AND query !~* '^\\s*SELECT'
            AND pid <> pg_backend_pid()"
       register: active_writers
-      until: active_writers.stdout | int == 0
+      until: active_writers.stdout | trim == '0'
       retries: 60
       delay: 5
       changed_when: false
 
     - name: Пишущих сессий на blue не осталось
       assert:
-        that: active_writers.stdout | int == 0
+        that: active_writers.stdout | trim == '0'
         fail_msg: >-
-          Осталось {{ active_writers.stdout | trim }} активных пишущих сессий.
-          Дождитесь их завершения или принудительно разорвите (pg_terminate_backend).
+          Осталось {{ active_writers.stdout | trim }} активных пишущих
+          клиентских сессий. Дождитесь их завершения или принудительно
+          разорвите (pg_terminate_backend), затем повторите прогон.
 
     - name: Фиксация итога freeze_blue
       set_fact:
