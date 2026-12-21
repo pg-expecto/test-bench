@@ -16,6 +16,11 @@
 #   юнитов, pg_createcluster в /data/pg_data, рестарт postgresql-custom).
 #   Каталоги и кластер green создаёт фаза green_prepare роли обновления.
 #
+#   Роль подключается ПОЛНЫМ ПУТЁМ (playbook_dir/../test_install/roles/...):
+#   резолвинг по имени не видит соседний каталог test_install — в AWX поиск
+#   ограничен roles/ рядом с плейбуком (Job 1913: "the role 'postgresql'
+#   was not found"). include_role принимает путь к каталогу роли.
+#
 # Плей 2 — сценарий обновления (без изменений):
 #   prepare_blue → preflight → green_prepare → … → cleanup.
 #   pre_tasks с assert на бинарники PG18 остаются как подтверждение
@@ -24,21 +29,27 @@
 
 - name: Установка PostgreSQL {{ new_version }} на узлы кластера
   hosts: psql_nodes
+  gather_facts: true
   become: true
   any_errors_fatal: true
   vars_files:
     - group_vars/all.yml
+  vars:
+    # Путь к общей роли инсталляции относительно каталога плейбука.
+    # В AWX проект чекаутится в /runner/project, поэтому playbook_dir =
+    # /runner/project/test1/pg_major_upgrade_replication_scenario2.
+    pg_install_role_path: "{{ playbook_dir }}/../test_install/roles/postgresql"
   tasks:
     - name: Установка пакетов PostgreSQL {{ new_version }} ролью postgresql (только install.yml)
       ansible.builtin.include_role:
-        name: postgresql
+        name: "{{ pg_install_role_path }}"
         tasks_from: install.yml
       vars:
         pg_version: "{{ new_version | int }}"
 
     - name: Бинарники PostgreSQL {{ new_version }} установлены
       ansible.builtin.stat:
-        path: "/usr/lib/postgresql/{{ new_version | int }}/bin/initdb"
+        path: "{{ pg_new_bindir }}/initdb"
       register: pg18_initdb_check
 
     - name: Подтверждение инсталляции PostgreSQL {{ new_version }}
@@ -46,7 +57,7 @@
         that: pg18_initdb_check.stat.exists
         fail_msg: >-
           После выполнения install.yml на {{ inventory_hostname }} отсутствует
-          /usr/lib/postgresql/{{ new_version }}/bin/initdb — проверьте лог установки пакетов.
+          {{ pg_new_bindir }}/initdb — проверьте лог установки пакетов.
 
 - name: Мажорное обновление кластера репликации PostgreSQL — сценарий 2 (логическая репликация Blue/Green)
   hosts: psql_nodes
