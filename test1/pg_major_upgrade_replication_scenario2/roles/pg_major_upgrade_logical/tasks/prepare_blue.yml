@@ -1,0 +1,280 @@
+---
+# ============================================================================
+# Фаза prepare_blue — приведение blue-кластера к требованиям логической репликации
+#
+# ВЫПОЛНЯЕТСЯ ПЕРВОЙ (до preflight). Единственная фаза сценария, которая
+# перезапускает blue-primary. Остальные фазы blue только читают / мягко
+# переводят в read-only (freeze_blue) или останавливают (cutover).
+#
+# Что делает:
+#   1) Валидация состава кластера (2 узла, psql1 + psql2);
+#   2) Определение фактического data_directory blue через SHOW data_directory
+#      (переопределяет pg_blue_data — устраняет сбой Job 1771: путь
+#      /var/lib/postgresql/17/main не совпал с фактическим);
+#   3) На blue-primary:
+#      - проверка wal_level;
+#      - если wal_level != 'logical' → ALTER SYSTEM + pg_ctl restart blue;
+#      - увеличение max_replication_slots ≥ 2 (динамически, без перезапуска);
+#      - увеличение max_wal_senders ≥ 4 (динамически, без перезапуска);
+#      - ожидание восстановления streaming standby после перезапуска;
+#   4) Финальная проверка wal_level = logical.
+#
+# Кратковременный перезапуск blue-primary (~10–30 сек) допустим ДО начала
+# окна миграции. Приложения восстанавливают соединения автоматически
+# (типовые connection pools). Если окно НЕ допускает даже этого —
+# установите wal_level=logical вручную заранее: playbook обнаружит
+# готовый wal_level и перезапуск НЕ выполнит.
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# 1. Валидация состава кластера
+# ----------------------------------------------------------------------------
+- name: Состав кластера — ровно 2 узла (co-located blue/green)
+  run_once: true
+  assert:
+    that:
+      - groups['psql_nodes'] | length == 2
+      - master_node in groups['psql_nodes']
+      - slave_node in groups['psql_nodes']
+      - master_node != slave_node
+    fail_msg: >-
+      Состав узлов не соответствует сценарию 2: master_node={{ master_node }},
+      slave_node={{ slave_node }}, inventory={{ groups['psql_nodes'] }}.
+
+# ----------------------------------------------------------------------------
+# 2. Определение фактического data_directory blue
+#    Выполняется на обоих узлах (blue работает на psql1 и psql2).
+#    Переопределяет pg_blue_data — без этого pg_ctl restart -D упадёт
+#    на неверном пути (Job 1771).
+# ----------------------------------------------------------------------------
+- name: Blue-кластер отвечает (базовая проверка перед определением путей)
+  become_user: "{{ pg_os_user }}"
+  command: "{{ pg_old_bindir }}/pg_isready -p {{ pg_blue_port }}"
+  register: blue_isready_prepare
+  changed_when: false
+
+- name: Blue-кластер доступен на {{ inventory_hostname }}
+  assert:
+    that: blue_isready_prepare.rc == 0
+    fail_msg: >-
+      Blue-кластер на {{ inventory_hostname }} (порт {{ pg_blue_port }})
+      не отвечает. Перезапуск с новым wal_level невозможен. Запустите blue
+      вручную и повторите playbook.
+
+- name: Определение фактического data_directory blue через SQL
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SHOW data_directory"
+  register: blue_datadir_detected
+  changed_when: false
+
+- name: Фактический data_directory blue определён
+  assert:
+    that:
+      - blue_datadir_detected.rc == 0
+      - (blue_datadir_detected.stdout | trim) | length > 0
+    fail_msg: >-
+      Не удалось определить data_directory blue на {{ inventory_hostname }}:
+      rc={{ blue_datadir_detected.rc }},
+      stdout='{{ blue_datadir_detected.stdout | trim }}',
+      stderr='{{ blue_datadir_detected.stderr | default('') | trim }}'.
+
+- name: Переопределение pg_blue_data фактическим значением
+  set_fact:
+    pg_blue_data: "{{ blue_datadir_detected.stdout | trim }}"
+
+- name: Отчёт о фактическом data_directory blue (контроль глазами DBA)
+  debug:
+    msg: >-
+      [{{ inventory_hostname }}] pg_blue_data =
+      {{ pg_blue_data }} (обнаружено через SHOW data_directory;
+      group_vars/all.yml может указывать иной путь — теперь переопределено).
+
+# ----------------------------------------------------------------------------
+# 3. Приведение параметров blue (только на blue-primary)
+# ----------------------------------------------------------------------------
+- name: Приведение параметров blue к требованиям логической репликации
+  when: pg_is_blue_master | bool
+  block:
+
+    # ------------------------------------------------------------------------
+    # 3.1. Чтение текущих параметров
+    # ------------------------------------------------------------------------
+    - name: Чтение текущих значений параметров blue
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -F '|' -c
+        "SELECT name, setting FROM pg_settings
+         WHERE name IN ('wal_level', 'max_replication_slots', 'max_wal_senders')"
+      register: blue_params_before
+      changed_when: false
+
+    - name: Разбор текущих параметров blue
+      set_fact:
+        blue_wal_level_before: >-
+          {{ (blue_params_before.stdout_lines
+              | select('match', '^wal_level\\|') | first | default('wal_level|'))
+             .split('|')[1] | default('') | trim }}
+        blue_max_slots_before: >-
+          {{ (blue_params_before.stdout_lines
+              | select('match', '^max_replication_slots\\|') | first
+              | default('max_replication_slots|0')).split('|')[1]
+             | default('0') | int }}
+        blue_max_senders_before: >-
+          {{ (blue_params_before.stdout_lines
+              | select('match', '^max_wal_senders\\|') | first
+              | default('max_wal_senders|0')).split('|')[1]
+             | default('0') | int }}
+
+    - name: Отчёт о текущих параметрах blue
+      debug:
+        msg: >-
+          [{{ inventory_hostname }}] wal_level={{ blue_wal_level_before }},
+          max_replication_slots={{ blue_max_slots_before }},
+          max_wal_senders={{ blue_max_senders_before }}.
+
+    # ------------------------------------------------------------------------
+    # 3.2. Установка wal_level = logical (требует перезапуск)
+    # ------------------------------------------------------------------------
+    - name: Установка wal_level = logical с перезапуском blue-primary
+      when: blue_wal_level_before != 'logical'
+      block:
+
+        - name: ALTER SYSTEM SET wal_level = logical
+          become_user: "{{ pg_os_user }}"
+          command: >-
+            {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+            "ALTER SYSTEM SET wal_level = 'logical'"
+          changed_when: true
+
+        - name: Перезапуск blue-primary (pg_ctl restart)
+          become_user: "{{ pg_os_user }}"
+          command: >-
+            {{ pg_old_bindir }}/pg_ctl restart -D {{ pg_blue_data }}
+            -l {{ pg_blue_log }}/pg_blue.log
+            -m fast -w -t {{ pg_start_stop_timeout }}
+          register: blue_restart
+
+        - name: Blue-primary перезапущен штатно
+          assert:
+            that: blue_restart.rc == 0
+            fail_msg: >-
+              pg_ctl restart blue вернул rc={{ blue_restart.rc }}.
+              stderr: {{ blue_restart.stderr | default('—') | truncate(400) }}.
+              Лог: {{ pg_blue_log }}/pg_blue.log.
+
+        - name: Ожидание готовности blue после перезапуска
+          wait_for:
+            host: 127.0.0.1
+            port: "{{ pg_blue_port }}"
+            state: started
+            timeout: 60
+            msg: >-
+              Порт {{ pg_blue_port }} не открылся за 60 с после
+              перезапуска blue-primary. Лог: {{ pg_blue_log }}/pg_blue.log.
+
+        - name: Ожидание восстановления streaming standby после перезапуска
+          become_user: "{{ pg_os_user }}"
+          command: >-
+            {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+            "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'"
+          register: blue_streaming_after_restart
+          until: blue_streaming_after_restart.stdout | int >= 1
+          retries: "{{ pg_replication_wait_retries }}"
+          delay: "{{ pg_replication_wait_delay }}"
+          changed_when: false
+
+        - name: Streaming standby восстановлен после перезапуска blue
+          assert:
+            that: blue_streaming_after_restart.stdout | int >= 1
+            fail_msg: >-
+              Standby на {{ pg_blue_standby }} не восстановил streaming
+              после перезапуска blue-primary за
+              {{ pg_replication_wait_retries }} × {{ pg_replication_wait_delay }} сек.
+              Проверьте: pg_stat_replication на primary, логи standby,
+              сетевую связность.
+
+    - name: wal_level уже logical — перезапуск не требуется
+      when: blue_wal_level_before == 'logical'
+      debug:
+        msg: >-
+          [{{ inventory_hostname }}] wal_level = logical уже установлен —
+          blue-primary не перезапускается.
+
+    # ------------------------------------------------------------------------
+    # 3.3. Обеспечение max_replication_slots ≥ 2 и max_wal_senders ≥ 4
+    #      (динамические параметры, перезапуск НЕ требуется)
+    # ------------------------------------------------------------------------
+    - name: Увеличение max_replication_slots до 4 (если < 2)
+      when: blue_max_slots_before | int < 2
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "ALTER SYSTEM SET max_replication_slots = 4"
+      changed_when: true
+
+    - name: Увеличение max_wal_senders до 4 (если < 4)
+      when: blue_max_senders_before | int < 4
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "ALTER SYSTEM SET max_wal_senders = 4"
+      changed_when: true
+
+    - name: Применение динамических параметров (pg_reload_conf)
+      when: >-
+        blue_max_slots_before | int < 2
+        or blue_max_senders_before | int < 4
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "SELECT pg_reload_conf()"
+      changed_when: true
+
+    # ------------------------------------------------------------------------
+    # 3.4. Финальная верификация wal_level = logical
+    # ------------------------------------------------------------------------
+    - name: Финальная проверка wal_level
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "SHOW wal_level"
+      register: blue_wal_level_after
+      changed_when: false
+
+    - name: wal_level = logical подтверждён
+      assert:
+        that: blue_wal_level_after.stdout | trim == 'logical'
+        fail_msg: >-
+          wal_level = {{ blue_wal_level_after.stdout | trim }}, ожидалось logical.
+          Проверьте pg_settings, {{ pg_blue_data }}/postgresql.auto.conf и
+          лог {{ pg_blue_log }}/pg_blue.log.
+
+    - name: Финальная проверка max_replication_slots ≥ 2
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        "SHOW max_replication_slots"
+      register: blue_slots_after
+      changed_when: false
+
+    - name: Слотов достаточно для логической репликации
+      assert:
+        that: blue_slots_after.stdout | int >= 2
+        fail_msg: >-
+          max_replication_slots = {{ blue_slots_after.stdout | trim }} < 2.
+          Логическая репликация не сможет создать слот.
+
+    # ------------------------------------------------------------------------
+    # 3.5. Фиксация итога
+    # ------------------------------------------------------------------------
+    - name: Фиксация результата prepare_blue
+      set_fact:
+        pg_prepare_blue_result: >-
+          node={{ inventory_hostname }},
+          wal_level_before={{ blue_wal_level_before }},
+          wal_level_after={{ blue_wal_level_after.stdout | trim }},
+          restarted={{ (blue_restart is defined) and (blue_restart is changed) }},
+          max_slots_after={{ blue_slots_after.stdout | trim }},
+          finished_at={{ ansible_date_time.iso8601 }}
