@@ -1,0 +1,17 @@
+#!/bin/bash
+# ============================================================================
+# Преобразование green-кластера в логическую реплику (PG 17+)
+# Запускается на green-primary (psql1), publisher — blue на 5432.
+# ============================================================================
+set -euo pipefail
+
+echo "pg_createsubscriber: publisher=${BLUE_CONN}, green_data=${GREEN_DATA}, green_port=${GREEN_PORT}"
+
+"{{ pg_new_bindir }}/pg_createsubscriber" \
+  --pgdata="${GREEN_DATA}" \
+  --publisher-server="${BLUE_CONN}" \
+  --subscriber-port="${GREEN_PORT}" \
+  --database="postgres" \
+  --verbose
+
+echo "pg_createsubscriber завершён."
