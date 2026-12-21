@@ -5,6 +5,21 @@
 # После cutover на psql2 blue-standby остановлен, порт 5432 свободен.
 # Создаётся новый green-standby в pg_green_data от green-primary (psql1).
 # Порт: pg_blue_port (5432, если port_swap=true) или pg_green_port (5433).
+#
+# Изменения (после прогона, следующего за Job 2041):
+#   - добавлена задача создания каталога логов green на psql2 перед
+#     запуском standby. pg_ctl не создаёт каталог для -l: green-инстанс
+#     на psql2 создаётся впервые, каталога /var/log/postgresql/green не
+#     было, pg_ctl start падал с "cannot create .../pg_standby.log:
+#     Directory nonexistent". На psql1 каталог создаётся задачей
+#     prepare-фазы (используется для pg_green.log в cutover); на psql2
+#     нужен свой. Создание каталога требует root (путь под /var/log),
+#     поэтому become: true;
+#   - порты primary_conninfo и -o согласованы: pg_basebackup -R записывает
+#     primary_conninfo с портом green-primary (pg_green_port_effective
+#     после port swap = 5432), standby запускается на том же значении —
+#     это порт green-standby на psql2, где 5432 свободен после остановки
+#     blue-standby.
 # ============================================================================
 - name: Фаза rebuild_standby выполняется на green-standby (psql2)
   when: pg_is_green_standby | bool
@@ -51,7 +66,24 @@
           {{ pg_backup }}/{{ WORKDIR }}/pg_basebackup_green_standby.log.
 
     # ------------------------------------------------------------------------
-    # 3. Запуск standby на порту blue (5432) или green (5433)
+    # 3. Каталог логов green на standby.
+    #    pg_ctl не создаёт каталог для -l: на psql2 green-инстанс
+    #    создаётся впервые, каталога pg_green_log не было, запуск падал
+    #    с "cannot create .../pg_standby.log: Directory nonexistent".
+    #    Путь под /var/log — требуется root. Модуль file создаёт и
+    #    родительские каталоги, отдельная задача не нужна.
+    # ------------------------------------------------------------------------
+    - name: Каталог логов green на standby существует
+      become: true
+      file:
+        path: "{{ pg_green_log }}"
+        state: directory
+        owner: "{{ pg_os_user }}"
+        group: "{{ pg_os_user }}"
+        mode: "0750"
+
+    # ------------------------------------------------------------------------
+    # 4. Запуск standby на порту blue (5432) или green (5433)
     # ------------------------------------------------------------------------
     - name: Запуск green-standby
       become_user: "{{ pg_os_user }}"
@@ -67,7 +99,7 @@
         that: standby_start.rc == 0
 
     # ------------------------------------------------------------------------
-    # 4. Проверка streaming-репликации
+    # 5. Проверка streaming-репликации
     # ------------------------------------------------------------------------
     - name: Ожидание streaming на green-primary
       delegate_to: "{{ pg_green_master }}"
