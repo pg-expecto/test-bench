@@ -54,6 +54,21 @@
     fail_msg: >-
       Blue-primary на {{ inventory_hostname }} (порт {{ pg_blue_port }})
       не отвечает — запуск невозможен.
+
+# ----------------------------------------------------------------------------
+# Мультибазовая архитектура (Job 2328/2330): состав миграции НЕ задаётся
+# в Survey — обнаруживается здесь, запросом к pg_database blue (все базы,
+# кроме pg_db_exclude_list: postgres, template0, template1).
+# Обнаружение выполняется до всех проверок, зависящих от списка баз
+# (квоты слотов, расширения, preflight_obstacles). Выполняется один раз
+# на blue-primary; факт pg_blue_databases далее потребляют все фазы
+# (preflight_obstacles, green_prepare, logical_replication, lag_monitor,
+# cutover, verify).
+# ----------------------------------------------------------------------------
+- name: Обнаружение состава миграции (pg_database blue)
+  when: pg_is_blue_master | bool
+  ansible.builtin.include_tasks: discover_databases.yml
+
 # ----------------------------------------------------------------------------
 # Определение фактического data_directory blue через SQL
 # Выполняется на ОБОИХ узлах (psql1 и psql2): синий кластер работает
@@ -123,7 +138,7 @@
       На blue-primary нет standby в streaming — репликация нарушена до миграции.
 
 # ----------------------------------------------------------------------------
-# Требования логической репликации к blue
+# Требования логической репликации к blue (мультибазовые)
 # ----------------------------------------------------------------------------
 - name: wal_level = logical на blue (sanity-проверка после prepare_blue)
   when: pg_is_blue_master | bool
@@ -143,6 +158,10 @@
       Фаза prepare_blue должна была установить его. Проверьте:
       pg_settings, лог {{ pg_blue_log }}/pg_blue.log, статус blue.
 
+# Мультибазово (Job 2328/2330): каждому CREATE SUBSCRIPTION нужен свой
+# репликационный слот — по одному на каждую базу миграции
+# (pg_blue_databases обнаружена выше в discover_databases.yml),
+# плюс резерв под физическую репликацию standby.
 - name: max_replication_slots достаточен
   when: pg_is_blue_master | bool
   become_user: "{{ pg_os_user }}"
@@ -152,35 +171,51 @@
   register: blue_max_slots
   changed_when: false
 
-- name: Есть свободные слоты для логической репликации
+- name: Есть свободные слоты для логической репликации по всем базам
   when: pg_is_blue_master | bool
   assert:
-    that: blue_max_slots.stdout | int >= 2
+    that: blue_max_slots.stdout | int >= (pg_blue_databases | length) + 1
     fail_msg: >-
       max_replication_slots = {{ blue_max_slots.stdout | trim }} — недостаточно
-      для логической репликации (нужно ≥ 2: физический слот + логический).
+      для мультибазовой миграции: требуется ≥ {{ (pg_blue_databases | length) + 1 }}
+      (по одному логическому слоту на каждую базу миграции
+      [{{ pg_blue_databases | join(', ') }}] + резерв физической репликации).
+      Увеличьте параметр на blue и перезапустите кластер.
 
 # ----------------------------------------------------------------------------
-# Список расширений blue (для переноса на green)
+# Список расширений blue (для переноса на green) — МУЛЬТИБАЗОВО:
+# pg_extension — каталог уровня базы; прежняя выборка без -d читала только
+# базу по умолчанию (postgres) и не видела расширения expecto_db/pgbench_db.
+# Результат: словарь база → список расширений; green_prepare ставит
+# расширения по каждой базе из соответствующего списка.
 # ----------------------------------------------------------------------------
-- name: Список расширений blue
+- name: Список расширений blue по базам
   when: pg_is_blue_master | bool
+  loop: "{{ pg_blue_databases }}"
   become_user: "{{ pg_os_user }}"
   command: >-
-    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d {{ item }} -c
     "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1"
-  register: blue_extensions
+  register: blue_extensions_by_db
   changed_when: false
 
-- name: Сохранение списка расширений для green
+- name: Сохранение списка расширений для green (по базам)
   when: pg_is_blue_master | bool
   set_fact:
-    pg_extensions_list: "{{ blue_extensions.stdout_lines | default([]) }}"
+    pg_extensions_list: >-
+      {{ dict(pg_blue_databases | zip(
+           blue_extensions_by_db.results | map(attribute='stdout_lines') | list)) }}
+
+- name: Расширения blue (контроль глазами DBA)
+  when: pg_is_blue_master | bool
+  debug:
+    msg: >-
+      Расширения blue по базам: {{ pg_extensions_list | default({}) }}
 
 - name: Проброс списка расширений на green-узел
   when: pg_is_blue_master | bool
   set_fact:
-    pg_extensions_list_propagated: "{{ blue_extensions.stdout_lines | default([]) }}"
+    pg_extensions_list_propagated: "{{ pg_extensions_list }}"
   delegate_to: "{{ pg_blue_standby }}"
   delegate_facts: true
 
@@ -359,8 +394,8 @@
       green_master={{ pg_green_master }}:{{ pg_green_port }},
       green_standby={{ pg_green_standby }}:{{ pg_green_port }},
       old_version={{ pg_old_version }},
-      extensions={{ pg_extensions_list | default([]) | join(',') }},
+      databases={{ pg_blue_databases | default([]) | join(',') }},
+      extensions={{ pg_extensions_list | default({}) }},
       blue_size_mb={{ pg_blue_size_mb | default('n/a') }},
       green_avail_mb={{ (pg_green_avail_bytes | default(0) | int / 1024 / 1024) | round(1) }},
       green_required_mb={{ (pg_green_required_bytes | default(0) | int / 1024 / 1024) | round(1) }}
-      
