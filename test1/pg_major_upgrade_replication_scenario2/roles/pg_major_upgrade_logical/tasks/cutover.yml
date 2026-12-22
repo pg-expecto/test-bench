@@ -5,8 +5,9 @@
 # Co-located: blue-primary (5432) и green-primary (5433) на psql1.
 # Порядок:
 #   0) fail-fast барьеры: подписка активна; начальная синхронизация
-#      завершена (srsubstate = r); таблицы публикации реплицируют
-#      UPDATE/DELETE (PK или REPLICA IDENTITY FULL);
+#      завершена (таблицы зарегистрированы в pg_subscription_rel И все
+#      в состоянии r); таблицы публикации реплицируют UPDATE/DELETE
+#      (PK или REPLICA IDENTITY FULL);
 #   0b) ожидание завершения пишущих сессий на blue (барьер записи);
 #   1) убедиться, что лаг в пределах порога (green догнал blue);
 #   1b) выравнивание значений последовательностей blue → green
@@ -22,6 +23,14 @@
 #   6) [опционально, pg_port_swap=true] — перевести green на 5432.
 #
 # Изменения после разбора (для чистого кластера):
+#   - Job 2287: барьер начальной синхронизации сделан двухчастным.
+#     В Job 2287 pg_subscription_rel была пуста (blue пересоздан без
+#     populate, публикация FOR ALL TABLES не содержала таблиц), одночастная
+#     проверка «неготовых нет» прошла впустую (пустой stdout = «неготовых
+#     нет», но и готовых нет), и пустой green дошёл до cutover. Теперь
+#     требуется: зарегистрировано >= 1 отношение подписки И нет состояний
+#     вне 'r'. Добавлен контроль числа таблиц публикации в logical_replication.yml
+#     (более ранний детектор);
 #   - Job 2041: шаг 3 дополнен снятием read-only с blue перед DROP
 #     PUBLICATION. freeze_blue устанавливает default_transaction_read_only
 #     = on, и cutover не мог выполнить DDL на blue. Снятие безопасно:
@@ -73,24 +82,45 @@
           green (вывод: '{{ sub_gate.stdout | trim }}'). Cutover невозможен:
           начальная синхронизация не подтверждена.
 
-    - name: Таблицы с незавершённой начальной синхронизацией
+    # --------------------------------------------------------------------
+    # Job 2287: двухчастный барьер начальной синхронизации.
+    # Пустой pg_subscription_rel («нечего копировать») неотличим от
+    # «всё завершено» при одночастной проверке «неготовых нет». Требуется:
+    # зарегистрировано >= 1 отношение И все отношения в состоянии r.
+    # --------------------------------------------------------------------
+    - name: Число отношений подписки перед cutover
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -F '|' -c
-        "SELECT r.srsubid, r.srsubstate
-         FROM pg_subscription_rel r
-         JOIN pg_subscription s ON s.oid = r.srsubid
-         WHERE s.subname = '{{ pg_subscription_name }}'
-           AND r.srsubstate <> 'r'"
-      register: not_ready_tables
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        "SELECT count(*) FROM pg_subscription_rel
+         WHERE srsubid IN (SELECT oid FROM pg_subscription
+                           WHERE subname = '{{ pg_subscription_name }}')"
+      register: cutover_sub_rel_count
       changed_when: false
 
-    - name: Начальная синхронизация всех таблиц завершена (srsubstate = r)
+    - name: Число отношений подписки не в состоянии r
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        "SELECT count(*) FROM pg_subscription_rel
+         WHERE srsubid IN (SELECT oid FROM pg_subscription
+                           WHERE subname = '{{ pg_subscription_name }}')
+           AND srsubstate <> 'r'"
+      register: cutover_sub_rel_not_ready
+      changed_when: false
+
+    - name: Начальная синхронизация завершена и таблицы зарегистрированы
       assert:
-        that: not_ready_tables.stdout | trim | length == 0
+        that:
+          - cutover_sub_rel_count.stdout | trim | int >= 1
+          - cutover_sub_rel_not_ready.stdout | trim | int == 0
         fail_msg: >-
-          Не все таблицы прошли начальную синхронизацию (srsubstate <> 'r'):
-          {{ not_ready_tables.stdout | trim }}.
+          Барьер начальной синхронизации: зарегистрировано
+          {{ cutover_sub_rel_count.stdout | trim }} отношений подписки,
+          не завершено {{ cutover_sub_rel_not_ready.stdout | trim }}.
+          Пустой каталог при активной подписке означает отсутствие
+          начальной синхронизации (переноса данных не было) —
+          переключение запрещено: после cutover green остался бы пустым.
           Дождитесь завершения (см. отчёт фазы logical_replication) и
           повторите прогон, либо увеличьте pg_replication_wait_retries.
 
