@@ -3,13 +3,20 @@
 # preflight_obstacles.yml — проверка фундаментальных препятствий логической
 # репликации на blue до начала подготовки green.
 #
-# Две категории препятствий:
+# МУЛЬТИБАЗОВАЯ версия (Job 2328/2330). Состав миграции обнаружен ранее
+# в preflight.yml (discover_databases.yml): факт pg_blue_databases — все
+# базы blue, кроме pg_db_exclude_list (postgres, template0, template1).
+# Проверки итерируются по КАЖДОЙ базе списка: публикация upgrade_pub_<db>
+# создаётся по-базово (FOR ALL TABLES внутри базы), и таблица без PK в
+# expecto_db не обнаруживается проверкой в postgres — прежняя одно-базовая
+# версия проверяла пустую базу и молча пропускала препятствия реальных баз.
+#
+# Категории препятствий:
 #   1) таблицы без PRIMARY KEY и без REPLICA IDENTITY FULL, а также таблицы
-#      с REPLICA IDENTITY NOTHING. Публикация upgrade_pub создаётся FOR ALL
-#      TABLES, поэтому проверяются ВСЕ пользовательские таблицы blue:
-#      UPDATE/DELETE по таким таблицам не реплицируются — декодирование на
-#      publisher завершается ошибкой репликации. Исправление: ADD PRIMARY
-#      KEY или ALTER TABLE ... REPLICA IDENTITY FULL;
+#      с REPLICA IDENTITY NOTHING. UPDATE/DELETE по таким таблицам не
+#      реплицируются — декодирование на publisher завершается ошибкой
+#      репликации. Исправление: ADD PRIMARY KEY или ALTER TABLE ...
+#      REPLICA IDENTITY FULL (FULL дороже по WAL — полный образ строки);
 #   2) large objects (pg_largeobject_metadata). Логическая репликация не
 #      переносит large objects в принципе: после cutover они будут
 #      отсутствовать на green при полном сохранении на blue — потеря данных
@@ -19,18 +26,20 @@
 # Job 2292: колонка OID каталога pg_largeobject_metadata называется oid,
 # а не loid (исправление после падения задания).
 #
-# Оба запроса исполняются на blue (psql 17, порт 5432, co-located psql1).
-# При обнаружении — отчёт в Output AWX и завершение прогона (fail).
+# Запросы исполняются на blue (psql 17, порт 5432, co-located psql1),
+# по каждой базе pg_blue_databases. При обнаружении — отчёт в Output AWX
+# и завершение прогона (fail).
 #
 # Дубликат барьера PK в cutover.yml оставлен сознательно: здесь — ранняя
 # остановка до затрат на пересоздание green и начальную синхронизацию;
 # там — повторная страховка непосредственно перед переключением.
 # ============================================================================
-- name: Таблицы без PK и без REPLICA IDENTITY FULL (на blue)
+- name: Таблицы без PK и без REPLICA IDENTITY FULL (по базам blue)
+  loop: "{{ pg_blue_databases }}"
   delegate_to: "{{ pg_blue_master }}"
   become_user: "{{ pg_os_user }}"
   command: >-
-    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d {{ item }} -c
     "SELECT n.nspname || '.' || c.relname
      FROM pg_class c
      JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -43,54 +52,60 @@
   register: no_pk_tables
   changed_when: false
 
-- name: Отчёт — таблицы без PK и без REPLICA IDENTITY FULL
-  when: no_pk_tables.stdout | trim | length > 0
+- name: Отчёт — таблицы без PK и без REPLICA IDENTITY FULL (по базам)
+  loop: "{{ no_pk_tables.results }}"
+  when: item.stdout | trim | length > 0
   delegate_to: "{{ pg_blue_master }}"
   become_user: "{{ pg_os_user }}"
   debug:
     msg: >-
-      Найдены таблицы, несовместимые с логической репликацией
-      (нет PK и нет REPLICA IDENTITY FULL, либо REPLICA IDENTITY NOTHING):
-      {{ no_pk_tables.stdout_lines | join(', ') }}
+      База {{ item.item }}: найдены таблицы, несовместимые с логической
+      репликацией (нет PK и нет REPLICA IDENTITY FULL, либо REPLICA
+      IDENTITY NOTHING): {{ item.stdout_lines | join(', ') }}
 
 - name: Фундаментальное препятствие — таблицы без PK и без REPLICA IDENTITY FULL
   assert:
-    that: no_pk_tables.stdout | trim | length == 0
+    that: item.stdout | trim | length == 0
+    loop: "{{ no_pk_tables.results }}"
     fail_msg: >-
-      ФУНДАМЕНТАЛЬНОЕ ПРЕПЯТСТВИЕ логической репликации. Таблицы без
-      PRIMARY KEY и без REPLICA IDENTITY FULL (или с REPLICA IDENTITY
-      NOTHING) не реплицируют UPDATE/DELETE:
-      {{ no_pk_tables.stdout_lines | join(', ') }}.
-      Исправление: на blue выполнить ALTER TABLE ... ADD PRIMARY KEY либо
-      ALTER TABLE ... REPLICA IDENTITY FULL для каждой таблицы из списка,
-      затем повторить прогон. Прогон прерван ДО пересоздания green.
+      ФУНДАМЕНТАЛЬНОЕ ПРЕПЯТСТВИЕ логической репликации. База
+      {{ item.item }}: таблицы без PRIMARY KEY и без REPLICA IDENTITY FULL
+      (или с REPLICA IDENTITY NOTHING) не реплицируют UPDATE/DELETE:
+      {{ item.stdout_lines | join(', ') }}.
+      Исправление: в указанной базе выполнить ALTER TABLE ... ADD PRIMARY KEY
+      либо ALTER TABLE ... REPLICA IDENTITY FULL для каждой таблицы из
+      списка, затем повторить прогон. Прогон прерван ДО пересоздания green.
 
-- name: Подсчёт large objects на blue
+- name: Подсчёт large objects на blue (по базам)
+  loop: "{{ pg_blue_databases }}"
   delegate_to: "{{ pg_blue_master }}"
   become_user: "{{ pg_os_user }}"
   command: >-
-    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -F '|' -c
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d {{ item }} -F '|' -c
     "SELECT count(*), coalesce(min(oid)::text, '-'), coalesce(max(oid)::text, '-')
      FROM pg_largeobject_metadata"
   register: lo_stats
   changed_when: false
 
-- name: Отчёт — large objects на blue
-  when: (lo_stats.stdout | trim).split('|')[0] | int > 0
+- name: Отчёт — large objects на blue (по базам)
+  loop: "{{ lo_stats.results }}"
+  when: (item.stdout | trim).split('|')[0] | int > 0
   delegate_to: "{{ pg_blue_master }}"
   become_user: "{{ pg_os_user }}"
   debug:
     msg: >-
-      Найдены large objects: {{ (lo_stats.stdout | trim).split('|')[0] }} шт.
-      (OID: от {{ (lo_stats.stdout | trim).split('|')[1] }}
-      до {{ (lo_stats.stdout | trim).split('|')[2] }})
+      База {{ item.item }}: найдены large objects:
+      {{ (item.stdout | trim).split('|')[0] }} шт.
+      (OID: от {{ (item.stdout | trim).split('|')[1] }}
+      до {{ (item.stdout | trim).split('|')[2] }})
 
 - name: Фундаментальное препятствие — large objects не поддерживаются логической репликацией
   assert:
-    that: (lo_stats.stdout | trim).split('|')[0] | int == 0
+    that: (item.stdout | trim).split('|')[0] | int == 0
+    loop: "{{ lo_stats.results }}"
     fail_msg: >-
-      ФУНДАМЕНТАЛЬНОЕ ПРЕПЯТСТВИЕ логической репликации. На blue обнаружены
-      large objects ({{ (lo_stats.stdout | trim).split('|')[0] }} шт.) —
+      ФУНДАМЕНТАЛЬНОЕ ПРЕПЯТСТВИЕ логической репликации. База {{ item.item }}:
+      обнаружены large objects ({{ (item.stdout | trim).split('|')[0] }} шт.) —
       логическая репликация их не переносит: после cutover green останется
       без large objects, данные будут потеряны при переключении. Варианты:
       миграция колонок на bytea/text, внешнее хранилище, либо сценарий 1
