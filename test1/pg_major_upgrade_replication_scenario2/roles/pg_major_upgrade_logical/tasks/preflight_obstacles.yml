@@ -65,7 +65,7 @@
   become_user: "{{ pg_os_user }}"
   command: >-
     {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -F '|' -c
-    "SELECT count(*), coalesce(min(loid)::text, '-'), coalesce(max(loid)::text, '-')
+    "SELECT count(*), coalesce(min(oid)::text, '-'), coalesce(max(oid)::text, '-')
      FROM pg_largeobject_metadata"
   register: lo_stats
   changed_when: false
