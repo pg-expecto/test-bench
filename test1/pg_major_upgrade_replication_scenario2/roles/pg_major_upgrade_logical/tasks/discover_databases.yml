@@ -1,0 +1,84 @@
+---
+# ============================================================================
+# discover_databases.yml — автоматическое обнаружение состава миграции.
+#
+# Список пользовательских баз blue (pg_blue_databases) вычисляется здесь,
+# запросом к pg_database, а не задаётся в Survey/group_vars:
+#   SELECT datname FROM pg_database
+#    WHERE datname NOT IN (<pg_db_exclude_list>)
+#      AND datallowconn
+#    ORDER BY 1;
+#
+# Правила отбора:
+#   - исключается pg_db_exclude_list (defaults: postgres, template1,
+#     template0) — системные базы; список расширяемый (например, добавить
+#     служебную базу мониторинга, если она НЕ должна переезжать);
+#   - базы с datallowconn = false не могут быть подключены логической
+#     репликацией (нет соединения — нет публикации и синхронизации);
+#     такие базы ВЫВОДЯТСЯ в отдельный отчёт как исключённые из миграции:
+#     молчаливое пропущенное содержимое недопустимо.
+#
+# Все фазы далее (preflight_obstacles, green_prepare, logical_replication,
+# lag_monitor, cutover, verify) потребляют факт pg_blue_databases без
+# изменений. Факт вычисляется ДО любых затрат: до построения green.
+#
+# Job 2328/2330: состав миграции — предпродуктивный, bench_log в postgres
+# не существовал и не должен был существовать; прежний одно-базовый конвейер
+# (публикация только в postgres) непригоден по построению.
+# ============================================================================
+
+- name: Список пользовательских баз blue (pg_database, на blue-primary)
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c
+    "SELECT datname FROM pg_database
+      WHERE datname NOT IN ({{ pg_db_exclude_list | map('quote') | join(', ') }})
+        AND datallowconn
+      ORDER BY 1"
+  register: pg_blue_dbs_raw
+  changed_when: false
+
+- name: Список пользовательских баз blue определён
+  assert:
+    that: pg_blue_dbs_raw.stdout | trim | length > 0
+    fail_msg: >-
+      На blue не обнаружено ни одной пользовательской базы вне
+      pg_db_exclude_list ({{ pg_db_exclude_list | join(', ') }}). Состав
+      миграции пуст — выполнение продолжено быть не может: логическая
+      репликация не переносит системные базы. Проверьте состояние blue
+      и состав pg_db_exclude_list.
+
+- name: Базы с datallowconn = false (исключены из миграции, отчёт)
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c
+    "SELECT datname FROM pg_database
+      WHERE datname NOT IN ({{ pg_db_exclude_list | map('quote') | join(', ') }})
+        AND NOT datallowconn
+      ORDER BY 1"
+  register: pg_blue_dbs_noconn
+  changed_when: false
+
+- name: Отчёт о базах без возможности подключения
+  when: pg_blue_dbs_noconn.stdout | trim | length > 0
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
+  debug:
+    msg: >-
+      ВНИМАНИЕ: базы без подключения (datallowconn = false) исключены из
+      миграции: {{ pg_blue_dbs_noconn.stdout_lines | join(', ') }}.
+      Их содержимое после cutover на green отсутствует. Если перенос
+      требуется — разрешите подключения (ALTER DATABASE ... ALLOW_CONNECTIONS
+      true) и повторите прогон.
+
+- name: Фиксация состава миграции
+  set_fact:
+    pg_blue_databases: "{{ pg_blue_dbs_raw.stdout_lines | map('trim') | list }}"
+
+- name: Отчёт о составе миграции
+  debug:
+    msg: >-
+      Состав миграции (обнаружен через pg_database blue,
+      {{ pg_blue_databases | length }} баз): {{ pg_blue_databases | join(', ') }}.
