@@ -49,6 +49,9 @@
         group: "{{ pg_os_user }}"
         mode: "0750"
 
+    - name: Проверка фундаментальных препятствий логической репликации
+      include_tasks: preflight_obstacles.yml
+
     # ------------------------------------------------------------------------
     # 0a-0. Снятие read-only с blue — автооткат от предыдущего прогона.
     #     freeze_blue устанавливает default_transaction_read_only = on и не
