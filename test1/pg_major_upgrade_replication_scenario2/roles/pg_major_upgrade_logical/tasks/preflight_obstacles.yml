@@ -1,0 +1,90 @@
+---
+# ============================================================================
+# preflight_obstacles.yml — проверка фундаментальных препятствий логической
+# репликации на blue до начала подготовки green.
+#
+# Две категории препятствий:
+#   1) таблицы без PRIMARY KEY и без REPLICA IDENTITY FULL, а также таблицы
+#      с REPLICA IDENTITY NOTHING. Публикация upgrade_pub создаётся FOR ALL
+#      TABLES, поэтому проверяются ВСЕ пользовательские таблицы blue:
+#      UPDATE/DELETE по таким таблицам не реплицируются — декодирование на
+#      publisher завершается ошибкой репликации. Исправление: ADD PRIMARY
+#      KEY или ALTER TABLE ... REPLICA IDENTITY FULL;
+#   2) large objects (pg_largeobject_metadata). Логическая репликация не
+#      переносит large objects в принципе: после cutover они будут
+#      отсутствовать на green при полном сохранении на blue — потеря данных
+#      при переключении. Ограничение неустранимо средствами сценария 2:
+#      миграция на bytea/text, внешнее хранилище либо сценарий 1 (pg_upgrade).
+#
+# Оба запроса исполняются на blue (psql 17, порт 5432, co-located psql1).
+# При обнаружении — отчёт в Output AWX и завершение прогона (fail).
+#
+# Дубликат барьера PK в cutover.yml оставлен сознательно: здесь — ранняя
+# остановка до затрат на пересоздание green и начальную синхронизацию;
+# там — повторная страховка непосредственно перед переключением.
+# ============================================================================
+- name: Таблицы без PK и без REPLICA IDENTITY FULL (на blue)
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SELECT n.nspname || '.' || c.relname
+     FROM pg_class c
+     JOIN pg_namespace n ON n.oid = c.relnamespace
+     LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
+     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+       AND c.relkind IN ('r', 'p')
+       AND ((i.indexrelid IS NULL AND c.relreplident = 'd')
+            OR c.relreplident = 'n')
+     ORDER BY 1"
+  register: no_pk_tables
+  changed_when: false
+
+- name: Отчёт — таблицы без PK и без REPLICA IDENTITY FULL
+  when: no_pk_tables.stdout | trim | length > 0
+  debug:
+    msg: >-
+      Найдены таблицы, несовместимые с логической репликацией
+      (нет PK и нет REPLICA IDENTITY FULL, либо REPLICA IDENTITY NOTHING):
+      {{ no_pk_tables.stdout_lines | join(', ') }}
+
+- name: Фундаментальное препятствие — таблицы без PK и без REPLICA IDENTITY FULL
+  assert:
+    that: no_pk_tables.stdout | trim | length == 0
+    fail_msg: >-
+      ФУНДАМЕНТАЛЬНОЕ ПРЕПЯТСТВИЕ логической репликации. Таблицы без
+      PRIMARY KEY и без REPLICA IDENTITY FULL (или с REPLICA IDENTITY
+      NOTHING) не реплицируют UPDATE/DELETE:
+      {{ no_pk_tables.stdout_lines | join(', ') }}.
+      Исправление: на blue выполнить ALTER TABLE ... ADD PRIMARY KEY либо
+      ALTER TABLE ... REPLICA IDENTITY FULL для каждой таблицы из списка,
+      затем повторить прогон. Прогон прерван ДО пересоздания green.
+
+- name: Подсчёт large objects на blue
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -F '|' -c
+    "SELECT count(*), coalesce(min(loid)::text, '-'), coalesce(max(loid)::text, '-')
+     FROM pg_largeobject_metadata"
+  register: lo_stats
+  changed_when: false
+
+- name: Отчёт — large objects на blue
+  when: (lo_stats.stdout | trim).split('|')[0] | int > 0
+  debug:
+    msg: >-
+      Найдены large objects: {{ (lo_stats.stdout | trim).split('|')[0] }} шт.
+      (OID: от {{ (lo_stats.stdout | trim).split('|')[1] }}
+      до {{ (lo_stats.stdout | trim).split('|')[2] }})
+
+- name: Фундаментальное препятствие — large objects не поддерживаются логической репликацией
+  assert:
+    that: (lo_stats.stdout | trim).split('|')[0] | int == 0
+    fail_msg: >-
+      ФУНДАМЕНТАЛЬНОЕ ПРЕПЯТСТВИЕ логической репликации. На blue обнаружены
+      large objects ({{ (lo_stats.stdout | trim).split('|')[0] }} шт.) —
+      логическая репликация их не переносит: после cutover green останется
+      без large objects, данные будут потеряны при переключении. Варианты:
+      миграция колонок на bytea/text, внешнее хранилище, либо сценарий 1
+      (pg_upgrade). Прогон прерван ДО пересоздания green.
