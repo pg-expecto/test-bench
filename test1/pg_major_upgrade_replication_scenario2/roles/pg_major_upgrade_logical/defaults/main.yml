@@ -13,3 +13,12 @@ pg_is_green_master: "{{ inventory_hostname == pg_green_master }}"
 pg_is_green_standby: "{{ inventory_hostname == pg_green_standby }}"
 
 pg_phase_log_dir: "{{ pg_backup }}/{{ WORKDIR }}"
+
+# Состав миграции обнаруживается автоматически (tasks/discover_databases.yml,
+# запрос к pg_database blue). Здесь — только список ИСКЛЮЧЕНИЙ: системные
+# базы и прочие базы, не подлежащие переносу.
+pg_db_exclude_list:
+  - postgres
+  - template1
+  - template0
+
