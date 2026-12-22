@@ -16,6 +16,9 @@
 #      при переключении. Ограничение неустранимо средствами сценария 2:
 #      миграция на bytea/text, внешнее хранилище либо сценарий 1 (pg_upgrade).
 #
+# Job 2292: колонка OID каталога pg_largeobject_metadata называется oid,
+# а не loid (исправление после падения задания).
+#
 # Оба запроса исполняются на blue (psql 17, порт 5432, co-located psql1).
 # При обнаружении — отчёт в Output AWX и завершение прогона (fail).
 #
@@ -42,6 +45,8 @@
 
 - name: Отчёт — таблицы без PK и без REPLICA IDENTITY FULL
   when: no_pk_tables.stdout | trim | length > 0
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
   debug:
     msg: >-
       Найдены таблицы, несовместимые с логической репликацией
@@ -72,6 +77,8 @@
 
 - name: Отчёт — large objects на blue
   when: (lo_stats.stdout | trim).split('|')[0] | int > 0
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
   debug:
     msg: >-
       Найдены large objects: {{ (lo_stats.stdout | trim).split('|')[0] }} шт.
