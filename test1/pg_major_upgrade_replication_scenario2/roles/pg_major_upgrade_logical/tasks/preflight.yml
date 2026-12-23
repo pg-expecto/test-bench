@@ -262,126 +262,20 @@
     that: backup_log_stat.stat.exists
 
 # ----------------------------------------------------------------------------
-# Проверка достаточности дискового пространства под green-кластер
+# Проверка дискового пространства ПЕРЕНЕСЕНА в tasks/disk_space_check.yml.
 #
-# Выполняется на КАЖДОМ узле (psql1 и psql2):
-#   - psql1: green-primary (pg_green_data) сосуществует с blue-primary
-#   - psql2: green-standby (pg_green_data) сосуществует с blue-standby
-# Требуется: свободно ≥ (размер blue × pg_space_margin_factor)
-#            + pg_min_free_space_mb (запас на WAL, временные файлы, рост)
+# Job 2363: прежний легаси-блок здесь (df без поправки на wipe) дал
+# ложную остановку — он не учитывал, что green_prepare стёртием старого
+# green вернёт файловой системе ~11.86 GB. Теперь проверка выполняется
+# ПЕРВОЙ задачей роли (см. main.yml → import_tasks: disk_space_check.yml),
+# wipe-aware, на ОБЕИХ узлах (green-primary и green-standby), до любых
+# изменений состояния.
 #
-# Обход проверки: pg_skip_space_check = true (только для стенда
-# или осознанного риска).
+# Факты pg_blue_size_bytes / pg_green_avail_bytes / pg_green_required_bytes
+# задаёт disk_space_check.yml. Настоящая фаза сохраняет измерение размера
+# blue (выше: pg_blue_size_bytes / pg_blue_size_mb — WAL-aware) для сводки
+# и потребляет факты ранней проверки в Итоге.
 # ----------------------------------------------------------------------------
-- name: Определение фактического каталога WAL blue
-  shell: |
-    if [ -d "{{ pg_blue_wal }}" ]; then
-      echo "{{ pg_blue_wal }}"
-    else
-      echo "{{ pg_blue_data }}/pg_wal"
-    fi
-  register: blue_wal_dir
-  changed_when: false
-
-- name: Измерение размера blue-кластера (data + WAL, без двойного счёта)
-  shell: |
-    set -e
-    DATA="{{ pg_blue_data }}"
-    WAL="{{ blue_wal_dir.stdout | trim }}"
-    TOTAL=$(du -sb "$DATA" 2>/dev/null | awk '{print $1}')
-    case "$WAL" in
-      "$DATA"|"$DATA"/*) ;;
-      *) if [ -d "$WAL" ]; then
-           SZ=$(du -sb "$WAL" 2>/dev/null | awk '{print $1}')
-           TOTAL=$((TOTAL + SZ))
-         fi ;;
-    esac
-    echo "$TOTAL"
-  register: blue_size_local
-  changed_when: false
-
-- name: Сохранение измеренного размера blue
-  set_fact:
-    pg_blue_size_bytes: "{{ blue_size_local.stdout | int }}"
-    pg_blue_size_mb: "{{ (blue_size_local.stdout | int / 1024 / 1024) | round(1) }}"
-
-- name: Отчёт о размере blue (контроль глазами DBA)
-  debug:
-    msg: >-
-      Узел {{ inventory_hostname }}: blue-кластер ({{ pg_blue_data }}
-      + {{ blue_wal_dir.stdout | trim }}) = {{ pg_blue_size_mb }} MB.
-
-# ----------------------------------------------------------------------------
-# Файловая система, на которой разместится green-кластер
-# Целевой каталог pg_green_data (/var/lib/postgresql/18) ещё не создан —
-# df по несуществующему пути вернёт ошибку. Обходим: идём вверх по дереву
-# до первого существующего предка (обычно /var/lib/postgresql).
-# Это гарантированно та же ФС, что и будущий pg_green_data, если
-# предок не окажется на другом монтировании (проверяется монтированием
-# данных /var/lib/postgresql).
-# ----------------------------------------------------------------------------
-- name: Файловая система, на которой разместится green-кластер
-  when: not pg_skip_space_check | bool
-  shell: |
-    set -euo pipefail
-    TARGET="{{ pg_green_data | dirname }}"
-    while [ ! -d "$TARGET" ] && [ "$TARGET" != "/" ]; do
-      TARGET=$(dirname "$TARGET")
-    done
-    df -B1 --output=avail,target "$TARGET" | tail -1
-  register: df_green_fs
-  changed_when: false
-  failed_when: >-
-    df_green_fs.rc != 0
-    or (df_green_fs.stdout | trim) == ''
-
-- name: Проверка, что df вернул корректные данные
-  when: not pg_skip_space_check | bool
-  assert:
-    that: >-
-      df_green_fs.stdout.split() | length >= 2
-      and df_green_fs.stdout.split()[0] | int > 0
-    fail_msg: >-
-      df вернул некорректный вывод на {{ inventory_hostname }}:
-      stdout='{{ df_green_fs.stdout | trim }}',
-      stderr='{{ df_green_fs.stderr | default('') | trim }}'.
-      Не удалось определить свободное место для green-кластера.
-
-- name: Параметры файловой системы green (avail_bytes, mountpoint)
-  when: not pg_skip_space_check | bool
-  set_fact:
-    pg_green_avail_bytes: "{{ df_green_fs.stdout.split()[0] | int }}"
-    pg_green_mountpoint: "{{ df_green_fs.stdout.split()[1] | default('?') }}"
-
-- name: Расчёт требуемого пространства
-  when: not pg_skip_space_check | bool
-  set_fact:
-    pg_green_required_bytes: >-
-      {{ (pg_blue_size_bytes | int * (pg_space_margin_factor | float))
-         + (pg_min_free_space_mb | int * 1024 * 1024) }}
-
-- name: Свободного места под green-кластер достаточно
-  when: not pg_skip_space_check | bool
-  assert:
-    that: pg_green_avail_bytes | int >= pg_green_required_bytes | int
-    fail_msg: >-
-      Недостаточно дискового пространства на {{ inventory_hostname }}:
-      файловая система {{ pg_green_mountpoint }} — свободно
-      {{ (pg_green_avail_bytes | int / 1024 / 1024) | round(1) }} MB,
-      требуется ≥ {{ (pg_green_required_bytes | int / 1024 / 1024) | round(1) }} MB
-      (blue = {{ pg_blue_size_mb }} MB × {{ pg_space_margin_factor }}
-      + {{ pg_min_free_space_mb }} MB запаса).
-      Освободите место или увеличьте pg_min_free_space_mb.
-
-- name: Сводка по дисковому пространству
-  when: not pg_skip_space_check | bool
-  debug:
-    msg: >-
-      [{{ inventory_hostname }}] green_data={{ pg_green_data }}
-      → mount={{ pg_green_mountpoint }},
-      avail={{ (pg_green_avail_bytes | int / 1024 / 1024) | round(1) }} MB,
-      need={{ (pg_green_required_bytes | int / 1024 / 1024) | round(1) }} MB,
-      ok=true
 
 # ----------------------------------------------------------------------------
 # Итог
