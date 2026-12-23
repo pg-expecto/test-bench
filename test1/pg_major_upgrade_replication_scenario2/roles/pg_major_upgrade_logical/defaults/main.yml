@@ -1,4 +1,5 @@
 ---
+# test1/pg_major_upgrade_replication_scenario2/roles/pg_major_upgrade_logical/defaults/main.yml
 pg_new_version: "{{ new_version | default(18) }}"
 pg_old_version: "{{ pg_old_version | default(17) }}"
 
@@ -33,3 +34,16 @@ pg_sub_prefix: upgrade_sub
 # выполняются осознанно, через Survey/Extra vars AWX.
 pg_ri_remediation_auto: false
 
+# ─── Дисковое пространство (новое, Job 2363) ────────────────────────────────
+# Фактор запаса для расчёта места под green в ранней проверке
+# (tasks/disk_space_check.yml), расчёт по END-STATE миграции:
+#   required = size(blue) × pg_space_headroom_factor + pg_min_free_space_mb
+# ×1.3 покрывает: рост данных за окно миграции, пересборку таблиц COPY-ом,
+# temp-файлы и рост WAL green при применении потока.
+# Примечание: pg_min_free_space_mb в defaults НЕ определён — переменная
+# живёт вне роли (group_vars/all.yml или Survey AWX), менять её здесь нельзя.
+pg_space_headroom_factor: 1.3
+
+# Резерв на файловой системе blue под WAL, удерживаемый логическими слотами,
+# до догоняния green начальной синхронизацией (проверка disk_space_check.yml).
+pg_blue_wal_reserve_mb: 2048
