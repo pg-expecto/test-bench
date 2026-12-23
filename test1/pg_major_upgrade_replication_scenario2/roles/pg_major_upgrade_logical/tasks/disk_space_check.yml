@@ -1,99 +1,191 @@
 ---
 # ============================================================================
-# disk_space_check.yml — ранняя проверка дискового пространства.
+# disk_space_check.yml — ранняя wipe-aware проверка дискового пространства.
 #
-# Подключается ПЕРВОЙ задачей роли (tasks/main.yml), до всех фаз.
+# Job 2363: проверка места срабатывала на 47-й секунде прогона (в preflight)
+# и дала ЛОЖНУЮ остановку: она измеряла df ДО стирания старого green, не
+# учитывая, что green_prepare первой же задачей (ветка A/B) удаляет каталог
+# pg_green_data — на стенде это возвращает файловой системе ~11.86 GB.
 #
-# Job 2363: проверка места срабатывала на 47-й секунде прогона — после
-# preflight и подготовительных шагов. Перенесена в начало роли: нехватка
-# места = остановка ДО любых изменений (read-only, публикации, wipe green).
+# Эта проверка выполняется ПЕРВОЙ задачей роли (см. main.yml:
+# import_tasks: disk_space_check.yml — до prepare_blue и всех фаз),
+# до любых изменений состояния (перезапуск blue, публикации, wipe green).
 #
 # Расчёт — по END-STATE: green будет держать полную копию данных blue
 # (начальная синхронизация), а не только схему:
-#   required = size(blue) × pg_space_headroom_factor + pg_min_free_space_mb
-#   ×1.3 — рост данных за окно миграции, пересборка COPY, temp, WAL green.
+#   required = (size(blue data) + size(WAL blue)) × pg_space_margin_factor
+#              + pg_min_free_space_mb
+#   avail    = df(ФС green) + size(существующего green-каталога)  ← wipe-aware
+#   ×pg_space_margin_factor — рост данных за окно миграции, пересборка
+#   COPY, temp-файлы, WAL green при применении потока.
 #
-# ВАЖНО (wipe-aware): старый каталог pg_green_data будет удалён веткой A/B
-# в начале green_prepare — место, которое он занимает, вернётся файловой
-# системе. Ранняя проверка добавляет его к df, иначе до wipe она даёт
-# ложную остановку (симптом Job 2363: свободно 6574 MB, требуется 14393 MB,
-# тогда как после wipe свободно ~18.4 GB >= 14.4 GB).
+# Выполняется на ОБЕИХ узлах (green-primary и green-standby) — прежняя
+# проверка preflight также проверяла оба узла (psql2: green-standby).
+# Проверка резерва WAL blue — только на blue-primary.
 #
-# Примечание Job 2363-2: в текущей топологии pg_blue_data (/data/pg_data),
-# pg_green_data (/var/lib/postgresql/18/main) и /backup лежат на ОДНОЙ
-# файловой системе (/dev/sda1), поэтому df по каталогу green корректно
-# покрывает и blue, и бэкап. Если каталоги когда-нибудь разнесут по разным
-# ФС — расщепить проверку на две (по одной на каждую ФС).
+# ВАЖНО: pg_blue_data на этот момент ещё НЕ определён (preflight задаёт
+# его позже через SHOW data_directory) — здесь каталог определяется
+# самостоятельно тем же способом; последующее уточнение в preflight
+# остаётся консистентным.
+#
+# Обход проверки НЕ предусмотрен (легаси-переменная pg_skip_space_check
+# больше не используется). Повышать pg_space_margin_factor «под прогон»
+# нельзя — это маскировка риска.
 # ============================================================================
-- name: Проверка дискового пространства до старта сценария
-  when: pg_is_green_master | bool
+
+- name: Ранняя проверка — data_directory blue (SHOW data_directory)
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SHOW data_directory"
+  register: early_blue_datadir
+  changed_when: false
+
+- name: Ранняя проверка — data_directory blue определён
+  assert:
+    that:
+      - early_blue_datadir.rc == 0
+      - (early_blue_datadir.stdout | trim) | length > 0
+    fail_msg: >-
+      Не удалось определить data_directory blue на {{ inventory_hostname }}:
+      rc={{ early_blue_datadir.rc }},
+      stdout='{{ early_blue_datadir.stdout | trim }}',
+      stderr='{{ early_blue_datadir.stderr | default('') | trim }}'.
+      Blue должен отвечать на порту {{ pg_blue_port }}.
+
+- name: Ранняя проверка — переопределение pg_blue_data фактическим значением
+  set_fact:
+    pg_blue_data: "{{ early_blue_datadir.stdout | trim }}"
+
+- name: Ранняя проверка — определение каталога WAL blue
+  shell: |
+    if [ -d "{{ pg_blue_wal }}" ]; then
+      echo "{{ pg_blue_wal }}"
+    else
+      echo "{{ pg_blue_data }}/pg_wal"
+    fi
+  register: early_blue_wal_dir
+  changed_when: false
+
+- name: Ранняя проверка — измерение размера blue (data + WAL, без двойного счёта)
+  shell: |
+    set -e
+    DATA="{{ pg_blue_data }}"
+    WAL="{{ early_blue_wal_dir.stdout | trim }}"
+    TOTAL=$(du -sb "$DATA" 2>/dev/null | awk '{print $1}')
+    case "$WAL" in
+      "$DATA"|"$DATA"/*) ;;
+      *) if [ -d "$WAL" ]; then
+           SZ=$(du -sb "$WAL" 2>/dev/null | awk '{print $1}')
+           TOTAL=$((TOTAL + SZ))
+         fi ;;
+    esac
+    echo "$TOTAL"
+  register: early_blue_size
+  changed_when: false
+
+- name: Ранняя проверка — сохранение измеренного размера blue
+  set_fact:
+    pg_blue_size_bytes: "{{ early_blue_size.stdout | int }}"
+    pg_blue_size_mb: "{{ (early_blue_size.stdout | int / 1024 / 1024) | round(1) }}"
+
+# ----------------------------------------------------------------------------
+# Wipe-aware: размер СУЩЕСТВУЮЩЕГО каталога green войдёт в «доступно»,
+# потому что green_prepare удалит его и место вернётся файловой системе.
+# Если каталога нет — чистый прогон, поправка нулевая.
+# ----------------------------------------------------------------------------
+- name: Ранняя проверка — размер существующего green-каталога (вернётся при wipe)
+  become_user: "{{ pg_os_user }}"
+  command: du -sb {{ pg_green_data }}
+  register: early_green_size
+  failed_when: false
+  changed_when: false
+
+- name: Ранняя проверка — файловая система green (df по ближайшему существующему предку)
+  # Целевой каталог pg_green_data ещё может не существовать — df по
+  # несуществующему пути вернёт ошибку. Идём вверх по дереву до первого
+  # существующего предка — это гарантированно та же ФС, что у будущего
+  # pg_green_data (при условии, что данные не вынесены в отдельный
+  # mountpoint, что проверяется df target в выводе).
+  shell: |
+    set -euo pipefail
+    TARGET="{{ pg_green_data | dirname }}"
+    while [ ! -d "$TARGET" ] && [ "$TARGET" != "/" ]; do
+      TARGET=$(dirname "$TARGET")
+    done
+    df -B1 --output=avail,target "$TARGET" | tail -1
+  register: early_df_green
+  changed_when: false
+  failed_when: >-
+    early_df_green.rc != 0
+    or (early_df_green.stdout | trim) == ''
+
+- name: Ранняя проверка — df вернул корректные данные
+  assert:
+    that: >-
+      early_df_green.stdout.split() | length >= 2
+      and early_df_green.stdout.split()[0] | int > 0
+    fail_msg: >-
+      df вернул некорректный вывод на {{ inventory_hostname }}:
+      stdout='{{ early_df_green.stdout | trim }}',
+      stderr='{{ early_df_green.stderr | default('') | trim }}'.
+
+- name: Ранняя проверка — расчёт доступного и требуемого места
+  set_fact:
+    pg_green_avail_bytes: >-
+      {{ (early_df_green.stdout.split()[0] | int)
+         + ((early_green_size.stdout.split()[0] | int)
+            if early_green_size.rc == 0 else 0) }}
+    pg_green_mountpoint: "{{ early_df_green.stdout.split()[1] | default('?') }}"
+    pg_green_required_bytes: >-
+      {{ (pg_blue_size_bytes | int * (pg_space_margin_factor | float))
+         + (pg_min_free_space_mb | int * 1024 * 1024) }}
+
+- name: Ранняя проверка — свободного места под green достаточно (обоих узлов)
+  assert:
+    that: pg_green_avail_bytes | int >= pg_green_required_bytes | int
+    fail_msg: >-
+      Недостаточно дискового пространства на {{ inventory_hostname }}
+      ДО старта сценария (ранняя wipe-aware проверка): свободно
+      {{ (pg_green_avail_bytes | int / 1024 / 1024) | round(1) }} MB
+      (df + место, которое вернёт стирание старого green),
+      требуется ≥ {{ (pg_green_required_bytes | int / 1024 / 1024) | round(1) }} MB
+      (blue = {{ pg_blue_size_mb }} MB × {{ pg_space_margin_factor }}
+      + {{ pg_min_free_space_mb }} MB резерва), mount={{ pg_green_mountpoint }}.
+      Варианты: освободить место, перенести pg_green_data на другую
+      файловую систему (group_vars/all.yml: pg_green_data), расширить диск.
+      Повышать pg_space_margin_factor «под прогон» нельзя.
+
+- name: Ранняя проверка — сводка по дисковому пространству (контроль глазами DBA)
+  debug:
+    msg: >-
+      [{{ inventory_hostname }}] green_data={{ pg_green_data }}
+      → mount={{ pg_green_mountpoint }},
+      avail(wipe-aware)={{ (pg_green_avail_bytes | int / 1024 / 1024) | round(1) }} MB,
+      need={{ (pg_green_required_bytes | int / 1024 / 1024) | round(1) }} MB,
+      blue_size={{ pg_blue_size_mb }} MB, ok=true
+
+# ----------------------------------------------------------------------------
+# Резерв WAL blue: логические слоты удерживают WAL до догоняния green
+# начальной синхронизацией — при активной записи WAL растёт. Проверяем
+# на blue-primary: свободно на ФС WAL ≥ pg_blue_wal_reserve_mb.
+# ----------------------------------------------------------------------------
+- name: Ранняя проверка — резерв WAL blue на blue-primary
+  when: pg_is_blue_master | bool
   block:
-
-    - name: Размер данных blue (байты, весь каталог)
-      delegate_to: "{{ pg_blue_master }}"
-      become_user: "{{ pg_os_user }}"
-      command: du -sb {{ pg_blue_data }}
-      register: blue_size_du
+    - name: Свободно на файловой системе WAL blue
+      command: df -B1 --output=avail {{ early_blue_wal_dir.stdout | trim }}
+      register: early_df_wal
       changed_when: false
 
-    - name: Расчёт требуемого места для green (end-state миграции)
-      set_fact:
-        pg_blue_size_bytes: "{{ blue_size_du.stdout.split()[0] | int }}"
-        pg_green_required_bytes: >-
-          {{ ((blue_size_du.stdout.split()[0] | int)
-              * (pg_space_headroom_factor | float)
-              + (pg_min_free_space_mb | int * 1024 * 1024)) | int }}
-
-    - name: Свободно на файловой системе green (байты, df)
-      become_user: "{{ pg_os_user }}"
-      command: df -B1 --output=avail {{ pg_green_data | dirname }}
-      register: green_fs_df
-      changed_when: false
-
-    - name: Размер существующего каталога green (будет удалён при wipe)
-      become_user: "{{ pg_os_user }}"
-      command: du -sb {{ pg_green_data }}
-      register: green_size_du
-      failed_when: false
-      changed_when: false
-
-    - name: Расчёт эффективного свободного места (df + возвращаемое wipe)
-      set_fact:
-        pg_green_avail_bytes: >-
-          {{ (green_fs_df.stdout_lines | last | trim | int)
-             + ((green_size_du.stdout.split()[0] | int)
-                if green_size_du.rc == 0 else 0) }}
-
-    - name: Свободного места под green-кластер достаточно (ранняя проверка)
+    - name: Резерв WAL blue достаточен
       assert:
-        that: pg_green_avail_bytes | int >= pg_green_required_bytes | int
+        that: >-
+          (early_df_wal.stdout_lines | last | trim | int)
+          >= (pg_blue_wal_reserve_mb | int * 1024 * 1024)
         fail_msg: >-
-          Недостаточно дискового пространства на {{ inventory_hostname }} ДО
-          старта сценария: свободно {{ (pg_green_avail_bytes | int / 1048576)
-          | round(1) }} MB (с учётом места, которое освободит стирание
-          старого green), требуется ≥
-          {{ (pg_green_required_bytes | int / 1048576) | round(1) }} MB
-          (blue = {{ (pg_blue_size_bytes | int / 1048576) | round(1) }} MB ×
-          {{ pg_space_headroom_factor }} + {{ pg_min_free_space_mb }} MB
-          резерва). Варианты: освободить место (например, перенести старый
-          бэкап с узла), перенести pg_green_data на другую файловую систему
-          или расширить диск. Повышать pg_space_headroom_factor и
-          pg_min_free_space_mb «под прогон» нельзя.
-
-    - name: Свободно на файловой системе blue (байты, df)
-      delegate_to: "{{ pg_blue_master }}"
-      become_user: "{{ pg_os_user }}"
-      command: df -B1 --output=avail {{ pg_blue_data }}
-      register: blue_fs_df
-      changed_when: false
-
-    - name: Резерв места на файловой системе blue под WAL, удерживаемый слотами
-      assert:
-        that: (blue_fs_df.stdout_lines | last | trim | int)
-              >= (pg_blue_wal_reserve_mb | int * 1024 * 1024)
-        fail_msg: >-
-          На файловой системе blue ({{ pg_blue_data }}) меньше резерва
-          {{ pg_blue_wal_reserve_mb }} MB: логические слоты (upgrade_sub_*)
-          удерживают WAL до догоняния green начальной синхронизацией — при
-          активной записи WAL растёт. Освободите место или уменьшите
-          нагрузку на стенде.
+          На файловой системе WAL blue ({{ early_blue_wal_dir.stdout | trim }})
+          меньше резерва pg_blue_wal_reserve_mb={{ pg_blue_wal_reserve_mb }} MB:
+          логические слоты удерживают WAL до догоняния green начальной
+          синхронизацией — при активной записи WAL растёт. Освободите место
+          или уменьшите нагрузку на стенде.
