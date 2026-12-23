@@ -1,38 +1,32 @@
 ---
 # ============================================================================
-# Фаза logical_replication — подписка green на blue
+# Фаза logical_replication — подписки green на blue (мУЛЬТИБАЗОВАЯ версия)
 #
-# Исправленная версия (замена tasks/logical_replication.yml). Учитывает
-# запуск на ЧИСТОМ повторно созданном тестовом кластере.
+# По каждой базе pg_blue_databases (обнаружена в discover_databases.yml):
+#   публикация upgrade_pub_<db> (создана в green_prepare, проверяется здесь)
+#   подписка   upgrade_sub_<db> (создаётся здесь, copy_data = true).
 #
 #   Ветка B (АКТИВНА при Survey: pg_use_pg_createsubscriber=false):
-#     подписка создаётся здесь на green с copy_data (initdb-кластер пуст,
-#     начальная синхронизация наполняет таблицы из blue).
-#
+#     подписки создаются здесь на green с copy_data.
 #   Ветка A (запасной путь): подписки уже созданы pg_createsubscriber
-#     с автогенерируемыми именами (pg_createsubscriber_<db>_<oid>) —
-#     проверка по имени upgrade_sub для них некорректна, поэтому
-#     проверка ветвится (исправление Job 1814).
+#     с автогенерируемыми именами — проверка по суммарному числу
+#     (Job 1814).
 #
-# Изменения:
-#   - явный контроль pg_replication_password перед CREATE SUBSCRIPTION;
-#   - проверка подписки разделена по веткам (имя vs число);
-#   - добавлен отчёт о состоянии начальной синхронизации (pg_subscription_rel);
-#   - фиксация итога — как в оригинале.
-#   - Job 2287: барьеры против пустого стенда и незарегистрированной
-#     начальной синхронизации:
-#       * публикация не пуста (pg_publication_tables >= 1) ДО CREATE
-#         SUBSCRIPTION — ранний детектор blue, пересозданного без populate;
-#       * pg_subscription_rel зарегистрировала все таблицы публикации —
-#         контроль того, что начальная синхронизация реально запущена
-#         (активная подписка с пустым каталогом = данные не будут перенесены).
+# Job 2341: все loop — на уровне задачи, а не аргумента модуля assert
+# (иначе "'item' is undefined").
+# Job 2328/2341: барьер «публикация не пуста» — по КАЖДОЙ базе; сообщение
+# о populate_blue_test.sh удалено: в предпродуктивном прогоне наполнение
+# выполняется штатной нагрузкой.
+#
+# Слоты: по одному на базу — pg_blue_databases | length; квота контролируется
+# в preflight.yml (max_replication_slots >= базы + физический standby).
 # ============================================================================
 - name: Фаза logical_replication выполняется на green-primary
   when: pg_is_green_master | bool
   block:
 
     # ------------------------------------------------------------------------
-    # 1. Контроль пароля подписки (ветка B: пароль уходит в строку подключения)
+    # 1. Контроль пароля подписки
     # ------------------------------------------------------------------------
     - name: Пароль репликации задан
       assert:
@@ -43,43 +37,34 @@
           подключиться к blue (ошибка аутентификации replicator).
 
     # ------------------------------------------------------------------------
-    # 1a. Job 2287: контроль наполнения blue — публикация не пуста.
+    # 1a. Барьер: публикация каждой базы непуста.
     #     green-primary co-located с blue-primary, blue доступен локально.
     # ------------------------------------------------------------------------
-    - name: Число таблиц в публикации на blue
+    - name: Число таблиц публикаций по базам
+      loop: "{{ pg_blue_databases }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d {{ item }} -c
         "SELECT count(*) FROM pg_publication_tables
-         WHERE pubname = '{{ pg_publication_name }}'"
-      register: pub_table_count
+         WHERE pubname = '{{ pg_pub_prefix }}_{{ item }}'"
+      register: pub_counts
       changed_when: false
 
-    - name: Публикация содержит хотя бы одну таблицу (blue наполнен)
+    - name: Публикация каждой базы содержит хотя бы одну таблицу
+      loop: "{{ pub_counts.results }}"
       assert:
-        that: pub_table_count.stdout | trim | int >= 1
+        that: item.stdout | trim | int >= 1
         fail_msg: >-
-          Публикация {{ pg_publication_name }} (FOR ALL TABLES) не содержит
-          ни одной таблицы: на blue нет пользовательских таблиц. Скорее
-          всего, кластер пересоздан сценарием 1 без наполнения данными —
-          выполните populate_blue_test.sh и повторите прогон. Прервано ДО
-          создания подписки и начальной синхронизации.
+          Публикация {{ pg_pub_prefix }}_{{ item.item }} (FOR ALL TABLES) в
+          базе {{ item.item }} не содержит ни одной таблицы: таблицы
+          отсутствуют либо не видны публикации (объекты созданы после
+          публикации). Проверьте состав базы и повторите прогон.
+          Прервано ДО создания подписок и начальной синхронизации.
 
     # ------------------------------------------------------------------------
-    # 2. Создание подписки (только ветка B)
+    # 2. .pgpass: одна запись с маской базы (*) покрывает все базы
     # ------------------------------------------------------------------------
-    # ------------------------------------------------------------------------
-    # Подписка green → blue: пароль через .pgpass, не через conninfo.
-    # Job 1933: при ошибке CREATE SUBSCRIPTION PostgreSQL печатает statement
-    # в лог кластера (log_min_error_statement), и пароль из conninfo попадал
-    # в файл на диске. Перенос пароля в .pgpass убирает его и из conninfo,
-    # и из логов; no_log для самой команды подписки больше не нужен.
-    # Формат .pgpass: hostname:port:database:username:password.
-    # Apply-воркеры и воркеры начальной синхронизации green читают .pgpass
-    # пользователя pg_os_user — тот же механизм, что и в ветке A
-    # (PGPASSFILE там задаётся явно).
-    # ------------------------------------------------------------------------
-    - name: Запись .pgpass на green для подключения подписки к blue
+    - name: Запись .pgpass на green для подключения подписок к blue
       become_user: "{{ pg_os_user }}"
       lineinfile:
         path: "{{ pg_os_user_home }}/.pgpass"
@@ -89,15 +74,19 @@
         mode: "0600"
         owner: "{{ pg_os_user }}"
         group: "{{ pg_os_user }}"
-      no_log: true   # no_log только здесь: в line строка с паролем
+      no_log: true
 
-    - name: Создание подписки на green (классический путь, ветка B)
+    # ------------------------------------------------------------------------
+    # 3. Создание подписок по базам (ветка B)
+    # ------------------------------------------------------------------------
+    - name: Создание подписок на green по базам (ветка B)
+      loop: "{{ pg_blue_databases }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -c
-        "CREATE SUBSCRIPTION {{ pg_subscription_name }}
-         CONNECTION 'host=127.0.0.1 port={{ pg_blue_port }} user={{ pg_replication_user }} dbname=postgres'
-         PUBLICATION {{ pg_publication_name }}
+        {{ pg_new_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -d {{ item }} -c
+        "CREATE SUBSCRIPTION {{ pg_sub_prefix }}_{{ item }}
+         CONNECTION 'host=127.0.0.1 port={{ pg_blue_port }} user={{ pg_replication_user }} dbname={{ item }}'
+         PUBLICATION {{ pg_pub_prefix }}_{{ item }}
          WITH (copy_data = true, create_slot = true, enabled = true)"
       register: sub_create
       failed_when: >-
@@ -106,110 +95,123 @@
       changed_when: sub_create.rc == 0
 
     # ------------------------------------------------------------------------
-    # 3a. Проверка именованной подписки (ветка B)
+    # 4a. Проверка именованных подписок (ветка B)
     # ------------------------------------------------------------------------
-    - name: Проверка именованной подписки на green (ветка B)
+    - name: Проверка активных подписок по базам (ветка B)
+      loop: "{{ pg_blue_databases }}"
       when: not pg_use_pg_createsubscriber | bool
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -F '|' -c
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -F '|' -c
         "SELECT subname, subenabled FROM pg_subscription
-         WHERE subname = '{{ pg_subscription_name }}'"
+         WHERE subname = '{{ pg_sub_prefix }}_{{ item }}'"
       register: sub_status_named
       changed_when: false
 
-    - name: Подписка upgrade_sub активна на green (ветка B)
+    - name: Подписки активны во всех базах (ветка B)
       when: not pg_use_pg_createsubscriber | bool
+      loop: "{{ sub_status_named.results }}"
       assert:
         that:
-          - sub_status_named.stdout is search(pg_subscription_name)
-          - sub_status_named.stdout is search('t')
+          - item.stdout is search(pg_sub_prefix ~ '_' ~ item.item)
+          - item.stdout is search('t')
         fail_msg: >-
-          Подписка {{ pg_subscription_name }} не активна. Вывод:
-          {{ sub_status_named.stdout | trim }}.
-          Способ=CREATE SUBSCRIPTION. Проверьте pg_hba blue
-          (127.0.0.1/32 replicator) и пароль replicator.
+          Подписка {{ pg_sub_prefix }}_{{ item.item }} не активна в базе
+          {{ item.item }}. Вывод: '{{ item.stdout | trim }}'. Проверьте
+          pg_hba blue (127.0.0.1/32 replicator) и пароль replicator.
 
     # ------------------------------------------------------------------------
-    # 3b. Проверка числа подписок (ветка A: имена автогенерируются)
+    # 4b. Число подписок по всем базам (ветка A: имена автогенерируются)
     # ------------------------------------------------------------------------
     - name: Число активных подписок на green (ветка A)
       when: pg_use_pg_createsubscriber | bool
       become_user: "{{ pg_os_user }}"
-      command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
-        "SELECT count(*) FROM pg_subscription WHERE subenabled = true"
+      shell: |
+        total=0
+        for db in {{ pg_blue_databases | join(' ') }}; do
+          n=$({{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d "$db" -c \
+            "SELECT count(*) FROM pg_subscription WHERE subenabled = true")
+          total=$((total + n))
+        done
+        echo "$total"
+      args:
+        executable: /bin/bash
       register: sub_count
       changed_when: false
 
     - name: Подписок не меньше, чем баз blue (ветка A)
       when: pg_use_pg_createsubscriber | bool
       assert:
-        that: sub_count.stdout | int >= (pg_blue_databases | default(['postgres'])) | length
+        that: sub_count.stdout | trim | int >= pg_blue_databases | length
         fail_msg: >-
-          Активных подписок: {{ sub_count.stdout | trim }},
-          баз blue: {{ pg_blue_databases | default(['postgres']) | length }}.
+          Активных подписок (суммарно по базам): {{ sub_count.stdout | trim }},
+          баз миграции: {{ pg_blue_databases | length }}.
           pg_createsubscriber создал не все подписки — проверьте его лог:
           {{ pg_green_log }}/pg_createsubscriber.log.
 
     # ------------------------------------------------------------------------
-    # 3c. Job 2287: контроль регистрации таблиц начальной синхронизации
-    #     (ветка B). Активная подписка с пустым pg_subscription_rel означает,
-    #     что копировать нечего: инкрементальный apply перенесёт только
-    #     будущие изменения, существующие строки на green не попадут.
-    #     Барьер останавливает прогон до фаз freeze/cutover.
+    # 5. Регистрация начальной синхронизации по базам (ветка B).
+    #    Активная подписка с пустым pg_subscription_rel = копировать нечего;
+    #    сверка с числом таблиц публикации ТОЙ ЖЕ базы (Job 2287/2341).
     # ------------------------------------------------------------------------
-    - name: Число отношений подписки (pg_subscription_rel, ветка B)
+    - name: Число отношений подписок по базам (ветка B)
+      loop: "{{ pg_blue_databases }}"
       when: not pg_use_pg_createsubscriber | bool
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
-        "SELECT count(*) FROM pg_subscription_rel"
-      register: sub_rel_count
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -c
+        "SELECT count(*) FROM pg_subscription_rel
+         WHERE srsubid IN (SELECT oid FROM pg_subscription
+                           WHERE subname = '{{ pg_sub_prefix }}_{{ item }}')"
+      register: subrel_counts
       changed_when: false
 
-    - name: Начальная синхронизация зарегистрирована для всех таблиц публикации (ветка B)
+    - name: Начальная синхронизация зарегистрирована для всех таблиц публикации
       when: not pg_use_pg_createsubscriber | bool
+      loop: "{{ pub_counts.results | zip(subrel_counts.results) | list }}"
       assert:
-        that: sub_rel_count.stdout | trim | int >= pub_table_count.stdout | trim | int
+        that: item.1.stdout | trim | int >= item.0.stdout | trim | int
         fail_msg: >-
-          pg_subscription_rel содержит {{ sub_rel_count.stdout | trim }}
-          отношений, таблиц в публикации: {{ pub_table_count.stdout | trim }}.
-          Начальная синхронизация не зарегистрирована — существующие строки
-          не будут перенесены на green. Проверьте copy_data в CREATE
-          SUBSCRIPTION и pg_publication_tables на blue.
+          База {{ item.0.item }}: pg_subscription_rel содержит
+          {{ item.1.stdout | trim }} отношений, таблиц публикации:
+          {{ item.0.stdout | trim }}. Начальная синхронизация не
+          зарегистрирована — существующие строки не будут перенесены.
 
     # ------------------------------------------------------------------------
-    # 4. Состояние начальной синхронизации таблиц (ветка B, информативно)
+    # 6. Состояние начальной синхронизации (ветка B, информативно)
     #    i=init, d=копирование, f=финализация, s=sync, r=replicating.
     # ------------------------------------------------------------------------
-    - name: Состояние отношений подписки (ветка B)
+    - name: Состояние отношений подписок по базам (ветка B)
+      loop: "{{ pg_blue_databases }}"
       when: not pg_use_pg_createsubscriber | bool
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -F '|' -c
-        "SELECT srrelid::regclass, srsubstate FROM pg_subscription_rel ORDER BY 1"
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -F '|' -c
+        "SELECT srrelid::regclass, srsubstate FROM pg_subscription_rel
+         WHERE srsubid IN (SELECT oid FROM pg_subscription
+                           WHERE subname = '{{ pg_sub_prefix }}_{{ item }}')
+         ORDER BY 1"
       register: sub_rel_state
       changed_when: false
       failed_when: false
 
-    - name: Отчёт о начальной синхронизации (ветка B)
+    - name: Отчёт о начальной синхронизации по базам (ветка B)
       when: not pg_use_pg_createsubscriber | bool
+      loop: "{{ sub_rel_state.results }}"
       debug:
         msg: >-
-          Начальная синхронизация таблиц (srsubstate):
-          {{ sub_rel_state.stdout_lines | default(['(пусто)']) | join('; ') }}.
-          Завершение контролирует фаза cutover (двухчастный барьер).
+          База {{ item.item }} — синхронизация (srsubstate):
+          {{ item.stdout_lines | default(['(пусто)']) | join('; ') }}.
+          Завершение контролирует фаза cutover (двухчастный барьер по базам).
 
     # ------------------------------------------------------------------------
-    # 5. Фиксация итога
+    # 7. Фиксация итога
     # ------------------------------------------------------------------------
     - name: Фиксация итога логической репликации
       set_fact:
         pg_logical_replication_result: >-
-          publication={{ pg_publication_name }},
+          publications={{ pg_pub_prefix }}_<db> по {{ pg_blue_databases | length }} базам
+          ({{ pg_blue_databases | join(', ') }}),
           method={{ 'pg_createsubscriber' if pg_use_pg_createsubscriber | bool else 'CREATE SUBSCRIPTION' }},
-          subscription_active=true,
-          pub_tables={{ pub_table_count.stdout | trim }},
-          sub_relations={{ sub_rel_count.stdout | default('n/a') | trim }},
+          subscriptions_active=true,
           finished_at={{ ansible_date_time.iso8601 }}
