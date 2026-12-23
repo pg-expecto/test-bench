@@ -419,17 +419,22 @@
 
         # ------------------------------------------------------------------
         # B-1. Перенос globals (роли и права) blue → green.
-        #     Выполняется ДО создания баз: владельцы баз и объект схемы
-        #     должны существовать до CREATE DATABASE и pg_dump-загрузки.
-        #     Роль replicator переносится globals-ом с паролем blue;
-        #     последующая явная задача создаёт её только при отсутствии
-        #     (fallback, failed_when already exists).
+        #     Подключение к blue — через unix-сокет (БЕЗ -h 127.0.0.1):
+        #     peer-аутентификация пользователя postgres, пароль не нужен.
+        #     Job 2351: с -h 127.0.0.1 pg_dumpall попадал под правило
+        #     pg_hba №129 (host all all 127.0.0.1/32 scram-sha-256,
+        #     first-match-wins выше специализированных правил replicator)
+        #     и зависал на интерактивном запросе пароля (tty ansible-сессии
+        #     существует — prompt ждал ввода вечно; подтверждено: пустая
+        #     pg_stat_activity по 127.0.0.1 + живой процесс производителя).
+        #     timeout 300: зависание должно давать отказ, а не ожидание.
         # ------------------------------------------------------------------
         - name: Перенос globals (роли и права) blue → green
           become_user: "{{ pg_os_user }}"
+          timeout: 300
           shell: |
             set -o pipefail
-            {{ pg_old_bindir }}/pg_dumpall -h 127.0.0.1 -p {{ pg_blue_port }} \
+            {{ pg_old_bindir }}/pg_dumpall -p {{ pg_blue_port }} \
               --globals-only \
             | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -U postgres
           args:
@@ -503,12 +508,14 @@
         # ------------------------------------------------------------------
         # B-4. Загрузка схемы blue на green — ПО КАЖДОЙ БАЗЕ (Job 2351).
         #     pg_dump без -d читал базу по умолчанию; теперь и dump, и
-        #     загрузка адресуют одноимённые базы. Контроль ошибок: pipefail,
+        #     загрузка адресуют одноимённые базы. Подключение к blue —
+        #     через unix-сокет (урок Job 2351). Контроль ошибок: pipefail,
         #     ON_ERROR_STOP=1 на стороне psql (Job 1918).
         # ------------------------------------------------------------------
         - name: Загрузка схемы blue на green (по базам)
           loop: "{{ pg_blue_databases }}"
           become_user: "{{ pg_os_user }}"
+          timeout: 600
           shell: |
             set -o pipefail
             {{ pg_old_bindir }}/pg_dump --schema-only --no-owner --no-privileges \
@@ -557,7 +564,7 @@
             fail_msg: >-
               База {{ item }}: на green отсутствуют расширения, имеющиеся
               на blue: {{ pg_extensions_list[item] | default([]) }} —
-              с списком green:
+              в списке green:
               {{ green_extensions_by_db.results
                  | selectattr('item', 'equalto', item)
                  | map(attribute='stdout_lines') | first | default([]) }}.
