@@ -23,6 +23,13 @@
 # Job 2021 (ALTER SYSTEM отдельным вызовом), Job 2036 (JOIN по имени),
 # Job 2031 (псевдоним), барьер walsender (backend_type), выравнивание
 # последовательностей. Job 2341: loop на уровне задачи.
+# Job 2362: DROP SUBSCRIPTION в цикле — классификация результата вынесена
+# в отдельную задачу поверх register.results. В цикловой задаче item —
+# ЭЛЕМЕНТ ЦИКЛА (имя базы), а не результат итерации: item.rc/item.stderr
+# недоступны в changed_when/failed_when самой цикловой задачи (прогона
+# 12:16 — подписки удалились, упала только оценка условия). Правило:
+# state-changing задачи в цикле — failed_when: false на исполнении +
+# отдельный assert по results (идемпотентный повтор для «does not exist»).
 # ============================================================================
 
 # ------------------------------------------------------------------------
@@ -223,9 +230,12 @@
       rc={{ seq_sync.rc }}. stderr: {{ seq_sync.stderr | default('') | trim }}.
 
 # ------------------------------------------------------------------------
-# 2. Удаление подписок по базам (DROP — слоты освобождаются штатно)
+# 2. Удаление подписок по базам (DROP — слоты освобождаются штатно).
+#    Job 2362: item.rc/item.stderr в условиях цикловой задачи недоступны
+#    (item — элемент цикла). Исполнение — failed_when: false/changed_when:
+#    false, классификация результата — отдельная задача по register.results.
 # ------------------------------------------------------------------------
-- name: Удаление подписок на green по базам
+- name: Удаление подписок на green по базам (исполнение)
   when: pg_is_green_master | bool
   loop: "{{ pg_blue_databases }}"
   become_user: "{{ pg_os_user }}"
@@ -233,10 +243,22 @@
     {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -c
     "DROP SUBSCRIPTION {{ pg_sub_prefix }}_{{ item }}"
   register: sub_drops
-  failed_when: >-
-    item.rc != 0
-    and 'does not exist' not in (item.stderr | default(''))
-  changed_when: item.rc == 0
+  failed_when: false
+  changed_when: false
+
+- name: Удаление подписок — контроль результата по базам
+  when: pg_is_green_master | bool
+  loop: "{{ sub_drops.results }}"
+  assert:
+    that: >-
+      item.rc == 0
+      or 'does not exist' in (item.stderr | default(''))
+    fail_msg: >-
+      DROP SUBSCRIPTION в базе {{ item.item }} завершился ошибкой:
+      rc={{ item.rc }}, stderr={{ item.stderr | default('') | trim }}.
+    success_msg: >-
+      Подписка {{ pg_sub_prefix }}_{{ item.item }} удалена
+      (или отсутствовала — идемпотентный повтор после частичного cutover).
 
 # ------------------------------------------------------------------------
 # 3. Снятие read-only с blue (один ALTER SYSTEM на кластер) и DROP
