@@ -22,3 +22,14 @@ pg_db_exclude_list:
   - template1
   - template0
 
+# Имена публикаций/подписок формируются по-базово: upgrade_pub_<db>,
+# upgrade_sub_<db> (мультибазовая версия, Job 2328/2341).
+pg_pub_prefix: upgrade_pub
+pg_sub_prefix: upgrade_sub
+
+# Remediation третьего эшелона (tasks/remediation_replica_identity.yml):
+# автоматическое применение REPLICA IDENTITY FULL по таблицам без PK.
+# По умолчанию выключено — изменения каталога на предпродуктивном стенде
+# выполняются осознанно, через Survey/Extra vars AWX.
+pg_ri_remediation_auto: false
+
