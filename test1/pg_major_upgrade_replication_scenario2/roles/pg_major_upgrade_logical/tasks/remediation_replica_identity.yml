@@ -1,0 +1,59 @@
+---
+# ============================================================================
+# remediation_replica_identity.yml — ТРЕТИЙ УРОВЕНЬ ЭШЕЛОНИРОВАНИЯ:
+# отчёт и барьер в preflight_obstacles.yml дополняются автоматическим
+# исправлением. Вызывается из preflight_obstacles.yml только при
+# pg_ri_remediation_auto = true; цикл «база → генерация → применение»
+# выполняется по регистру no_pk_tables (результаты детекции障碍лений).
+#
+# Границы автоматизации (осознанные):
+#   - только REPLICA IDENTITY FULL: не меняет схему, не создаёт индексов
+#     и ограничений, идемпотентно. Таблицы с естественным уникальным ключом
+#     дешевле и надёжнее перевести на ADD PRIMARY KEY — но это решение
+#     архитектора данных, не роль;
+#   - ADD PRIMARY KEY автоматически НЕ выполняется;
+#   - изменение relreplident — изменение каталога pg_class: на blue-standby
+#     попадает через физическую репликацию автоматически;
+#   - WAL: UPDATE/DELETE по таблицам с FULL публикует полный образ строки —
+#     для write-heavy таблиц рассмотреть ADD PRIMARY KEY после миграции;
+#   - large objects сюда не входят: логическая репликация их не переносит,
+#     барьер в preflight_obstacles останавливает прогон без remediation.
+#
+# Применение идёт транзакциями по одному ALTER (psql без единого файла на
+# базу — пайп генерация → psql -d <db>; отдельные файлы не требуются,
+# подтверждение прошлой ручной серии).
+#
+# После применения барьер перепроверяется по свежим данным каталога
+# (детекция в preflight_obstacles.yml выполняется повторно) — remediation
+# не влияет на исход assert: он либо устраняет препятствие, либо барьер
+# останавливает прогон по факту.
+# ============================================================================
+- name: Применение REPLICA IDENTITY FULL по таблицам без PK (по базам)
+  loop: "{{ no_pk_tables.results }}"
+  when: item.stdout | trim | length > 0
+  delegate_to: "{{ pg_blue_master }}"
+  become_user: "{{ pg_os_user }}"
+  shell: |
+    set -o pipefail
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d {{ item.item }} -c \
+      "SELECT 'ALTER TABLE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) ||
+              ' REPLICA IDENTITY FULL;'
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+          AND c.relkind IN ('r', 'p')
+          AND ((i.indexrelid IS NULL AND c.relreplident = 'd')
+               OR c.relreplident = 'n')" \
+    | {{ pg_old_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_blue_port }} -d {{ item.item }}
+  args:
+    executable: /bin/bash
+  register: ri_remediation
+  changed_when: ri_remediation.rc == 0
+
+- name: Отчёт о применённом remediation (по базам)
+  loop: "{{ ri_remediation.results }}"
+  debug:
+    msg: >-
+      База {{ item.item }}: REMEDIATION применена (rc={{ item.rc }}).
+      Выполненные операторы: {{ item.stdout_lines | default([]) | join(' ') | default('(пусто)') }}
