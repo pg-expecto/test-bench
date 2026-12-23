@@ -2,115 +2,141 @@
 # ============================================================================
 # Фаза lag_monitor — ожидание приемлемого лага логической репликации
 #
-# Изменения (после Job 2026):
-#   - Job 2026: в отчёте о состояниях таблиц добавлен явный каст
-#     r.srsubstate::text — тип колонки "char" (однобайтовый), оператор
-#     text || "char" неоднозначен без каста, задача отчёта падала с
-#     "operator is not unique". Проверка синхронизации при этом прошла:
-#     сравнение srsubstate NOT IN ('r') корректно и без каста;
-#   - лаг считается НА BLUE (исправление после Job 2011): latest_end_lsn
-#     читается на green, разность pg_current_wal_lsn() - latest_end_lsn
-#     вычисляется на blue и сравнивается с порогом pg_max_lag_bytes;
-#   - отсутствие строки подписки в pg_stat_subscription — отказ проверки,
-#     а не «лаг = 0»;
-#   - ожидание завершённости начальной синхронизации ВСЕХ таблиц
-#     (srsubstate='r') до перевода blue в read-only.
+# МУЛЬТИБАЗОВАЯ версия (Job 2361/2362):
+#   - легаси-версия искала одно-базовую подписку {{ pg_subscription_name }}
+#     без адресации базы и падала на assert «worker запущен» (подписки
+#     называются {{ pg_sub_prefix }}_<db> и живут в своих базах);
+#   - все проверки переведены на цикл по pg_blue_databases;
+#   - pg_stat_subscription и pg_subscription_rel — ПО-БАЗОВЫЕ представления:
+#     каждый запрос адресует базу через -d {{ item }} (урок диагностики
+#     Job 2362: pg_subscription и слоты — кластерные, эти — нет; цикл по
+#     базам для кластерных каталогов только дублирует вывод);
+#   - ожидание начальной синхронизации: суммарный счётчик незавершённых
+#     таблиц ПО ВСЕМ базам (shell-агрегация — до нуля по всем подпискам);
+#   - лаг считается НА BLUE (исправление Job 2011 сохранено): для каждой
+#     базы latest_end_lsn читается на green, разность с pg_current_wal_lsn()
+#     вычисляется на blue и сравнивается с pg_max_lag_bytes;
+#   - отсутствие строки подписки/воркера в pg_stat_subscription — отказ,
+#     а не «лаг = 0».
 # ============================================================================
 - name: Фаза lag_monitor выполняется на green-primary
   when: pg_is_green_master | bool
   block:
 
     # ------------------------------------------------------------------------
-    # 1. Подписка активна: apply-воркер жив (fail-fast до ожиданий)
+    # 1. Подписки активны: apply-воркер жив в каждой базе (fail-fast)
     # ------------------------------------------------------------------------
-    - name: Проверка состояния подписки (worker активен)
+    - name: Проверка состояния подписок по базам (worker активен)
+      loop: "{{ pg_blue_databases }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -c
         "SELECT count(*) FROM pg_stat_subscription
-         WHERE subname = '{{ pg_subscription_name }}' AND pid IS NOT NULL"
-      register: sub_active
+         WHERE subname = '{{ pg_sub_prefix }}_{{ item }}'
+           AND pid IS NOT NULL AND relid IS NULL"
+      register: sub_active_by_db
       changed_when: false
 
-    - name: Подписка активна (worker запущен)
+    - name: Подписки активны (worker запущен) — по базам
+      loop: "{{ sub_active_by_db.results }}"
       assert:
-        that: sub_active.stdout | trim | int >= 1
+        that: item.stdout | trim | int >= 1
         fail_msg: >-
-          Подписка {{ pg_subscription_name }} не имеет активного worker.
-          Проверьте pg_stat_subscription и логи green.
+          Подписка {{ pg_sub_prefix }}_{{ item.item }} в базе
+          {{ item.item }} не имеет активного worker. Проверьте
+          pg_stat_subscription (в базе {{ item.item }}) и логи green.
 
     # ------------------------------------------------------------------------
-    # 2. Ожидание завершения начальной синхронизации всех таблиц.
+    # 2. Ожидание завершения начальной синхронизации ВСЕХ таблиц ВСЕХ баз.
     #     Лаг-проверка не гарантирует копию данных — она проходит при
     #     нулевом лаге и незавершённой синхронизации. Blue переводится
-    #     в read-only только после того, как все таблицы достигли 'r'.
+    #     в read-only только после того, как все таблицы всех подписок
+    #     достигли 'r'. Агрегация по базам — суммой счётчиков.
     # ------------------------------------------------------------------------
-    - name: Ожидание завершения начальной синхронизации всех таблиц
+    - name: Ожидание завершения начальной синхронизации всех таблиц (все базы)
       become_user: "{{ pg_os_user }}"
-      command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
-        "SELECT count(*) FROM pg_subscription_rel
-         WHERE srsubstate NOT IN ('r')"
+      shell: |
+        set -o pipefail
+        TOTAL=0
+        for db in {{ pg_blue_databases | join(' ') }}; do
+          N=$({{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d "$db" -c \
+            "SELECT count(*) FROM pg_subscription_rel r
+             JOIN pg_subscription s ON s.oid = r.srsubid
+             WHERE s.subname = '{{ pg_sub_prefix }}_' || '$db'
+               AND r.srsubstate <> 'r'")
+          TOTAL=$((TOTAL + N))
+        done
+        echo "$TOTAL"
+      args:
+        executable: /bin/bash
       register: sync_pending
       until: sync_pending.stdout | trim == '0'
       retries: "{{ pg_replication_wait_retries }}"
       delay: "{{ pg_replication_wait_delay }}"
       changed_when: false
 
-    - name: Отчёт о состояниях таблиц подписки
+    - name: Отчёт о состояниях таблиц подписок (по базам)
+      loop: "{{ pg_blue_databases }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -c
         "SELECT r.srrelid::regclass || ' | ' || r.srsubstate::text
          FROM pg_subscription_rel r
          JOIN pg_subscription s ON s.oid = r.srsubid
-         WHERE s.subname = '{{ pg_subscription_name }}'
+         WHERE s.subname = '{{ pg_sub_prefix }}_{{ item }}'
          ORDER BY 1"
-      register: subrel_report
+      register: subrel_report_by_db
       changed_when: false
 
-    - name: Состояния таблиц подписки
+    - name: Состояния таблиц подписок
+      loop: "{{ subrel_report_by_db.results }}"
       debug:
-        msg: "srsubstate: {{ subrel_report.stdout_lines | join(', ') }}"
+        msg: "База {{ item.item }} — srsubstate: {{ item.stdout_lines | join(', ') }}"
 
     # ------------------------------------------------------------------------
-    # 3. Лаг считается НА BLUE: latest_end_lsn читается на green, разность
-    #    pg_current_wal_lsn() - latest_end_lsn вычисляется на том же
-    #    кластере, к которому относятся оба значения.
+    # 3. Лаг считается НА BLUE (Job 2011), ПО КАЖДОЙ БАЗЕ:
+    #    latest_end_lsn подписки читается на green (в её базе), разность
+    #    pg_current_wal_lsn() - latest_end_lsn вычисляется на blue.
     # ------------------------------------------------------------------------
-    - name: Чтение latest_end_lsn подписки на green
+    - name: Чтение latest_end_lsn подписок на green (по базам)
+      loop: "{{ pg_blue_databases }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -c
         "SELECT coalesce(max(latest_end_lsn)::text, '')
          FROM pg_stat_subscription
-         WHERE subname = '{{ pg_subscription_name }}'"
-      register: green_latest_lsn
+         WHERE subname = '{{ pg_sub_prefix }}_{{ item }}'"
+      register: green_latest_lsn_by_db
       changed_when: false
 
-    - name: Подписка передаёт позицию WAL (latest_end_lsn не пуст)
+    - name: Подписки передают позицию WAL (по базам)
+      loop: "{{ green_latest_lsn_by_db.results }}"
       assert:
-        that: green_latest_lsn.stdout | trim | length > 0
+        that: item.stdout | trim | length > 0
         fail_msg: >-
-          В pg_stat_subscription нет строки с latest_end_lsn для подписки
-          {{ pg_subscription_name }} — воркер не отвечает. Лаг не может быть
-          проверен (это НЕ «лаг = 0»). Проверьте логи green.
+          В pg_stat_subscription базы {{ item.item }} нет строки с
+          latest_end_lsn для подписки {{ pg_sub_prefix }}_{{ item.item }} —
+          воркер не отвечает. Лаг не может быть проверен
+          (это НЕ «лаг = 0»). Проверьте логи green.
 
-    - name: Расчёт лага на blue (pg_current_wal_lsn против latest_end_lsn)
+    - name: Расчёт лага на blue по каждой базе (pg_current_wal_lsn против latest_end_lsn)
+      loop: "{{ green_latest_lsn_by_db.results }}"
       delegate_to: "{{ pg_blue_master }}"
       become_user: "{{ pg_os_user }}"
       command: >-
         {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
-        "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '{{ green_latest_lsn.stdout | trim }}')::bigint"
-      register: logical_lag
+        "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '{{ item.stdout | trim }}')::bigint"
+      register: logical_lag_by_db
       changed_when: false
 
-    - name: Лаг логической репликации в допустимых пределах
+    - name: Лаг логической репликации в допустимых пределах (по базам)
+      loop: "{{ logical_lag_by_db.results }}"
       assert:
-        that: logical_lag.stdout | trim | int <= pg_max_lag_bytes | int
+        that: item.stdout | trim | int <= pg_max_lag_bytes | int
         fail_msg: >-
-          Лаг логической репликации {{ logical_lag.stdout | trim }} байт
-          превышает pg_max_lag_bytes={{ pg_max_lag_bytes }}.
+          Лаг логической репликации базы {{ item.item }} —
+          {{ item.stdout | trim }} байт — превышает
+          pg_max_lag_bytes={{ pg_max_lag_bytes }}.
 
     # ------------------------------------------------------------------------
     # 4. Фиксация итога фазы
@@ -118,7 +144,9 @@
     - name: Фиксация итога lag_monitor
       set_fact:
         pg_lag_monitor_result: >-
-          lag_bytes={{ logical_lag.stdout | trim }},
+          databases={{ pg_blue_databases | join(',') }},
+          lag_bytes={{ logical_lag_by_db.results
+                       | map(attribute='stdout') | map('trim') | join(';') }},
           sync_state=all_ready,
-          subscription_active=true,
+          subscriptions_active=true,
           finished_at={{ ansible_date_time.iso8601 }}
