@@ -1,58 +1,28 @@
 ---
 # ============================================================================
-# Фаза cutover — переключение трафика на green
+# Фаза cutover — переключение трафика на green (МУЛЬТИБАЗОВАЯ версия)
 #
 # Co-located: blue-primary (5432) и green-primary (5433) на psql1.
 # Порядок:
-#   0) fail-fast барьеры: подписка активна; начальная синхронизация
-#      завершена (таблицы зарегистрированы в pg_subscription_rel И все
-#      в состоянии r); таблицы публикации реплицируют UPDATE/DELETE
-#      (PK или REPLICA IDENTITY FULL);
+#   0) fail-fast барьеры ПО КАЖДОЙ базе: подписки активны; начальная
+#      синхронизация завершена (pg_subscription_rel >= 1 И все в 'r');
+#      таблицы публикаций реплицируют UPDATE/DELETE (PK или RI FULL).
+#      Remediation в cutover НЕ встраивается: третий эшелон работает
+#      рано (preflight_obstacles), здесь — только проверка-страховка;
 #   0b) ожидание завершения пишущих сессий на blue (барьер записи);
-#   1) убедиться, что лаг в пределах порога (green догнал blue);
-#   1b) выравнивание значений последовательностей blue → green
-#       (pg_dump --schema-only не переносит last_value);
-#   2) удалить подписку на green (DROP, а не DISABLE — DISABLE сохранял бы
-#      репликационный слот на blue, и blue продолжал бы удерживать WAL);
-#   3) снять read-only с blue и удалить публикацию на blue (Job 2041:
-#      DROP PUBLICATION — DDL, в read-only транзакции запрещён; после
-#      DROP SUBSCRIPTION публикация не нужна, а blue готовится к остановке
-#      — восстанавливать read-only не требуется);
-#   4) остановить blue-primary (5432 освобождается);
-#   5) остановить blue-standby на psql2 (потерял источник);
+#   1) лаг по каждой базе в пределах порога (pg_stat_subscription —
+#      по-базовое представление: выборка выполняется в каждой базе green);
+#   1b) выравнивание последовательностей blue → green ПО КАЖДОЙ базе;
+#   2) DROP SUBSCRIPTION по базам (не DISABLE — слот освобождается штатно);
+#   3) снять read-only с blue (один ALTER SYSTEM на кластер) и DROP
+#      PUBLICATION по базам (Job 2041/2021);
+#   4) остановить blue-primary; 5) остановить blue-standby;
 #   6) [опционально, pg_port_swap=true] — перевести green на 5432.
 #
-# Изменения после разбора (для чистого кластера):
-#   - Job 2287: барьер начальной синхронизации сделан двухчастным.
-#     В Job 2287 pg_subscription_rel была пуста (blue пересоздан без
-#     populate, публикация FOR ALL TABLES не содержала таблиц), одночастная
-#     проверка «неготовых нет» прошла впустую (пустой stdout = «неготовых
-#     нет», но и готовых нет), и пустой green дошёл до cutover. Теперь
-#     требуется: зарегистрировано >= 1 отношение подписки И нет состояний
-#     вне 'r'. Добавлен контроль числа таблиц публикации в logical_replication.yml
-#     (более ранний детектор);
-#   - Job 2041: шаг 3 дополнен снятием read-only с blue перед DROP
-#     PUBLICATION. freeze_blue устанавливает default_transaction_read_only
-#     = on, и cutover не мог выполнить DDL на blue. Снятие безопасно:
-#     к этому моменту подписка удалена, blue выводится из эксплуатации;
-#     ALTER SYSTEM и pg_reload_conf — в отдельных вызовах psql (Job 2021:
-#     ALTER SYSTEM нельзя объединять с другими операторами в одном -c);
-#   - Job 2036: барьер PK/replica identity исправлен. У представления
-#     pg_publication_tables нет колонки relid — JOIN по имени таблицы и
-#     схемы, фильтр pubname, запрос исполняется на BLUE (публикация
-#     живёт там; на green pg_publication_tables пуст);
-#   - Job 2031: в барьере синхронизации исправлен псевдоним s.srsubid →
-#     r.srsubid (srsubid — колонка pg_subscription_rel);
-#   - лаг считается НА BLUE; критерий == 0 заменён на порог
-#     pg_max_lag_bytes; отсутствие строки подписки — отказ, а не «лаг = 0»;
-#   - добавлены барьер завершённости начальной синхронизации
-#     (srsubstate <> 'r' — пусто) и барьер replica identity;
-#   - Job 1939/1972/2005/2011: барьер пишущих сессий учёл walsender-ы —
-#     backend_type = 'client backend'. Дубль барьера в freeze_blue
-#     допустим: обе проверки возвращают 0;
-#   - добавлено выравнивание последовательностей (setval не переносится
-#     pg_dump --schema-only; без него первый INSERT после cutover падает
-#     на конфликте PK).
+# Сохранены исправления: Job 2287 (двухчастный барьер), Job 2041 (read-only),
+# Job 2021 (ALTER SYSTEM отдельным вызовом), Job 2036 (JOIN по имени),
+# Job 2031 (псевдоним), барьер walsender (backend_type), выравнивание
+# последовательностей. Job 2341: loop на уровне задачи.
 # ============================================================================
 
 # ------------------------------------------------------------------------
@@ -62,102 +32,97 @@
   when: pg_is_green_master | bool
   block:
 
-    - name: Подписка присутствует и активна на green
+    - name: Подписки присутствуют и активны по базам
+      loop: "{{ pg_blue_databases }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -F '|' -c
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -F '|' -c
         "SELECT subname, subenabled FROM pg_subscription
-         WHERE subname = '{{ pg_subscription_name }}'"
-      register: sub_gate
+         WHERE subname = '{{ pg_sub_prefix }}_{{ item }}'"
+      register: sub_gates
       changed_when: false
 
-    - name: Подписка активна — cutover разрешён
+    - name: Все подписки активны — cutover разрешён
+      loop: "{{ sub_gates.results }}"
       assert:
         that:
-          - sub_gate.stdout | trim | length > 0
-          - (sub_gate.stdout | trim).split('|') | length == 2
-          - (sub_gate.stdout | trim).split('|')[1] == 't'
+          - item.stdout | trim | length > 0
+          - (item.stdout | trim).split('|') | length == 2
+          - (item.stdout | trim).split('|')[1] == 't'
         fail_msg: >-
-          Подписка {{ pg_subscription_name }} не найдена или отключена на
-          green (вывод: '{{ sub_gate.stdout | trim }}'). Cutover невозможен:
-          начальная синхронизация не подтверждена.
+          Подписка {{ pg_sub_prefix }}_{{ item.item }} не найдена или
+          отключена в базе {{ item.item }} (вывод:
+          '{{ item.stdout | trim }}'). Cutover невозможен.
 
-    # --------------------------------------------------------------------
-    # Job 2287: двухчастный барьер начальной синхронизации.
-    # Пустой pg_subscription_rel («нечего копировать») неотличим от
-    # «всё завершено» при одночастной проверке «неготовых нет». Требуется:
-    # зарегистрировано >= 1 отношение И все отношения в состоянии r.
-    # --------------------------------------------------------------------
-    - name: Число отношений подписки перед cutover
+    - name: Число отношений подписок по базам
+      loop: "{{ pg_blue_databases }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -c
         "SELECT count(*) FROM pg_subscription_rel
          WHERE srsubid IN (SELECT oid FROM pg_subscription
-                           WHERE subname = '{{ pg_subscription_name }}')"
-      register: cutover_sub_rel_count
+                           WHERE subname = '{{ pg_sub_prefix }}_{{ item }}')"
+      register: cutover_rel_counts
       changed_when: false
 
-    - name: Число отношений подписки не в состоянии r
+    - name: Число отношений подписок не в состоянии r (по базам)
+      loop: "{{ pg_blue_databases }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -c
         "SELECT count(*) FROM pg_subscription_rel
          WHERE srsubid IN (SELECT oid FROM pg_subscription
-                           WHERE subname = '{{ pg_subscription_name }}')
+                           WHERE subname = '{{ pg_sub_prefix }}_{{ item }}')
            AND srsubstate <> 'r'"
-      register: cutover_sub_rel_not_ready
+      register: cutover_rel_not_ready
       changed_when: false
 
-    - name: Начальная синхронизация завершена и таблицы зарегистрированы
+    - name: Начальная синхронизация завершена во всех базах
+      loop: "{{ cutover_rel_counts.results | zip(cutover_rel_not_ready.results) | list }}"
       assert:
         that:
-          - cutover_sub_rel_count.stdout | trim | int >= 1
-          - cutover_sub_rel_not_ready.stdout | trim | int == 0
+          - item.0.stdout | trim | int >= 1
+          - item.1.stdout | trim | int == 0
         fail_msg: >-
-          Барьер начальной синхронизации: зарегистрировано
-          {{ cutover_sub_rel_count.stdout | trim }} отношений подписки,
-          не завершено {{ cutover_sub_rel_not_ready.stdout | trim }}.
-          Пустой каталог при активной подписке означает отсутствие
-          начальной синхронизации (переноса данных не было) —
-          переключение запрещено: после cutover green остался бы пустым.
-          Дождитесь завершения (см. отчёт фазы logical_replication) и
-          повторите прогон, либо увеличьте pg_replication_wait_retries.
+          База {{ item.0.item }}: зарегистрировано {{ item.0.stdout | trim }}
+          отношений, не завершено {{ item.1.stdout | trim }}. Пустой каталог
+          при активной подписке = переноса данных не было; переключение
+          запрещено (пустой green после cutover). Дождитесь завершения
+          (отчёт фазы logical_replication) и повторите прогон, либо
+          увеличьте pg_replication_wait_retries.
 
-    - name: Таблицы публикации без PK и без REPLICA IDENTITY FULL
+    - name: Таблицы публикаций без PK и без REPLICA IDENTITY FULL (по базам)
+      loop: "{{ pg_blue_databases }}"
       delegate_to: "{{ pg_blue_master }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d {{ item }} -c
         "SELECT t.schemaname || '.' || t.tablename
          FROM pg_publication_tables t
          JOIN pg_class c ON c.relname = t.tablename
          JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.schemaname
          LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
-         WHERE t.pubname = '{{ pg_publication_name }}'
+         WHERE t.pubname = '{{ pg_pub_prefix }}_{{ item }}'
            AND i.indexrelid IS NULL
            AND c.relreplident = 'd'
          ORDER BY 1"
       register: no_pk_tables
       changed_when: false
 
-    - name: Все таблицы публикации реплицируют UPDATE/DELETE
+    - name: Все таблицы публикаций реплицируют UPDATE/DELETE
+      loop: "{{ no_pk_tables.results }}"
       assert:
-        that: no_pk_tables.stdout | trim | length == 0
+        that: item.stdout | trim | length == 0
         fail_msg: >-
-          Таблицы без первичного ключа и без REPLICA IDENTITY FULL —
-          UPDATE/DELETE для них не реплицируются логической подпиской:
-          {{ no_pk_tables.stdout_lines | join(', ') }}.
-          Выполните на blue: ALTER TABLE ... REPLICA IDENTITY FULL
-          (и дождитесь догоняющего WAL), затем повторите прогон.
+          База {{ item.item }}: таблицы без PK и без REPLICA IDENTITY FULL —
+          UPDATE/DELETE не реплицируются:
+          {{ item.stdout_lines | join(', ') }}.
+          Выполните в этой базе ALTER TABLE ... REPLICA IDENTITY FULL
+          (или включите pg_ri_remediation_auto на прогоне preflight),
+          дождитесь догоняющего WAL и повторите прогон.
 
 # ------------------------------------------------------------------------
-# 0b. Ожидание завершения пишущих сессий на blue (барьер записи).
-#     Считаются только КЛИЕНТСКИЕ активные сессии: backend_type =
-#     'client backend' исключает физический и логический walsender
-#     (Job 1939/1972/2005/2011: старый фильтр стабильно видел 2) и
-#     sync-воркеров начальной синхронизации — они не являются
-#     пользовательской записью.
+# 0b. Барьер записи (кластерный, по всем базам сразу)
 # ------------------------------------------------------------------------
 - name: Ожидание завершения пишущих сессий на blue
   when: pg_is_green_master | bool
@@ -177,108 +142,105 @@
   changed_when: false
 
 # ------------------------------------------------------------------------
-# 1. Финальная проверка лага (latest_end_lsn с green, diff на blue)
+# 1. Лаг по базам. pg_stat_subscription — по-базовое представление:
+#    каждая подписка читается В СВОЕЙ базе green, лаг считается на blue
+#    по каждой базе отдельно (порог pg_max_lag_bytes — на каждую).
 # ------------------------------------------------------------------------
-- name: Чтение latest_end_lsn подписки на green
+- name: Чтение latest_end_lsn подписок на green (по базам)
   when: pg_is_green_master | bool
+  loop: "{{ pg_blue_databases }}"
   become_user: "{{ pg_os_user }}"
   command: >-
-    {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
+    {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -c
     "SELECT coalesce(max(latest_end_lsn)::text, '')
      FROM pg_stat_subscription
-     WHERE subname = '{{ pg_subscription_name }}'"
-  register: green_latest_lsn
+     WHERE subname = '{{ pg_sub_prefix }}_{{ item }}'"
+  register: green_lsns
   changed_when: false
 
-- name: Подписка передаёт позицию WAL (latest_end_lsn не пуст)
+- name: Подписки передают позицию WAL во всех базах
   when: pg_is_green_master | bool
+  loop: "{{ green_lsns.results }}"
   assert:
-    that: green_latest_lsn.stdout | trim | length > 0
+    that: item.stdout | trim | length > 0
     fail_msg: >-
-      В pg_stat_subscription нет строки с latest_end_lsn для подписки
-      {{ pg_subscription_name }} — воркер не отвечает. Лаг не может быть
-      проверен; cutover отменяется (это НЕ «лаг = 0»).
+      В базе {{ item.item }} pg_stat_subscription не содержит
+      latest_end_lsn для подписки {{ pg_sub_prefix }}_{{ item.item }} —
+      воркер не отвечает. Лаг не может быть проверен; cutover отменяется
+      (это НЕ «лаг = 0»).
 
-- name: Расчёт лага на blue (pg_current_wal_lsn против latest_end_lsn)
+- name: Расчёт лага по базам на blue
   when: pg_is_green_master | bool
+  loop: "{{ green_lsns.results }}"
   delegate_to: "{{ pg_blue_master }}"
   become_user: "{{ pg_os_user }}"
   command: >-
     {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
-    "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '{{ green_latest_lsn.stdout | trim }}')::bigint"
-  register: lag_before_cutover
+    "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '{{ item.stdout | trim }}')::bigint"
+  register: lags_by_db
   changed_when: false
 
-- name: Лаг перед cutover в пределах порога
+- name: Лаг каждой базы перед cutover в пределах порога
   when: pg_is_green_master | bool
+  loop: "{{ lags_by_db.results }}"
   assert:
-    that: lag_before_cutover.stdout | int <= pg_max_lag_bytes | int
+    that: item.stdout | trim | int <= pg_max_lag_bytes | int
     fail_msg: >-
-      Лаг перед cutover = {{ lag_before_cutover.stdout }} байт
+      Лаг базы {{ item.item }} = {{ item.stdout | trim }} байт
       (порог {{ pg_max_lag_bytes }}). Дождитесь догоняющей репликации.
 
 # ------------------------------------------------------------------------
-# 1b. Выравнивание значений последовательностей blue → green.
-#     pg_dump --schema-only не переносит last_value (это данные, не схема);
-#     после cutover первый INSERT в green взял бы id=1 и упал на конфликте
-#     PK со скопированными строками. Выполняется ДО остановки blue и ДО
-#     DROP SUBSCRIPTION: только последовательности с фактически
-#     использованным значением (last_value IS NOT NULL). setval на green —
-#     локальная операция, последовательности логической репликацией не
-#     переносятся, конфликтов с apply нет.
+# 1b. Выравнивание последовательностей по базам
 # ------------------------------------------------------------------------
-- name: Выравнивание последовательностей green по blue
+- name: Выравнивание последовательностей green по blue (все базы)
   when: pg_is_green_master | bool
   delegate_to: "{{ pg_blue_master }}"
   become_user: "{{ pg_os_user }}"
   shell: |
     set -o pipefail
-    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c \
-      "SELECT 'SELECT setval(' || quote_literal(quote_ident(sequencename)) ||
-               ', ' || last_value || ');'
-         FROM pg_sequences
-        WHERE schemaname = 'public' AND last_value IS NOT NULL" \
-    | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -U postgres
+    rc_total=0
+    for db in {{ pg_blue_databases | join(' ') }}; do
+      {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d "$db" -c \
+        "SELECT 'SELECT setval(' || quote_literal(quote_ident(sequencename)) ||
+                ', ' || last_value || ');'
+           FROM pg_sequences
+          WHERE schemaname = 'public' AND last_value IS NOT NULL" \
+      | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -d "$db" \
+      || rc_total=1
+    done
+    exit $rc_total
   args:
     executable: /bin/bash
   register: seq_sync
   changed_when: seq_sync.rc == 0
 
-- name: Последовательности выровнены
+- name: Последовательности выровнены во всех базах
   when: pg_is_green_master | bool
   assert:
     that: seq_sync.rc == 0
     fail_msg: >-
       Выравнивание последовательностей завершилось с ошибкой
-      rc={{ seq_sync.rc }}.
-      stderr: {{ seq_sync.stderr | default('') | trim }}.
+      rc={{ seq_sync.rc }}. stderr: {{ seq_sync.stderr | default('') | trim }}.
 
 # ------------------------------------------------------------------------
-# 2. Удаление подписки на green (DROP, а не DISABLE — слот освобождается
-#    на blue штатно, пока blue ещё отвечает)
+# 2. Удаление подписок по базам (DROP — слоты освобождаются штатно)
 # ------------------------------------------------------------------------
-- name: Удаление подписки на green
+- name: Удаление подписок на green по базам
   when: pg_is_green_master | bool
+  loop: "{{ pg_blue_databases }}"
   become_user: "{{ pg_os_user }}"
   command: >-
-    {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
-    "DROP SUBSCRIPTION {{ pg_subscription_name }}"
-  register: sub_drop
+    {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -c
+    "DROP SUBSCRIPTION {{ pg_sub_prefix }}_{{ item }}"
+  register: sub_drops
   failed_when: >-
-    sub_drop.rc != 0
-    and 'does not exist' not in (sub_drop.stderr | default(''))
-  changed_when: sub_drop.rc == 0
+    item.rc != 0
+    and 'does not exist' not in (item.stderr | default(''))
+  changed_when: item.rc == 0
 
 # ------------------------------------------------------------------------
-# 3. Снятие read-only с blue и удаление публикации на blue.
-#    blue к этому моменту де-факто выведен из эксплуатации: подписка
-#    удалена, применять изменения некому, blue готовится к остановке.
-#    DROP PUBLICATION — DDL, в read-only транзакции запрещён (Job 2041:
-#    "cannot execute DROP PUBLICATION in a read-only transaction"), поэтому
-#    перед удалением публикации read-only снимается. Восстанавливать
-#    параметр не требуется: blue-primary останавливается на шаге 4.
-#    ALTER SYSTEM — в отдельном вызове psql (Job 2021: нельзя объединять
-#    с другими операторами в одном -c).
+# 3. Снятие read-only с blue (один ALTER SYSTEM на кластер) и DROP
+#    PUBLICATION по базам (Job 2041/2021)
 # ------------------------------------------------------------------------
 - name: Снятие read-only с blue (ALTER SYSTEM, отдельный вызов)
   when: pg_is_blue_master | bool
@@ -296,16 +258,17 @@
     "SELECT pg_reload_conf()"
   changed_when: true
 
-- name: Удаление публикации на blue
+- name: Удаление публикаций на blue по базам
   when: pg_is_blue_master | bool
+  loop: "{{ pg_blue_databases }}"
   become_user: "{{ pg_os_user }}"
   command: >-
-    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
-    "DROP PUBLICATION IF EXISTS {{ pg_publication_name }}"
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d {{ item }} -c
+    "DROP PUBLICATION IF EXISTS {{ pg_pub_prefix }}_{{ item }}"
   changed_when: true
 
 # ------------------------------------------------------------------------
-# 4. Остановка blue-primary на psql1 (освобождает порт 5432)
+# 4. Остановка blue-primary (кластерный шаг, без изменений)
 # ------------------------------------------------------------------------
 - name: Остановка blue-primary
   when: pg_is_blue_master | bool
@@ -329,7 +292,7 @@
     timeout: 30
 
 # ------------------------------------------------------------------------
-# 5. Остановка blue-standby на psql2
+# 5. Остановка blue-standby
 # ------------------------------------------------------------------------
 - name: Остановка blue-standby
   when: pg_is_blue_standby | bool
@@ -351,7 +314,7 @@
     timeout: 30
 
 # ------------------------------------------------------------------------
-# 6. Port swap (опционально): green переходит с 5433 на 5432
+# 6. Port swap (опционально) — кластерный шаг, без изменений
 # ------------------------------------------------------------------------
 - name: Port swap — green переводится на порт blue ({{ pg_blue_port }})
   when:
@@ -395,8 +358,7 @@
     pg_green_port_effective: "{{ pg_green_port }}"
 
 # ------------------------------------------------------------------------
-# 7. Фиксация итога (только на green-primary — при падении blue-primary
-#    факт не должен создаваться на psql2: Job 1814)
+# 7. Фиксация итога
 # ------------------------------------------------------------------------
 - name: Фиксация итога cutover
   when: pg_is_green_master | bool
@@ -404,4 +366,5 @@
     pg_cutover_result: >-
       blue_stopped=true, port_swap={{ pg_port_swap | bool }},
       green_effective_port={{ pg_green_port_effective | default(pg_green_port) }},
+      databases={{ pg_blue_databases | join(',') }},
       finished_at={{ ansible_date_time.iso8601 }}
