@@ -22,7 +22,7 @@
 #   was not found"). include_role принимает путь к каталогу роли.
 #
 # Плей 2 — сценарий обновления (без изменений):
-#   prepare_blue → preflight → green_prepare → … → cleanup.
+#   preflight → prepare_blue → green_prepare → … → cleanup.
 #   pre_tasks с assert на бинарники PG18 остаются как подтверждение
 #   результата инсталляции.
 # ============================================================================
