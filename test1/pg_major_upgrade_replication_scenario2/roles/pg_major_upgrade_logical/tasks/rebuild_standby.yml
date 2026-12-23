@@ -20,6 +20,27 @@
 #     после port swap = 5432), standby запускается на том же значении —
 #     это порт green-standby на psql2, где 5432 свободен после остановки
 #     blue-standby.
+#
+# Изменения (эпизод «requested WAL segment has already been removed»):
+#   - диагностика показала: бэкап завершён rc=0, standby дошёл до
+#     consistent state и начал streaming, но green уже утилизировал
+#     сегмент 3/A1: wal_keep_size=0, слотов нет, load-тест непрерывно
+#     генерирует WAL. -X stream страхует WAL только ВНУТРИ окна бэкапа;
+#     окно между концом pg_basebackup и первым подключением walreceiver
+#     ничья не страхует — дефект конструкции, а не гонка;
+#   - pg_basebackup дополнен -C -S <slot>: слот создаётся ДО бэкапа,
+#     с этого момента primary не удаляет WAL, нужный standby'у,
+#     независимо от wal_keep_size и нагрузки. pg_basebackup -R сам
+#     записывает primary_slot_name в postgresql.auto.conf;
+#   - добавлен идемпотентный drop слота перед бэкапом: слот живёт на
+#     primary и wipe-веткой каталога pg_green_data не стирается, без
+#     drop повторный прогон падает на -C ("already exists") или
+#     удерживает WAL до переполнения диска. Drop делегируется на
+#     green-primary (pg_is_green_standby не выполняет его сам);
+#   - правило серии (см. также remediation_replica_identity.yml): любое
+#     чтение поля результата команды — только через default или assert
+#     на rc; отсутствие ожидаемого процесса/слота — такой же сильный
+#     сигнал диагностики, как его ошибка.
 # ============================================================================
 - name: Фаза rebuild_standby выполняется на green-standby (psql2)
   when: pg_is_green_standby | bool
@@ -42,7 +63,32 @@
         mode: "0700"
 
     # ------------------------------------------------------------------------
-    # 2. pg_basebackup от green-primary (psql1)
+    # 1a. Идемпотентный drop слота standby на green-primary.
+    #     Слот живёт на primary, wipe каталога pg_green_data его не
+    #     стирает. Без drop повторный прогон падает на -C -S с
+    #     "replication slot ... already exists". WHERE EXISTS делает
+    #     вызов безусловно успешным и при отсутствии слота.
+    # ------------------------------------------------------------------------
+    - name: Слот standby от предыдущего прогона удалён (идемпотентно)
+      delegate_to: "{{ pg_green_master }}"
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt
+        -h 127.0.0.1
+        -p {{ hostvars[pg_green_master]['pg_green_port_effective'] | default(pg_green_port) }}
+        -U postgres -d postgres
+        -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+            WHERE slot_name = '{{ pg_standby_slot_name | default('pg_green_standby_slot') }}'"
+      register: slot_drop
+      changed_when: slot_drop.stdout | default('') | length > 0
+      failed_when: slot_drop.rc | default(1) != 0
+
+    # ------------------------------------------------------------------------
+    # 2. pg_basebackup от green-primary (psql1) со слотом standby.
+    #    -C -S создаёт слот ДО бэкапа: с этого момента green удерживает
+    #    WAL, нужный standby'у, независимо от wal_keep_size и нагрузки
+    #    load-теста. -R записывает primary_slot_name вместе с
+    #    primary_conninfo в postgresql.auto.conf.
     # ------------------------------------------------------------------------
     - name: pg_basebackup от green-primary
       become_user: "{{ pg_os_user }}"
@@ -52,6 +98,7 @@
         -U {{ pg_replication_user }}
         -D {{ pg_green_data }}
         -X stream -c fast -R
+        -C -S {{ pg_standby_slot_name | default('pg_green_standby_slot') }}
         -l {{ pg_backup }}/{{ WORKDIR }}/pg_basebackup_green_standby.log
       environment:
         PGPASSWORD: "{{ pg_replication_password }}"
@@ -63,6 +110,34 @@
         that: basebackup.rc == 0
         fail_msg: >-
           pg_basebackup rc={{ basebackup.rc }}. Лог:
+          {{ pg_backup }}/{{ WORKDIR }}/pg_basebackup_green_standby.log.
+
+    # ------------------------------------------------------------------------
+    # 2a. Контроль: слот standby создан и активен на green-primary.
+    #     Активность слота ДО запуска standby означает "primary записал
+    #     слот, но никто не подписан" — активным он станет после
+    #     подключения walreceiver; здесь проверяем только наличие.
+    # ------------------------------------------------------------------------
+    - name: Слот standby существует на green-primary
+      delegate_to: "{{ pg_green_master }}"
+      become_user: "{{ pg_os_user }}"
+      command: >-
+        {{ pg_new_bindir }}/psql -XAt
+        -h 127.0.0.1
+        -p {{ hostvars[pg_green_master]['pg_green_port_effective'] | default(pg_green_port) }}
+        -U postgres -d postgres
+        -c "SELECT count(*) FROM pg_replication_slots
+            WHERE slot_name = '{{ pg_standby_slot_name | default('pg_green_standby_slot') }}'"
+      register: slot_check
+      changed_when: false
+      failed_when: slot_check.rc | default(1) != 0
+
+    - name: Слот standby подтверждён
+      assert:
+        that: slot_check.stdout | default('0') | int >= 1
+        fail_msg: >-
+          Слот {{ pg_standby_slot_name | default('pg_green_standby_slot') }}
+          не найден на green-primary после pg_basebackup -C -S. Подробности:
           {{ pg_backup }}/{{ WORKDIR }}/pg_basebackup_green_standby.log.
 
     # ------------------------------------------------------------------------
@@ -122,4 +197,5 @@
       set_fact:
         pg_rebuild_standby_result: >-
           green_standby={{ inventory_hostname }}, source={{ pg_green_master }},
+          slot={{ pg_standby_slot_name | default('pg_green_standby_slot') }},
           streaming=true, finished_at={{ ansible_date_time.iso8601 }}
