@@ -1,4 +1,28 @@
 ---
+# ============================================================================
+# preflight.yml — предстартовые проверки роли pg_major_upgrade_logical
+#
+# Изменения (Job 2426):
+#   - добавлены два fail fast-гейта входного состояния стенда:
+#     1) Версионный гейт: кластер, отвечающий на pg_blue_port, обязан быть
+#        pg_old_version (server_version_num = pg_old_version*10000) на ОБОИХ
+#        узлах — до любого переопределения pg_blue_data. В Job 2426 раннее
+#        обнаружение data_directory «по факту» опознало green (PG 18) как
+#        blue: 5432 отвечал green-кластером после порт-свопа прошлого
+#        прогона, pg_blue_data был переопределён на каталог green — и прогон
+#        продолжил работу над не той базой до зависания на «Ожидание
+#        восстановления streaming standby после перезапуска». Механизм
+#        «определяю по факту» без якоря на ожидаемую версию не отсекает
+#        неверное состояние, а легализует его;
+#     2) Гейт green-каталога: pg_green_data не должен содержать живого
+#        postmaster.pid при входе в preflight — живой green-инстанс означает
+#        пост-cutover-состояние прошлого прогона (wipe-ветка рассчитана на
+#        отсутствие работающего green);
+#   - fail_msg обоих гейтов содержит инструкцию восстановления стенда
+#     (blue PG старой версии на psql1 + blue-standby на psql2), каталоги
+#     которых wipe-ветка не трогает, — восстановление выполняется до
+#     перезапуска сценария, руками DBA, без правки роли.
+# ============================================================================
 - name: Контроль входных переменных
   assert:
     that:
@@ -21,6 +45,60 @@
     fail_msg: >-
       На {{ inventory_hostname }} отсутствует {{ pg_new_bindir }}/initdb.
       Установите пакет postgresql-{{ pg_new_version }} на оба узла до запуска сценария.
+
+# ----------------------------------------------------------------------------
+# Гейты входного состояния стенда (Job 2426) — ДО каких-либо переопределений.
+# Раннее обнаружение data_directory «по факту» (ниже) предполагает, что на
+# pg_blue_port отвечает именно blue; прогон после упавшего cutover'а
+# начинается в пост-cutover-состоянии, где на 5432 отвечает green — и факт
+# «опознаёт» его как blue. Гейты отсекают это до первого SQL-запроса.
+# ----------------------------------------------------------------------------
+- name: Гейт 1 — версия кластера на blue-порту (оба узла, до переопределений)
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+    "SELECT current_setting('server_version_num')"
+  register: blue_port_version_num
+  changed_when: false
+  failed_when: false
+
+- name: Гейт 1 — blue-порт отвечает кластером исходной версии (fail fast)
+  assert:
+    that:
+      - blue_port_version_num.rc | default(1) == 0
+      - (blue_port_version_num.stdout | default('') | trim | int) == (pg_old_version | int) * 10000
+    fail_msg: >-
+      Job 2426: на {{ inventory_hostname }} порт {{ pg_blue_port }} отвечает не
+      blue-кластером исходной версии. rc={{ blue_port_version_num.rc | default('n/a') }},
+      server_version_num='{{ blue_port_version_num.stdout | default('?') | trim }}',
+      ожидается {{ (pg_old_version | int) * 10000 }} (версия {{ pg_old_version }}).
+      Стенд в пост-cutover-состоянии прошлого прогона: на psql1 на 5432 работает
+      green (PG {{ pg_new_version }}), blue погашен; на psql2 остался green-standby
+      PG {{ pg_new_version }} вместо blue-standby. Восстановите стенд ДО перезапуска:
+      1) psql1: остановить green
+         ({{ pg_new_bindir }}/pg_ctl -D {{ pg_green_data }} stop -m fast),
+         поднять blue ({{ pg_old_bindir }}/pg_ctl -D <blue_data_dir> -l <log> start);
+      2) psql2: остановить green-standby PG {{ pg_new_version }},
+         каталог {{ pg_green_data }} удалить/отложить (wipe-ветка пересоздаст),
+         поднять blue-standby PG {{ pg_old_version }} из его каталога;
+      3) контроль: на psql1 pg_stat_replication показывает standby в streaming.
+      Роль в пост-cutover-состояние не входит и его не разбирает.
+
+- name: Гейт 2 — каталог green не содержит живого инстанса (оба узла)
+  stat:
+    path: "{{ pg_green_data }}/postmaster.pid"
+  register: green_pid_check
+
+- name: Гейт 2 — green-инстанс на узле не запущен (fail fast)
+  assert:
+    that: not green_pid_check.stat.exists
+    fail_msg: >-
+      Job 2426: в {{ pg_green_data }} существует postmaster.pid —
+      на {{ inventory_hostname }} запущен green-инстанс. Это пост-cutover-состояние
+      прошлого прогона: wipe-ветка green_prepare/rebuild_standby рассчитана на
+      отсутствие работающего green и не останавливает его. Остановите инстанс
+      ({{ pg_new_bindir }}/pg_ctl -D {{ pg_green_data }} stop -m fast),
+      затем выполните восстановление blue (см. гейт 1) и перезапустите сценарий.
 
 # ----------------------------------------------------------------------------
 # Blue-кластер должен быть жив, здоров, в streaming (на psql2)
@@ -75,6 +153,11 @@
 # на обоих, но раскладка каталогов может отличаться от дефолтной
 # (/var/lib/postgresql/{{ pg_old_version }}/main).
 # Результат переопределяет pg_blue_data для всех последующих задач.
+#
+# Job 2426: переопределение легально ТОЛЬКО внутри версий pg_old_version —
+# этот инвариант защищён гейтом 1 выше: если на pg_blue_port отвечал кластер
+# иной мажорной версии, прогон уже остановлен, и «по факту» переопределяется
+# только раскладка каталогов, но не версия.
 # ----------------------------------------------------------------------------
 - name: Определение фактического data_directory blue через SQL
   become_user: "{{ pg_os_user }}"
