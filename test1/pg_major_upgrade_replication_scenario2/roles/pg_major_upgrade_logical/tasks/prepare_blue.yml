@@ -29,6 +29,10 @@
 # в данные кластера и корректно исполняются при включённом read-only.
 # Только blue-primary: на standby ALTER SYSTEM запрещён (recovery mode),
 # freeze применяется к primary и на standby не переносится.
+# Исправление (прогон cutover-fall recovery): ALTER SYSTEM и pg_reload_conf()
+# в одном psql -c образуют ОДНУ транзакцию — ALTER SYSTEM падает с ошибкой
+# «cannot run inside a transaction block». Два statement'а через ';' в одном
+# -c НЕ разделяются на автокоммиты. Исправление: два отдельных вызова psql.
 #
 # Кратковременный перезапуск blue-primary (~10–30 сек) допустим ДО начала
 # окна миграции. Приложения восстанавливают соединения автоматически
@@ -49,13 +53,20 @@
 # ----------------------------------------------------------------------------
 # 0. Снятие freeze с blue (идемпотентно)
 # ----------------------------------------------------------------------------
-- name: Снятие freeze с blue (после падения на cutover — read-only персистентен)
+- name: Снятие freeze с blue — ALTER SYSTEM (вне транзакции)
   when: pg_is_blue_master | bool
   become_user: "{{ pg_os_user }}"
   command: >-
     {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c
-    "ALTER SYSTEM SET default_transaction_read_only = off;
-     SELECT pg_reload_conf()"
+    "ALTER SYSTEM SET default_transaction_read_only = off"
+  changed_when: true
+
+- name: Перезагрузка конфигурации blue после снятия freeze
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c
+    "SELECT pg_reload_conf()"
   changed_when: true
 
 - name: Контроль снятия freeze с blue
