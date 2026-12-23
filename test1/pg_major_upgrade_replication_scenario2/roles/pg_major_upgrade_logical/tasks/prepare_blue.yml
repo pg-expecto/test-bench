@@ -8,6 +8,7 @@
 # переводят в read-only (freeze_blue) или останавливают (cutover).
 #
 # Что делает:
+#   0) Снятие freeze с blue (идемпотентно, только blue-primary);
 #   1) Валидация состава кластера (2 узла, psql1 + psql2);
 #   2) Определение фактического data_directory blue через SHOW data_directory
 #      (переопределяет pg_blue_data — устраняет сбой Job 1771: путь
@@ -19,6 +20,15 @@
 #      - увеличение max_wal_senders ≥ 4 (динамически, без перезапуска);
 #      - ожидание восстановления streaming standby после перезапуска;
 #   4) Финальная проверка wal_level = logical.
+#
+# Шаг 0 (после Job 2362): freeze_blue применяет read-only через ALTER SYSTEM,
+# который переживает перезапуск кластера И следующий прогон. После падения на
+# cutover (подписки удалены, blue остался read-only) сценарий обязан уметь
+# выходить из этого частичного состояния сам: снимаем freeze до любых
+# записывающих операций. ALTER SYSTEM и pg_reload_conf() не требуют записи
+# в данные кластера и корректно исполняются при включённом read-only.
+# Только blue-primary: на standby ALTER SYSTEM запрещён (recovery mode),
+# freeze применяется к primary и на standby не переносится.
 #
 # Кратковременный перезапуск blue-primary (~10–30 сек) допустим ДО начала
 # окна миграции. Приложения восстанавливают соединения автоматически
@@ -35,6 +45,37 @@
 #      причину сбоя Job 1781: «cannot create /var/log/postgresql/blue/
 #      pg_blue.log: Directory nonexistent» (stop прошёл, start упал).
 # ============================================================================
+
+# ----------------------------------------------------------------------------
+# 0. Снятие freeze с blue (идемпотентно)
+# ----------------------------------------------------------------------------
+- name: Снятие freeze с blue (после падения на cutover — read-only персистентен)
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c
+    "ALTER SYSTEM SET default_transaction_read_only = off;
+     SELECT pg_reload_conf()"
+  changed_when: true
+
+- name: Контроль снятия freeze с blue
+  when: pg_is_blue_master | bool
+  become_user: "{{ pg_os_user }}"
+  command: >-
+    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c
+    "SHOW default_transaction_read_only"
+  register: blue_ro_reset_check
+  changed_when: false
+
+- name: Blue доступен для записи (freeze прошлого прогона снят)
+  when: pg_is_blue_master | bool
+  assert:
+    that: blue_ro_reset_check.stdout | trim == 'off'
+    fail_msg: >-
+      default_transaction_read_only на blue =
+      '{{ blue_ro_reset_check.stdout | trim }}' — freeze прошлого прогона
+      не снят. Проверьте права на
+      {{ pg_blue_data }}/postgresql.auto.conf и лог blue.
 
 # ----------------------------------------------------------------------------
 # 1. Валидация состава кластера
@@ -292,4 +333,5 @@
           wal_level_after={{ blue_wal_level_after.stdout | trim }},
           restarted={{ (blue_restart is defined) and (blue_restart is changed) }},
           max_slots_after={{ blue_slots_after.stdout | trim }},
+          read_only_reset={{ blue_ro_reset_check.stdout | trim | default('n/a') }},
           finished_at={{ ansible_date_time.iso8601 }}
