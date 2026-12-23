@@ -1,0 +1,99 @@
+---
+# ============================================================================
+# disk_space_check.yml — ранняя проверка дискового пространства.
+#
+# Подключается ПЕРВОЙ задачей роли (tasks/main.yml), до всех фаз.
+#
+# Job 2363: проверка места срабатывала на 47-й секунде прогона — после
+# preflight и подготовительных шагов. Перенесена в начало роли: нехватка
+# места = остановка ДО любых изменений (read-only, публикации, wipe green).
+#
+# Расчёт — по END-STATE: green будет держать полную копию данных blue
+# (начальная синхронизация), а не только схему:
+#   required = size(blue) × pg_space_headroom_factor + pg_min_free_space_mb
+#   ×1.3 — рост данных за окно миграции, пересборка COPY, temp, WAL green.
+#
+# ВАЖНО (wipe-aware): старый каталог pg_green_data будет удалён веткой A/B
+# в начале green_prepare — место, которое он занимает, вернётся файловой
+# системе. Ранняя проверка добавляет его к df, иначе до wipe она даёт
+# ложную остановку (симптом Job 2363: свободно 6574 MB, требуется 14393 MB,
+# тогда как после wipe свободно ~18.4 GB >= 14.4 GB).
+#
+# Примечание Job 2363-2: в текущей топологии pg_blue_data (/data/pg_data),
+# pg_green_data (/var/lib/postgresql/18/main) и /backup лежат на ОДНОЙ
+# файловой системе (/dev/sda1), поэтому df по каталогу green корректно
+# покрывает и blue, и бэкап. Если каталоги когда-нибудь разнесут по разным
+# ФС — расщепить проверку на две (по одной на каждую ФС).
+# ============================================================================
+- name: Проверка дискового пространства до старта сценария
+  when: pg_is_green_master | bool
+  block:
+
+    - name: Размер данных blue (байты, весь каталог)
+      delegate_to: "{{ pg_blue_master }}"
+      become_user: "{{ pg_os_user }}"
+      command: du -sb {{ pg_blue_data }}
+      register: blue_size_du
+      changed_when: false
+
+    - name: Расчёт требуемого места для green (end-state миграции)
+      set_fact:
+        pg_blue_size_bytes: "{{ blue_size_du.stdout.split()[0] | int }}"
+        pg_green_required_bytes: >-
+          {{ ((blue_size_du.stdout.split()[0] | int)
+              * (pg_space_headroom_factor | float)
+              + (pg_min_free_space_mb | int * 1024 * 1024)) | int }}
+
+    - name: Свободно на файловой системе green (байты, df)
+      become_user: "{{ pg_os_user }}"
+      command: df -B1 --output=avail {{ pg_green_data | dirname }}
+      register: green_fs_df
+      changed_when: false
+
+    - name: Размер существующего каталога green (будет удалён при wipe)
+      become_user: "{{ pg_os_user }}"
+      command: du -sb {{ pg_green_data }}
+      register: green_size_du
+      failed_when: false
+      changed_when: false
+
+    - name: Расчёт эффективного свободного места (df + возвращаемое wipe)
+      set_fact:
+        pg_green_avail_bytes: >-
+          {{ (green_fs_df.stdout_lines | last | trim | int)
+             + ((green_size_du.stdout.split()[0] | int)
+                if green_size_du.rc == 0 else 0) }}
+
+    - name: Свободного места под green-кластер достаточно (ранняя проверка)
+      assert:
+        that: pg_green_avail_bytes | int >= pg_green_required_bytes | int
+        fail_msg: >-
+          Недостаточно дискового пространства на {{ inventory_hostname }} ДО
+          старта сценария: свободно {{ (pg_green_avail_bytes | int / 1048576)
+          | round(1) }} MB (с учётом места, которое освободит стирание
+          старого green), требуется ≥
+          {{ (pg_green_required_bytes | int / 1048576) | round(1) }} MB
+          (blue = {{ (pg_blue_size_bytes | int / 1048576) | round(1) }} MB ×
+          {{ pg_space_headroom_factor }} + {{ pg_min_free_space_mb }} MB
+          резерва). Варианты: освободить место (например, перенести старый
+          бэкап с узла), перенести pg_green_data на другую файловую систему
+          или расширить диск. Повышать pg_space_headroom_factor и
+          pg_min_free_space_mb «под прогон» нельзя.
+
+    - name: Свободно на файловой системе blue (байты, df)
+      delegate_to: "{{ pg_blue_master }}"
+      become_user: "{{ pg_os_user }}"
+      command: df -B1 --output=avail {{ pg_blue_data }}
+      register: blue_fs_df
+      changed_when: false
+
+    - name: Резерв места на файловой системе blue под WAL, удерживаемый слотами
+      assert:
+        that: (blue_fs_df.stdout_lines | last | trim | int)
+              >= (pg_blue_wal_reserve_mb | int * 1024 * 1024)
+        fail_msg: >-
+          На файловой системе blue ({{ pg_blue_data }}) меньше резерва
+          {{ pg_blue_wal_reserve_mb }} MB: логические слоты (upgrade_sub_*)
+          удерживают WAL до догоняния green начальной синхронизацией — при
+          активной записи WAL растёт. Освободите место или уменьшите
+          нагрузку на стенде.
