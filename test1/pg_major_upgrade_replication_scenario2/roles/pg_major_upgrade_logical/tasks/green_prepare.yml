@@ -436,6 +436,10 @@
             set -o pipefail
             {{ pg_old_bindir }}/pg_dumpall -p {{ pg_blue_port }} \
               --globals-only \
+            | sed -e '/^CREATE ROLE postgres;/d' \
+                  -e '/^ALTER ROLE postgres /d' \
+                  -e '/^GRANT postgres /d' \
+                  -e '/^COMMENT ON ROLE postgres IS/d' \
             | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -U postgres
           args:
             executable: /bin/bash
