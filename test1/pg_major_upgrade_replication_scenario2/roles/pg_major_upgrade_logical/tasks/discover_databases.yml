@@ -11,21 +11,24 @@
 #
 # Правила отбора:
 #   - исключается pg_db_exclude_list (defaults: postgres, template1,
-#     template0) — системные базы; список расширяемый (например, добавить
-#     служебную базу мониторинга, если она НЕ должна переезжать);
+#     template0) — системные базы; список расширяемый;
 #   - базы с datallowconn = false не могут быть подключены логической
-#     репликацией (нет соединения — нет публикации и синхронизации);
-#     такие базы ВЫВОДЯТСЯ в отдельный отчёт как исключённые из миграции:
+#     репликацией и ВЫВОДЯТСЯ в отдельный отчёт как исключённые из миграции:
 #     молчаливое пропущенное содержимое недопустимо.
 #
-# Все фазы далее (preflight_obstacles, green_prepare, logical_replication,
-# lag_monitor, cutover, verify) потребляют факт pg_blue_databases без
-# изменений. Факт вычисляется ДО любых затрат: до построения green.
+# Job 2333: конструкция pg_db_exclude_list | map('quote') | join(', ')
+# молча вернула элементы без кавычек (ограничение Ansible: map не применяет
+# фильтры к элементам, только атрибуты) — SQL получил bare-идентификаторы,
+# PostgreSQL ответил "column \"postgres\" does not exist". Список исключений
+# формируется идиомой join с разделителем "','": элементы соединяются,
+# внешние кавычки дают SQL-литералы. Имена баз не содержат кавычек по
+# природе идентификаторов каталога — идиома безопасна для pg_database.
 #
-# Job 2328/2330: состав миграции — предпродуктивный, bench_log в postgres
-# не существовал и не должен был существовать; прежний одно-базовый конвейер
-# (публикация только в postgres) непригоден по построению.
+# Все фазы далее потребляют факт pg_blue_databases без изменений.
 # ============================================================================
+- name: SQL-фрагмент списка исключений (кавычки формируются join-идиомой)
+  set_fact:
+    pg_db_exclude_sql: "{{ pg_db_exclude_list | join(\"','\") }}"
 
 - name: Список пользовательских баз blue (pg_database, на blue-primary)
   delegate_to: "{{ pg_blue_master }}"
@@ -33,7 +36,7 @@
   command: >-
     {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c
     "SELECT datname FROM pg_database
-      WHERE datname NOT IN ({{ pg_db_exclude_list | map('quote') | join(', ') }})
+      WHERE datname NOT IN ('{{ pg_db_exclude_sql }}')
         AND datallowconn
       ORDER BY 1"
   register: pg_blue_dbs_raw
@@ -55,7 +58,7 @@
   command: >-
     {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c
     "SELECT datname FROM pg_database
-      WHERE datname NOT IN ({{ pg_db_exclude_list | map('quote') | join(', ') }})
+      WHERE datname NOT IN ('{{ pg_db_exclude_sql }}')
         AND NOT datallowconn
       ORDER BY 1"
   register: pg_blue_dbs_noconn
