@@ -2,27 +2,29 @@
 # ============================================================================
 # Фаза green_prepare — инициализация green-кластера на psql1 (co-located)
 #
-# Исправленная версия (замена tasks/green_prepare.yml). Учитывает:
-#   - Job 1781/1814: каталоги, df, гейты, pg_createsubscriber=false (Survey);
-#   - Job 1918: из pg_dump убран "-v ON_ERROR_STOP=1"; контроль ошибок —
-#     set -o pipefail, ON_ERROR_STOP=1 только на стороне psql;
-#   - Job 1928: секция 0c — гашение остаточного green от предыдущего прогона;
-#   - Job 1933: секция 0a-2 — роль replicator на blue (условие подписки);
-#   - Job 1972: 0a переведён на DROP+CREATE — детерминированная каноническая
-#     форма FOR ALL TABLES на каждом прогоне; 0c-2 — гашение ВСЕХ
-#     pgoutput-слотов на blue (основной и сироты sync-воркеров);
-#     0a-3 (НОВОЕ) — права SELECT для replicator: sync-воркер начальной
-#     синхронизации выполняет COPY под учётной записью подписки и требует
-#     SELECT на публикуемые таблицы. Без права копия падала с
-#     "permission denied for table bench_log", таблица оставалась в
-#     srsubstate='d', слот pg_*_sync_* оставался сиротой.
-#   - задача загрузки схемы — с корректной вложенностью.
+# МУЛЬТИБАЗОВАЯ версия (Job 2328/2330/2341/2346/2351):
+#   - Job 2351: секция 0a создавала публикацию без -d — в базу по умолчанию
+#     (postgres). Диагностика подтвердила: upgrade_pub есть только в postgres,
+#     в expecto_db/pgbench_db публикаций нет; барьер logical_replication
+#     верно остановил прогон. Публикации, права SELECT и проверки переведены
+#     на цикл по pg_blue_databases (upgrade_pub_<db>).
+#   - Green создаётся initdb — без пользовательских баз. Добавлены:
+#     перенос globals (pg_dumpall --globals-only — роли и права, включая
+#     владельцев баз), CREATE DATABASE по каждой базе (с OWNER и ENCODING
+#     из blue), перенос схемы по каждой базе.
+#   - Расширения: создаются pg_dump-ом при загрузке схемы (отдельная
+#     установка до загрузки создала бы конфликт "extension already exists");
+#     после загрузки — сверка списков расширений blue/green по каждой базе
+#     (список blue собран в preflight.yml, pg_extensions_list).
 #
-# Ветки: B (активна, Survey=false) — initdb + pg_dump --schema-only;
+# Сохранены исправления: Job 1781/1814 (каталоги, гейты), Job 1918 (pipefail
+# вместо ON_ERROR_STOP на pg_dump), Job 1928 (гашение остаточного green),
+# Job 1933 (роль replicator), Job 1972 (каноническая публикация, сироты
+# слотов), Job 1972/0a-3 (GRANT SELECT), Job 2021 (ALTER SYSTEM отдельным
+# вызовом), Job 2341 (loop на уровне задачи).
+#
+# Ветки: B (активна, Survey=false) — initdb + globals + базы + схема;
 #        A (запасная) — pg_basebackup + pg_createsubscriber.
-#
-# Тестовые данные в blue вносит скрипт populate_blue_test.sh (вне роли,
-# запускается после создания исходного кластера, до запуска роли).
 # ============================================================================
 - name: Фаза green_prepare выполняется только на psql1 (green-primary)
   when: pg_is_green_master | bool
@@ -54,13 +56,7 @@
 
     # ------------------------------------------------------------------------
     # 0a-0. Снятие read-only с blue — автооткат от предыдущего прогона.
-    #     freeze_blue устанавливает default_transaction_read_only = on и не
-    #     снимает его при аварийном обрыве (Job 2011, 2016). ВАЖНО: ALTER
-    #     SYSTEM не исполняется внутри транзакционного блока, поэтому два
-    #     оператора разнесены по отдельным вызовам psql (Job 2021: объединение
-    #     через ';' в одном -c давало "ALTER SYSTEM cannot run inside a
-    #     transaction block"). Идемпотентно: при чистом кластере подтверждает
-    #     off; при остаточном — снимает блокировку до любых DDL к blue.
+    #     ALTER SYSTEM разнесён по отдельным вызовам (Job 2021).
     # ------------------------------------------------------------------------
     - name: Снятие read-only с blue (ALTER SYSTEM, отдельный вызов)
       delegate_to: "{{ pg_blue_master }}"
@@ -79,43 +75,46 @@
         "SELECT pg_reload_conf()"
       changed_when: true
 
-    
     # ------------------------------------------------------------------------
-    # 0a. Публикация на blue — детерминированное пересоздание FOR ALL TABLES
+    # 0a. Публикации на blue — по каждой базе миграции, DROP+CREATE
+    #     (каноническая форма FOR ALL TABLES на каждом прогоне, Job 1972).
+    #     Имена: {{ pg_pub_prefix }}_<db> (мультибазовая версия, Job 2351).
+    #     Переменная pg_publication_name устарела и больше не используется.
     # ------------------------------------------------------------------------
-    - name: Публикация blue пересоздаётся в канонической форме FOR ALL TABLES
+    - name: Публикации blue пересоздаются по базам (FOR ALL TABLES)
+      loop: "{{ pg_blue_databases }}"
       delegate_to: "{{ pg_blue_master }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_old_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_blue_port }} -c
-        "DROP PUBLICATION IF EXISTS {{ pg_publication_name }};
-         CREATE PUBLICATION {{ pg_publication_name }} FOR ALL TABLES"
+        {{ pg_old_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_blue_port }}
+        -d {{ item }} -c
+        "DROP PUBLICATION IF EXISTS {{ pg_pub_prefix }}_{{ item }};
+         CREATE PUBLICATION {{ pg_pub_prefix }}_{{ item }} FOR ALL TABLES"
       register: pub_create
       changed_when: pub_create.rc == 0
 
-    - name: Публикация объявлена FOR ALL TABLES (assert по определению)
+    - name: Проверка определений публикаций по базам (FOR ALL TABLES)
+      loop: "{{ pg_blue_databases }}"
       delegate_to: "{{ pg_blue_master }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
+        {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d {{ item }} -c
         "SELECT puballtables FROM pg_publication
-         WHERE pubname = '{{ pg_publication_name }}'"
+         WHERE pubname = '{{ pg_pub_prefix }}_{{ item }}'"
       register: pub_alltables
       changed_when: false
 
-    - name: Публикация присутствует в blue и охватывает все таблицы
-      delegate_to: "{{ pg_blue_master }}"
+    - name: Публикации присутствуют во всех базах и охватывают все таблицы
+      loop: "{{ pub_alltables.results }}"
       assert:
-        that: pub_alltables.stdout | trim == 't'
+        that: item.stdout | trim == 't'
         fail_msg: >-
-          Публикация {{ pg_publication_name }} не FOR ALL TABLES —
-          определение публикации неканонично.
+          Публикация {{ pg_pub_prefix }}_{{ item.item }} в базе
+          {{ item.item }} не FOR ALL TABLES — определение публикации
+          неканонично (вывод: '{{ item.stdout | trim }}').
 
     # ------------------------------------------------------------------------
     # 0a-2. Роль replicator на blue — обязательное условие подписки.
-    #     Стриминг к physical standby идёт под replication_role, а логическая
-    #     подписка green → blue подключается под pg_replication_user.
-    #     Модуль идемпотентен: создаёт или обновляет пароль роли.
     # ------------------------------------------------------------------------
     - name: Роль replicator существует на blue (условие логической подписки)
       delegate_to: "{{ pg_blue_master }}"
@@ -129,18 +128,20 @@
       no_log: true
 
     # ------------------------------------------------------------------------
-    # 0a-3. Права SELECT для replicator на публикуемые таблицы (Job 1972).
-    #     Sync-воркер начальной синхронизации копирует таблицы под учётной
-    #     записью подписки и требует SELECT на них. GRANT ON ALL TABLES
-    #     идемпотентен и покрывает уже существующие таблицы (в т.ч. bench_log
-    #     тестового скрипта). ALTER DEFAULT PRIVILEGES покрывает таблицы,
-    #     созданные позже пользователем postgres.
+    # 0a-3. Права SELECT для replicator — ПО КАЖДОЙ БАЗЕ (Job 1972/2351).
+    #     Sync-воркер копирует таблицы под учётной записью подписки.
+    #     GRANT покрывает существующие таблицы схемы public; ALTER DEFAULT
+    #     PRIVILEGES — созданные позже. Таблицы вне public потребуют
+    #     дополнительного GRANT — на стенде все таблицы в public
+    #     (подтверждено Job 2341).
     # ------------------------------------------------------------------------
-    - name: Право SELECT на таблицы схемы public для replicator
+    - name: Право SELECT на таблицы схемы public для replicator (по базам)
+      loop: "{{ pg_blue_databases }}"
       delegate_to: "{{ pg_blue_master }}"
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_old_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_blue_port }} -c
+        {{ pg_old_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_blue_port }}
+        -d {{ item }} -c
         "GRANT SELECT ON ALL TABLES IN SCHEMA public TO {{ pg_replication_user }};
          ALTER DEFAULT PRIVILEGES IN SCHEMA public
            GRANT SELECT ON TABLES TO {{ pg_replication_user }}"
@@ -198,10 +199,6 @@
 
     # ------------------------------------------------------------------------
     # 0c-2. Гашение ВСЕХ логических слотов на blue (Job 1972).
-    #     Пересоздание green стирает каталог вместе с подпиской, но слоты на
-    #     blue остаются: основной (upgrade_sub) и сироты sync-воркеров
-    #     (pg_*_sync_*). CREATE SUBSCRIPTION с create_slot=true упадёт на
-    #     "slot already exists". Green уже остановлен — все слоты неактивны.
     #     Фильтр plugin='pgoutput' исключает физический слот standby.
     # ------------------------------------------------------------------------
     - name: Удаление всех логических слотов-сирот на blue (pgoutput)
@@ -245,7 +242,6 @@
             path: "{{ pg_green_data }}"
             state: directory
             owner: "{{ pg_os_user }}"
-            group: "{{ pg_os_user }}"
             mode: "0700"
 
         - name: pg_basebackup из blue → pg_green_data
@@ -269,36 +265,20 @@
               pg_basebackup rc={{ green_basebackup.rc }}.
               Лог: {{ pg_backup }}/{{ WORKDIR }}/pg_basebackup_green.log.
 
-        - name: Список баз blue для подписки (исключая template)
-          delegate_to: "{{ pg_blue_master }}"
-          become_user: "{{ pg_os_user }}"
-          command: >-
-            {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
-            "SELECT datname FROM pg_database
-             WHERE datallowconn AND NOT datistemplate ORDER BY 1"
-          register: blue_dbs
-          changed_when: false
-
-        - name: Сохранение списка баз blue
-          set_fact:
-            pg_blue_databases: "{{ blue_dbs.stdout_lines | default(['postgres']) }}"
-
-        - name: Число баз для подписки
-          debug:
-            msg: "Базы blue для подписки: {{ pg_blue_databases | join(', ') }}"
-
         - name: Конвертация physical standby → logical replica (pg_createsubscriber)
           become_user: "{{ pg_os_user }}"
           shell: |
             set -euo pipefail
             export PGPASSFILE="{{ pg_os_user_home }}/.pgpass"
+            DB_ARGS=""
+            for db in {{ pg_blue_databases | join(' ') }}; do
+              DB_ARGS="$DB_ARGS --database=$db"
+            done
             {{ pg_new_bindir }}/pg_createsubscriber \
               --pgdata="{{ pg_green_data }}" \
               --publisher-server="host=127.0.0.1 port={{ pg_blue_port }} user={{ pg_replication_user }} dbname=postgres" \
               --subscriber-port="{{ pg_green_port }}" \
-              {% for db in pg_blue_databases %}
-              --database="{{ db }}" \
-              {% endfor %}
+              $DB_ARGS \
               --logfile="{{ pg_green_log }}/pg_createsubscriber.log" \
               --timeout="60"
           args:
@@ -343,7 +323,7 @@
     # ------------------------------------------------------------------------
     # ВЕТКА B: классическая инициализация (АКТИВНА при Survey=false)
     # ------------------------------------------------------------------------
-    - name: "ВЕТКА B: initdb + загрузка схемы blue"
+    - name: "ВЕТКА B: initdb + globals + базы + загрузка схемы"
       when: not pg_use_pg_createsubscriber | bool
       block:
 
@@ -365,7 +345,6 @@
             path: "{{ pg_green_data }}"
             state: directory
             owner: "{{ pg_os_user }}"
-            group: "{{ pg_os_user }}"
             mode: "0700"
 
         - name: Инициализация green (initdb)
@@ -438,7 +417,78 @@
               Green на порту {{ pg_green_port }} не готов к подключению.
               Лог: {{ pg_green_log }}/pg_green.log.
 
-        - name: Роль replicator существует на green (pg_dump не переносит роли)
+        # ------------------------------------------------------------------
+        # B-1. Перенос globals (роли и права) blue → green.
+        #     Выполняется ДО создания баз: владельцы баз и объект схемы
+        #     должны существовать до CREATE DATABASE и pg_dump-загрузки.
+        #     Роль replicator переносится globals-ом с паролем blue;
+        #     последующая явная задача создаёт её только при отсутствии
+        #     (fallback, failed_when already exists).
+        # ------------------------------------------------------------------
+        - name: Перенос globals (роли и права) blue → green
+          become_user: "{{ pg_os_user }}"
+          shell: |
+            set -o pipefail
+            {{ pg_old_bindir }}/pg_dumpall -h 127.0.0.1 -p {{ pg_blue_port }} \
+              --globals-only \
+            | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -U postgres
+          args:
+            executable: /bin/bash
+          register: green_globals_load
+          changed_when: green_globals_load.rc == 0
+
+        - name: Globals перенесены на green
+          assert:
+            that: green_globals_load.rc == 0
+            fail_msg: >-
+              Перенос globals завершился с ошибкой rc={{ green_globals_load.rc }}.
+              stderr: {{ green_globals_load.stderr | default('') | trim }}.
+
+        # ------------------------------------------------------------------
+        # B-2. Создание пользовательских баз на green — по каждой базе
+        #     миграции, с OWNER и ENCODING/LC из blue (TEMPLATE template0
+        #     обязателен при явном ENCODING/LC). Идемпотентно по already
+        #     exists (защита на случай частичного повтора).
+        # ------------------------------------------------------------------
+        - name: Создание баз green с параметрами blue (по базам)
+          loop: "{{ pg_blue_databases }}"
+          become_user: "{{ pg_os_user }}"
+          shell: |
+            set -o pipefail
+            OWNER=$({{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c \
+              "SELECT rolname FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+               WHERE d.datname = '{{ item }}'")
+            ENCODING=$({{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c \
+              "SELECT pg_encoding_to_char(encoding) FROM pg_database
+               WHERE datname = '{{ item }}'")
+            LCC=$({{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -d postgres -c \
+              "SELECT datcollate FROM pg_database WHERE datname = '{{ item }}'")
+            {{ pg_new_bindir }}/psql -XAt -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -c \
+              "CREATE DATABASE \"{{ item }}\" OWNER \"$OWNER\" \
+                 ENCODING '$ENCODING' LC_COLLATE '$LCC' LC_CTYPE '$LCC' \
+                 TEMPLATE template0"
+          args:
+            executable: /bin/bash
+          register: green_create_db
+          failed_when: >-
+            green_create_db.rc != 0
+            and 'already exists' not in (green_create_db.stderr | default(''))
+          changed_when: green_create_db.rc == 0
+
+        - name: Отчёт о созданных базах green
+          loop: "{{ green_create_db.results }}"
+          debug:
+            msg: >-
+              База {{ item.item }}: создание
+              {{ 'пропущено (база уже существует)' if item is skipped
+                 else 'выполнено (rc=' ~ (item.rc | default('?')) ~ ')' }}
+
+        # ------------------------------------------------------------------
+        # B-3. Роль replicator на green — fallback после globals
+        #     (pg_dumpall --globals-only переносит её с паролем blue;
+        #     задача срабатывает только если роли нет).
+        # ------------------------------------------------------------------
+        - name: Роль replicator существует на green (fallback)
           become_user: "{{ pg_os_user }}"
           command: >-
             {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -c
@@ -450,26 +500,69 @@
           changed_when: green_replicator_role.rc == 0
           no_log: true
 
-        - name: Загрузка схемы blue на green (pg_dump | psql с контролем ошибок)
+        # ------------------------------------------------------------------
+        # B-4. Загрузка схемы blue на green — ПО КАЖДОЙ БАЗЕ (Job 2351).
+        #     pg_dump без -d читал базу по умолчанию; теперь и dump, и
+        #     загрузка адресуют одноимённые базы. Контроль ошибок: pipefail,
+        #     ON_ERROR_STOP=1 на стороне psql (Job 1918).
+        # ------------------------------------------------------------------
+        - name: Загрузка схемы blue на green (по базам)
+          loop: "{{ pg_blue_databases }}"
           become_user: "{{ pg_os_user }}"
           shell: |
             set -o pipefail
             {{ pg_old_bindir }}/pg_dump --schema-only --no-owner --no-privileges \
               --no-publications --no-subscriptions \
-              -p {{ pg_blue_port }} -U postgres \
-            | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -U postgres
+              -p {{ pg_blue_port }} -U postgres -d {{ item }} \
+            | {{ pg_new_bindir }}/psql -X -v ON_ERROR_STOP=1 -p {{ pg_green_port }} -U postgres -d {{ item }}
           args:
             executable: /bin/bash
           register: green_schema_load
           changed_when: green_schema_load.rc == 0
 
-        - name: Схема blue загружена на green
+        - name: Схема blue загружена на green (по базам)
+          loop: "{{ green_schema_load.results }}"
           assert:
-            that: green_schema_load.rc == 0
+            that: item.rc == 0
             fail_msg: >-
-              Загрузка схемы blue на green завершилась с ошибкой
-              rc={{ green_schema_load.rc }}.
-              stderr: {{ green_schema_load.stderr | default('') | trim }}.
+              Загрузка схемы базы {{ item.item }} на green завершилась с
+              ошибкой rc={{ item.rc }}.
+              stderr: {{ item.stderr | default('') | trim }}.
+
+        # ------------------------------------------------------------------
+        # B-5. Сверка расширений blue → green (по базам).
+        #     Расширения создаются pg_dump-ом при загрузке схемы (пред-
+        #     установка до загрузки давала бы "extension already exists").
+        #     Здесь — контроль: каждое расширение blue присутствует на green.
+        #     Отсутствие = не установлен пакет версии {{ pg_new_version }}.
+        # ------------------------------------------------------------------
+        - name: Список расширений green по базам (после загрузки схемы)
+          loop: "{{ pg_blue_databases }}"
+          become_user: "{{ pg_os_user }}"
+          command: >-
+            {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port }} -d {{ item }} -c
+            "SELECT extname FROM pg_extension ORDER BY 1"
+          register: green_extensions_by_db
+          changed_when: false
+
+        - name: Расширения blue присутствуют на green (по базам)
+          loop: "{{ pg_blue_databases }}"
+          assert:
+            that:
+              (pg_extensions_list[item] | default([]))
+              | difference((green_extensions_by_db.results
+                  | selectattr('item', 'equalto', item)
+                  | map(attribute='stdout_lines') | first) | default([]))
+              | length == 0
+            fail_msg: >-
+              База {{ item }}: на green отсутствуют расширения, имеющиеся
+              на blue: {{ pg_extensions_list[item] | default([]) }} —
+              с списком green:
+              {{ green_extensions_by_db.results
+                 | selectattr('item', 'equalto', item)
+                 | map(attribute='stdout_lines') | first | default([]) }}.
+              Установите недостающие пакеты postgresql-{{ pg_new_version }}
+              и повторите прогон.
 
     # ------------------------------------------------------------------------
     # Финал: результат фазы фиксируется для последующих фаз и отчётов
@@ -477,7 +570,9 @@
     - name: Фиксация результата green_prepare
       set_fact:
         pg_green_prepare_result: >-
-          method={{ 'pg_createsubscriber' if pg_use_pg_createsubscriber | bool else 'initdb+schema' }},
+          method={{ 'pg_createsubscriber' if pg_use_pg_createsubscriber | bool else 'initdb+globals+schema' }},
           green_port={{ pg_green_port }},
           green_data={{ pg_green_data }},
+          databases={{ pg_blue_databases | join(',') }},
+          publications={{ pg_pub_prefix }}_<db> по {{ pg_blue_databases | length }} базам,
           finished_at={{ ansible_date_time.iso8601 }}
