@@ -34,7 +34,20 @@
 #   Перестановка фаз в main.yml вскрыла скрытую зависимость: она была
 #   закодирована фактом, а не вызовом, и жила только в комментарии
 #   «предпроверки (blue уже готов)».
+# Изменения (Job 2477): первое боевое срабатывание гейта 1 по адресу —
+#   стенд остался в пост-cutover-состоянии (green primary на psql1,
+#   green standby на psql2), гейт отсёк прогон за 21 с с changed=0,
+#   до первого вмешательства в конфигурацию. Уточнение диагностики:
+#   задачи «Ранняя проверка», видимые в логе до гейта, — задачи фазы
+#   disk_space_check.yml (первый import в main.yml), read-only;
+#   переопределение pg_blue_data при падении гейта НЕ исполнялось —
+#   оно стоит ниже гейтов и пропускается вместе с остатком плея.
+#   Код задач не менялся; правки — история и формулировка fail_msg.
 # ============================================================================
+
+# Итоговая структура файла: параметры → бинарники → ГЕЙТЫ 1 и 2 → проверки
+# blue → обнаружение баз → определение/переопределение pg_blue_data → …
+# Гейты идут ДО любых SQL-запросов к blue и до переопределения pg_blue_data.
 - name: Контроль входных переменных
   assert:
     that:
@@ -63,7 +76,9 @@
 # Раннее обнаружение data_directory «по факту» (ниже) предполагает, что на
 # pg_blue_port отвечает именно blue; прогон после упавшего cutover'а
 # начинается в пост-cutover-состоянии, где на 5432 отвечает green — и факт
-# «опознаёт» его как blue. Гейты отсекают это до первого SQL-запроса.
+# «опознаёт» его как blue. Гейты отсекают это до первого SQL-запроса к blue.
+# Job 2477: в пост-cutover-сценарии перед гейтами исполняются только
+# read-only задачи (фаза disk_space_check.yml), вмешательства в состояние нет.
 # ----------------------------------------------------------------------------
 - name: Гейт 1 — версия кластера на blue-порту (оба узла, до переопределений)
   become_user: "{{ pg_os_user }}"
@@ -81,16 +96,18 @@
       - (blue_port_version_num.stdout | default('') | trim | int) >= (pg_old_version | int) * 10000
       - (blue_port_version_num.stdout | default('') | trim | int) < ((pg_old_version | int) + 1) * 10000
     fail_msg: >-
-      Job 2459: на {{ inventory_hostname }} порт {{ pg_blue_port }} отвечает не
-      blue-кластером исходной версии. rc={{ blue_port_version_num.rc | default('n/a') }},
+      Гейт 1 (Job 2426/2459/2477): на {{ inventory_hostname }} порт {{ pg_blue_port }}
+      отвечает не blue-кластером исходной версии.
+      rc={{ blue_port_version_num.rc | default('n/a') }},
       server_version_num='{{ blue_port_version_num.stdout | default('?') | trim }}',
       ожидается мажор {{ pg_old_version }}:
       {{ (pg_old_version | int) * 10000 }} <= server_version_num <
       {{ ((pg_old_version | int) + 1) * 10000 }}.
       Патч-релизы легальны (17.12 = 170012), иные мажоры — нет.
-      Стенд в пост-cutover-состоянии прошлого прогона: на psql1 на 5432 работает
-      green (PG {{ pg_new_version }}), blue погашен; на psql2 остался green-standby
-      PG {{ pg_new_version }} вместо blue-standby. Восстановите стенд ДО перезапуска:
+      Наиболее вероятная причина: стенд в пост-cutover-состоянии прошлого
+      прогона — на psql1 на 5432 работает green (PG {{ pg_new_version }}),
+      blue погашен; на psql2 остался green-standby PG {{ pg_new_version }}
+      вместо blue-standby. Восстановите стенд ДО перезапуска:
       1) psql1: остановить green
          ({{ pg_new_bindir }}/pg_ctl -D {{ pg_green_data }} stop -m fast),
          поднять blue ({{ pg_old_bindir }}/pg_ctl -D <blue_data_dir> -l <log> start);
@@ -109,7 +126,7 @@
   assert:
     that: not green_pid_check.stat.exists
     fail_msg: >-
-      Job 2426: в {{ pg_green_data }} существует postmaster.pid —
+      Гейт 2 (Job 2426): в {{ pg_green_data }} существует postmaster.pid —
       на {{ inventory_hostname }} запущен green-инстанс. Это пост-cutover-состояние
       прошлого прогона: wipe-ветка green_prepare/rebuild_standby рассчитана на
       отсутствие работающего green и не останавливает его. Остановите инстанс
