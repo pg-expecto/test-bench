@@ -22,6 +22,18 @@
 #     (blue PG старой версии на psql1 + blue-standby на psql2), каталоги
 #     которых wipe-ветка не трогает, — восстановление выполняется до
 #     перезапуска сценария, руками DBA, без правки роли.
+#
+# Изменения (Job 2459):
+#   - версионный гейт 1 переведён с точного равенства на диапазон мажорной
+#     версии: server_version_num для релиза 17.12 равен 170012, и прежняя
+#     проверка «== pg_old_version*10000» ложно падала на ЗДОРОВОМ стенде,
+#     отсекая каждый патч-релиз, кроме чистого 17.0. Новая проверка —
+#     server_version_num в [pg_old_version*10000; (pg_old_version+1)*10000).
+#     Это фактура эпизода: fail fast на неточном якоре бьёт по здоровому
+#     стенду так же уверенно, как по сломанному — проверка «ожидаемое
+#     значение» обязана различать класс (мажор) и экземпляр (патч);
+#   - fail_msg перекодирован под Job 2459 (по смыслу — тот же сценарий
+#     пост-cutover-состояния).
 # ============================================================================
 - name: Контроль входных переменных
   assert:
@@ -52,6 +64,8 @@
 # pg_blue_port отвечает именно blue; прогон после упавшего cutover'а
 # начинается в пост-cutover-состоянии, где на 5432 отвечает green — и факт
 # «опознаёт» его как blue. Гейты отсекают это до первого SQL-запроса.
+# Job 2459: сравнение версий — по диапазону мажора (патч-релизы легальны),
+# см. шапку файла.
 # ----------------------------------------------------------------------------
 - name: Гейт 1 — версия кластера на blue-порту (оба узла, до переопределений)
   become_user: "{{ pg_os_user }}"
@@ -62,16 +76,20 @@
   changed_when: false
   failed_when: false
 
-- name: Гейт 1 — blue-порт отвечает кластером исходной версии (fail fast)
+- name: Гейт 1 — blue-порт отвечает кластером исходной мажорной версии (fail fast)
   assert:
     that:
       - blue_port_version_num.rc | default(1) == 0
-      - (blue_port_version_num.stdout | default('') | trim | int) == (pg_old_version | int) * 10000
+      - (blue_port_version_num.stdout | default('') | trim | int) >= (pg_old_version | int) * 10000
+      - (blue_port_version_num.stdout | default('') | trim | int) < ((pg_old_version | int) + 1) * 10000
     fail_msg: >-
-      Job 2426: на {{ inventory_hostname }} порт {{ pg_blue_port }} отвечает не
+      Job 2459: на {{ inventory_hostname }} порт {{ pg_blue_port }} отвечает не
       blue-кластером исходной версии. rc={{ blue_port_version_num.rc | default('n/a') }},
       server_version_num='{{ blue_port_version_num.stdout | default('?') | trim }}',
-      ожидается {{ (pg_old_version | int) * 10000 }} (версия {{ pg_old_version }}).
+      ожидается мажор {{ pg_old_version }}
+      (server_version_num в диапазоне [{{ (pg_old_version | int) * 10000 }};
+      {{ ((pg_old_version | int) + 1) * 10000 }}) — патч-релизы легальны,
+      иные мажоры нет).
       Стенд в пост-cutover-состоянии прошлого прогона: на psql1 на 5432 работает
       green (PG {{ pg_new_version }}), blue погашен; на psql2 остался green-standby
       PG {{ pg_new_version }} вместо blue-standby. Восстановите стенд ДО перезапуска:
