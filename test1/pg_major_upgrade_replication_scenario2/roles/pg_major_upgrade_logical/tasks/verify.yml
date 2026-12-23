@@ -37,7 +37,8 @@
     - name: Таблицы присутствуют (целостность данных)
       become_user: "{{ pg_os_user }}"
       command: >-
-        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port_effective }} -c
+        {{ pg_new_bindir }}/psql -XAt -p {{ pg_green_port_effective }}
+        -d {{ pg_verify_database | default('expecto_db') }} -c
         "SELECT count(*) FROM pg_stat_user_tables"
       register: v_tables
       changed_when: false
@@ -45,6 +46,11 @@
     - name: Таблицы на green присутствуют
       assert:
         that: v_tables.stdout | int > 0
+        fail_msg: >-
+          Job 2472: pg_stat_user_tables вернул '{{ v_tables.stdout | trim }}'
+          на green-primary (порт {{ pg_green_port_effective }}). Диагноз прошлого
+          прогона: psql без -d подключался к БД postgres, где таблиц нет —
+          count=0 при непустом кластере. Проверьте адресацию host/port/database.
 
     - name: Streaming-репликация на green активна
       become_user: "{{ pg_os_user }}"
