@@ -5,12 +5,25 @@
 # до ЛЮБЫХ изменений состояния (перезапуск blue, публикации, wipe green).
 # Она задаёт факты pg_blue_size_bytes / pg_green_required_bytes /
 # pg_green_avail_bytes, на которые ссылаются verify и summary.
-- import_tasks: disk_space_check.yml     # ← НОВОЕ: ранняя проверка места до всех фаз (Job 2363)
-- import_tasks: prepare_blue.yml        # wal_level=logical + перезапуск blue ДО preflight
-- import_tasks: preflight.yml           # предпроверки (blue уже готов)
+#
+# Изменение Job 2459: preflight поднят выше prepare_blue.
+# Исторический порядок "prepare_blue -> preflight" (см. комментарий в
+# головном пьесе) подразумевал, что preflight работает на уже подготовленном
+# blue ("blue уже готов"). С введением fail fast-гейтов preflight (гейт 1 —
+# версия blue-кластера на порту, гейт 2 — отсутствие живого green-инстанса)
+# это перестало быть безопасным: в пост-cutover-состоянии стенда
+# prepare_blue успевал применить wal_level=logical и перезапустить
+# green-кластер, ошибочно опознанный как blue, и только потом гейт отсекал
+# прогон. Гейт обязан срабатывать ДО первого вмешательства в конфигурацию.
+# Инварианты prepare_blue ("blue уже готов") не нарушаются: фазы идут
+# последовательно, preflight не меняет состояние, prepare_blue после него
+# получает тот же blue.
+- import_tasks: disk_space_check.yml     # до всех фаз и всех изменений (Job 2363)
+- import_tasks: preflight.yml            # fail fast-гейты ДО вмешательства (Job 2459)
+- import_tasks: prepare_blue.yml         # wal_level=logical + перезапуск blue
 - import_tasks: green_prepare.yml
 - import_tasks: logical_replication.yml
-- import_tasks: lag_monitor.yml         # мультибазовая версия (замена, Job 2362)
+- import_tasks: lag_monitor.yml          # мультибазовая версия (замена, Job 2362)
 - import_tasks: freeze_blue.yml
 - import_tasks: sync_sequences.yml
 - import_tasks: cutover.yml
