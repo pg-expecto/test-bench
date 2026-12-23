@@ -1,4 +1,3 @@
----
 # ============================================================================
 # remediation_replica_identity.yml — ТРЕТИЙ УРОВЕНЬ ЭШЕЛОНИРОВАНИЯ:
 # отчёт и барьер в preflight_obstacles.yml дополняются автоматическим
@@ -27,6 +26,17 @@
 # 'rc'". Заодно изменён changed_when: в цикле доступен item, а не сам
 # регистр; признак изменения — непустой stdout применения.
 #
+# Job (эпизод отчёта): зеркальный дефект Job 2346. У ИСПОЛНЕННОГО пункта
+# ключа skipped НЕТ вообще (он есть только у пропущенных со значением true),
+# поэтому условие ветвления отчёта "if item.skipped" падало на исполненном
+# пункте: "'dict object' has no attribute 'skipped'". Исправление:
+# ветвление защищено "item.skipped | default(false)" — зеркально к
+# защите "item.rc | default('?')". По той же причине в задаче применения
+# чтение item.stdout закрыто default(''): у skipped-пункта детекции поля
+# stdout/stdout_lines отсутствуют так же, как у исполненного отсутствует
+# skipped. Правило: любое чтение поля результата цикла — только через
+# default, независимо от того, о каком классе пунктов идёт речь.
+#
 # Применение идёт транзакциями по одному ALTER: пайп «генерация → psql
 # -d <db>», без отдельного файла на базу (подтверждено ручной серией).
 # После применения детекция в preflight_obstacles.yml выполняется повторно,
@@ -34,7 +44,7 @@
 # ============================================================================
 - name: Применение REPLICA IDENTITY FULL по таблицам без PK (по базам)
   loop: "{{ no_pk_tables.results }}"
-  when: item.stdout | trim | length > 0
+  when: (item.stdout | default('')) | trim | length > 0
   delegate_to: "{{ pg_blue_master }}"
   become_user: "{{ pg_os_user }}"
   shell: |
@@ -53,7 +63,7 @@
   args:
     executable: /bin/bash
   register: ri_remediation
-  changed_when: (item.stdout_lines | default([])) | length > 0
+  changed_when: ((item.stdout | default('')) | trim | length > 0)
 
 - name: Отчёт о применённом remediation (по базам)
   loop: "{{ ri_remediation.results }}"
@@ -63,6 +73,6 @@
     msg: >-
       База {{ item.item }}: remediation
       {{ 'НЕ ПОТРЕБОВАЛСЯ — препятствий не обнаружено (пустая выборка детекции)'
-         if item.skipped else
-         'ПРИМЕНЁН (rc=' ~ (item.rc | default('?')) ~ '); операторы: '
-         ~ ((item.stdout_lines | default([])) | join(' ') | default('(не определён)')) }}
+         if (item.skipped | default(false)) else
+         ('ПРИМЕНЁН (rc=' ~ (item.rc | default('?')) ~ '); операторы: '
+         ~ (item.stdout_lines | default([]) | join(' ') if (item.stdout_lines | default([]) | length > 0) else '(перечень не зафиксирован)')) }}
