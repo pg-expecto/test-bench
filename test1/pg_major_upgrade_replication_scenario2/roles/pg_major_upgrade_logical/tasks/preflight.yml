@@ -43,6 +43,15 @@
 #   переопределение pg_blue_data при падении гейта НЕ исполнялось —
 #   оно стоит ниже гейтов и пропускается вместе с остатком плея.
 #   Код задач не менялся; правки — история и формулировка fail_msg.
+# Изменения (прогон с нуля): удалён ранний sanity-блок wal_level
+#   («wal_level = logical на blue (sanity-проверка после prepare_blue)»
+#   и «wal_level подтверждён для логической репликации»). На тёплом стенде
+#   assert проходил из-за накопленного состояния (ALTER SYSTEM первого
+#   прогона серии), на чистом — падал на 33-й секунде, до того как фаза
+#   prepare_blue успевала установить параметр: проверка «после prepare_blue»
+#   физически стояла ДО prepare_blue. Проверка wal_level полностью покрыта
+#   финальным assert в prepare_blue.yml («wal_level = logical подтверждён»,
+#   после установщика и рестарта) — дубликат в preflight ценности не добавлял.
 # ============================================================================
 
 # Итоговая структура файла: параметры → бинарники → ГЕЙТЫ 1 и 2 → проверки
@@ -243,26 +252,11 @@
       На blue-primary нет standby в streaming — репликация нарушена до миграции.
 
 # ----------------------------------------------------------------------------
-# Требования логической репликации к blue (мультибазовые)
+# Требования логической репликации к blue (мультибазовые).
+# wal_level здесь НЕ проверяется (см. запись об изменении в шапке):
+# установку и подтверждение wal_level выполняет фаза prepare_blue.yml —
+# финальный assert после установщика и рестарта blue-primary.
 # ----------------------------------------------------------------------------
-- name: wal_level = logical на blue (sanity-проверка после prepare_blue)
-  when: pg_is_blue_master | bool
-  become_user: "{{ pg_os_user }}"
-  command: >-
-    {{ pg_old_bindir }}/psql -XAt -p {{ pg_blue_port }} -c
-    "SHOW wal_level"
-  register: blue_wal_level
-  changed_when: false
-
-- name: wal_level подтверждён для логической репликации
-  when: pg_is_blue_master | bool
-  assert:
-    that: blue_wal_level.stdout | trim == 'logical'
-    fail_msg: >-
-      wal_level = {{ blue_wal_level.stdout | trim }}, требуется 'logical'.
-      Фаза prepare_blue должна была установить его. Проверьте:
-      pg_settings, лог {{ pg_blue_log }}/pg_blue.log, статус blue.
-
 # Мультибазово (Job 2328/2330): каждому CREATE SUBSCRIPTION нужен свой
 # репликационный слот — по одному на каждую базу миграции
 # (pg_blue_databases обнаружена выше в discover_databases.yml),
