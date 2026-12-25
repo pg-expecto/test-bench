@@ -4,3 +4,10 @@ BACKUP_ROOT={{ pg_backup_dir }}
 CHAIN_RETENTION_DAYS={{ backup_chain_retention_days }}
 PGPORT={{ pg_port }}
 PGUSER={{ pg_replication_user }}
+
+# Каталог WAL-архива — тот же путь, что в archive_command
+WAL_ARCHIVE_DIR={{ wal_archive_dir }}
+# Очистка WAL-архива после успешного бэкапа: 1 — включена, 0 — выключена
+WAL_ARCHIVE_CLEANUP_ENABLED={{ wal_archive_cleanup_enabled }}
+# Пробный прогон очистки (dry-run): 1 — только показать кандидатов на удаление
+WAL_ARCHIVE_CLEANUP_DRY_RUN={{ wal_archive_cleanup_dry_run }}
