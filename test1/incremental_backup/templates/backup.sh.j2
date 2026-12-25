@@ -78,13 +78,13 @@ source "{{ pg_scripts_dir }}/backup.ini"
 # ---------------------------------------------------------------------------
 PG_BIN=""
 for pgbin in /usr/lib/postgresql/{{ pg_version }}/bin /usr/pgsql-{{ pg_version }}/bin; do
-    if [[ -x "$pgbin/pg_basebackup" && -x "$pgbin/pg_verifybackup" && -x "$pgbin/pg_combinebackup" ]]; then
+    if [[ -x "$pgbin/pg_basebackup" && -x "$pgbin/pg_verifybackup" && -x "$pgbin/pg_combinebackup" && -x "$pgbin/pg_archivecleanup" ]]; then
         PG_BIN="$pgbin"
         break
     fi
 done
 if [[ -z "$PG_BIN" ]]; then
-    echo "ERROR: утилиты PostgreSQL {{ pg_version }} (pg_basebackup, pg_verifybackup, pg_combinebackup) не найдены" >&2
+    echo "ERROR: утилиты PostgreSQL {{ pg_version }} (pg_basebackup, pg_verifybackup, pg_combinebackup, pg_archivecleanup) не найдены" >&2
     exit 1
 fi
 echo "PG_BIN=$PG_BIN"
@@ -94,6 +94,15 @@ CHAIN_RETENTION_DAYS="{{ backup_chain_retention_days }}"
 PGPORT="{{ pg_port }}"
 PGUSER="{{ pg_replication_user }}"
 PG_DATA_DIR="{{ pg_data_dir }}"
+
+# ---------------------------------------------------------------------------
+# Параметры очистки WAL-архива.
+# Значения из роли переопределяют одноимённые переменные backup.ini.
+# ---------------------------------------------------------------------------
+WAL_ARCHIVE_DIR="{{ wal_archive_dir }}"
+WAL_ARCHIVE_CLEANUP_ENABLED="{{ wal_archive_cleanup_enabled }}"
+WAL_ARCHIVE_CLEANUP_DRY_RUN="{{ wal_archive_cleanup_dry_run }}"
+
 BACKUP_TIMESTAMP=$(date +%Y%m%dT%H%M)
 MARKER_FILE="$BACKUP_ROOT/.force_full"
 
@@ -195,6 +204,53 @@ fi
 
 "$PG_BIN/pg_verifybackup" "$target_dir/data"
 echo "pg_verifybackup: УСПЕШНО"
+
+# ---------------------------------------------------------------------------
+# Очистка WAL-архива после успешной верификации бэкапа.
+#
+# Граница очистки — стартовый сегмент самой старой сохранённой цепочки:
+# pg_archivecleanup удаляет только сегменты, логически предшествующие ей,
+# поэтому WAL, необходимый для восстановления любой живой цепочки и PITR,
+# не затрагивается. WAL от удалённых cleanup_backups.sh цепочек вычищается
+# на следующем прогоне бэкапа.
+#
+# Файлы истории линий времени (*.history) и истории бэкапов (*.backup)
+# pg_archivecleanup по умолчанию не удаляет.
+#
+# Сбой очистки не превращает успешный бэкап в ошибку — только WARNING:
+# очистка является побочным эффектом, а не частью результата бэкапа.
+# ---------------------------------------------------------------------------
+if [[ "${WAL_ARCHIVE_CLEANUP_ENABLED:-0}" == "1" && -n "${WAL_ARCHIVE_DIR:-}" && -d "${WAL_ARCHIVE_DIR:-}" ]]; then
+    oldest_chain="$(find "$BACKUP_ROOT" -maxdepth 1 -type d -name 'full_*' 2>/dev/null | sort | head -n1 || true)"
+    if [[ -n "$oldest_chain" && -f "$oldest_chain/data/backup_label" ]]; then
+        # backup_label: "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)"
+        start_segment="$(sed -nE 's/^START WAL LOCATION:[[:space:]]*[0-9A-Fa-f]+\/[0-9A-Fa-f]+[[:space:]]*\(file[[:space:]]+([0-9A-Fa-f]+)\).*/\1/p' \
+            "$oldest_chain/data/backup_label" | head -n1)"
+        if [[ -n "$start_segment" && "$start_segment" =~ ^[0-9A-Fa-f]{24}$ ]]; then
+            # Список кандидатов на удаление (pg_archivecleanup -n ничего не удаляет)
+            cleanup_list="$("$PG_BIN/pg_archivecleanup" -n "$WAL_ARCHIVE_DIR" "$start_segment" 2>/dev/null || true)"
+            if [[ -n "$cleanup_list" ]]; then
+                echo "$cleanup_list"
+            else
+                echo "Сегментов WAL старше $start_segment в $WAL_ARCHIVE_DIR нет — удалять нечего"
+            fi
+            if [[ "${WAL_ARCHIVE_CLEANUP_DRY_RUN:-0}" == "1" ]]; then
+                log "Очистка WAL-архива выполнена в режиме dry-run — файлы не удалены"
+            else
+                log "Очистка WAL-архива $WAL_ARCHIVE_DIR до сегмента $start_segment"
+                if "$PG_BIN/pg_archivecleanup" "$WAL_ARCHIVE_DIR" "$start_segment" >/dev/null; then
+                    log "Очистка WAL-архива завершена"
+                else
+                    echo "WARNING: pg_archivecleanup завершился с ошибкой — WAL-архив не очищен, бэкап не затронут" >&2
+                fi
+            fi
+        else
+            echo "WARNING: не удалось извлечь стартовый сегмент из $oldest_chain/data/backup_label — WAL-архив не очищен" >&2
+        fi
+    else
+        echo "WARNING: не найдена цепочка full_* с backup_label — WAL-архив не очищен" >&2
+    fi
+fi
 
 # ---------------------------------------------------------------------------
 # Удаление маркерного файла после успешного полного бэкапа.
