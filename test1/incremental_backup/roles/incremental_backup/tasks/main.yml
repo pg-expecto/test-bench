@@ -9,6 +9,22 @@
 - name: Очистка временных файлов в каталоге данных PostgreSQL
   ansible.builtin.import_tasks: cleanup_temp.yml
 
+# Валидация перед деплоем скриптов: backup.sh очищает WAL-архив,
+# поэтому каталог должен существовать к моменту первого запуска бэкапа.
+- name: Проверка каталога WAL-архива
+  ansible.builtin.stat:
+    path: "{{ wal_archive_dir }}"
+  register: wal_archive_dir_stat
+
+- name: Каталог WAL-архива должен существовать и быть каталогом
+  ansible.builtin.assert:
+    that:
+      - wal_archive_dir_stat.stat.exists
+      - wal_archive_dir_stat.stat.isdir
+    fail_msg: >-
+      Каталог WAL-архива {{ wal_archive_dir }} не найден или не является каталогом.
+      Проверьте переменные archive_dir / wal_archive_dir и точку монтирования /archive.
+
 - name: Размещение скриптов резервного копирования
   ansible.builtin.import_tasks: scripts.yml
 
