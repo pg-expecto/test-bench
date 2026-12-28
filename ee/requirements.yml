@@ -1,5 +1,0 @@
----
-collections:
-  - name: community.postgresql
-    version: "3.14.2"   # пиновать, а не >=, чтобы сборка была воспроизводимой
-
