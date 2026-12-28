@@ -1,4 +1,5 @@
----
 collections:
   - name: community.postgresql
-    version: ">=3.0.0"
+    type: git
+    source: https://github.com/ansible-collections/community.postgresql.git
+    version: ">=3.0.0"  # или укажите конкретный тег/ветку, например "3.2.0" или "main"
