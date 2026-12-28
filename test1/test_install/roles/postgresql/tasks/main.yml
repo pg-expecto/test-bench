@@ -15,6 +15,7 @@
       [pg_role] RAM host: {{ ansible_memtotal_mb }} MiB ->
       shared_buffers = {{ pg_shared_buffers }},
       effective_cache_size = {{ pg_effective_cache_size }}
+      wal_compression = {{ pg_wal_compression }}
 
 - name: Установка пакетов и репозитория PGDG
   ansible.builtin.include_tasks: install.yml
