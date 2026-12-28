@@ -53,7 +53,7 @@
         FROM pg_settings
         WHERE name IN (
           'data_directory','config_file','hba_file','ident_file',
-          'shared_preload_libraries','shared_buffers','effective_cache_size',
+          'shared_preload_libraries','shared_buffers','effective_cache_size', 'wal_compression'
           'max_connections','wal_keep_size','logging_collector',
           'log_directory','log_destination','listen_addresses','port'
         )
