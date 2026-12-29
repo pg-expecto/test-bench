@@ -16,6 +16,7 @@
       shared_buffers = {{ pg_shared_buffers }},
       effective_cache_size = {{ pg_effective_cache_size }}
       wal_compression = {{ pg_wal_compression }}
+      data_checksums = {{ pg_data_checksums }}
 
 - name: Установка пакетов и репозитория PGDG
   ansible.builtin.include_tasks: install.yml
