@@ -1,5 +1,9 @@
+# collections:
+#  - name: community.postgresql
+#    type: git
+#    source: https://github.com/ansible-collections/community.postgresql.git
+#    version: "5.1.5"
+---
 collections:
   - name: community.postgresql
-    type: git
-    source: https://github.com/ansible-collections/community.postgresql.git
     version: "5.1.5"
