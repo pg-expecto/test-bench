@@ -12,6 +12,10 @@
 #
 #   Во время окна нагрузочного теста (флаг WAL_ARCHIVE_SUSPENDED в каталоге
 #   теста) бэкап пропускается с кодом 0 — архивация WAL в окне приостановлена.
+#
+#   После успешного бэкапа (если включено в backup.ini) выполняется очистка
+#   WAL-архива: удаляются сегменты старше самой старой сохранённой цепочки
+#   full_* через pg_archivecleanup (сначала dry-run в лог, затем удаление).
 
 set -euo pipefail
 
@@ -118,6 +122,14 @@ CHAIN_RETENTION_DAYS="{{ backup_chain_retention_days }}"
 PGPORT="{{ pg_port }}"
 PGUSER="{{ pg_replication_user }}"
 PG_DATA_DIR="{{ pg_data_dir }}"
+
+# WAL_ARCHIVE_DIR, WAL_ARCHIVE_CLEANUP_ENABLED и WAL_ARCHIVE_CLEANUP_DRY_RUN
+# приходят из backup.ini. Fallback ниже — страховка для старого ini,
+# где этих строк ещё нет.
+WAL_ARCHIVE_DIR="${WAL_ARCHIVE_DIR:-/archive/pg_wal}"
+WAL_ARCHIVE_CLEANUP_ENABLED="${WAL_ARCHIVE_CLEANUP_ENABLED:-1}"
+WAL_ARCHIVE_CLEANUP_DRY_RUN="${WAL_ARCHIVE_CLEANUP_DRY_RUN:-0}"
+
 BACKUP_TIMESTAMP=$(date +%Y%m%dT%H%M)
 MARKER_FILE="$BACKUP_ROOT/.force_full"
 
@@ -219,6 +231,77 @@ fi
 
 "$PG_BIN/pg_verifybackup" "$target_dir/data"
 echo "pg_verifybackup: УСПЕШНО"
+
+# ---------------------------------------------------------------------------
+# Очистка WAL-архива.
+#
+# PostgreSQL никогда не удаляет сегменты из каталога archive_command:
+# ротация max_wal_size/wal_keep_size действует только внутри PGDATA/pg_wal,
+# ретеншен внешнего архива — задача этапа бэкапа.
+#
+# Правило: WAL до старта САМОЙ СТАРОЙ сохранённой цепочки full_* не нужен
+# ни одной живой цепочке (бэкапы с --wal-method=stream самодостаточны,
+# архив нужен только для PITR между копиями). Границей служит сегмент
+# из строки START WAL LOCATION в backup_label самой старой цепочки:
+# pg_archivecleanup удаляет всё строго старше неё, включая парные
+# файлы *.backup; файлы *.history таймлайнов не трогает.
+#
+# Порядок: сначала dry-run (-n) в лог, затем реальное удаление
+# (если WAL_ARCHIVE_CLEANUP_DRY_RUN=1 — только dry-run).
+# Инкрементальные бэкапы границу не сдвигают: она считается только
+# по каталогам full_*, поэтому очистка безопасна на каждом запуске.
+# Ошибка очистки не переводит успешный бэкап в failed — только
+# предупреждение: сам бэкап цел, чистку можно повторить позже.
+# ---------------------------------------------------------------------------
+cleanup_wal_archive() {
+    if [[ "$WAL_ARCHIVE_CLEANUP_ENABLED" != "1" ]]; then
+        log "Очистка WAL-архива отключена (WAL_ARCHIVE_CLEANUP_ENABLED=$WAL_ARCHIVE_CLEANUP_ENABLED) — пропущена"
+        return 0
+    fi
+
+    if [[ ! -d "$WAL_ARCHIVE_DIR" ]]; then
+        echo "WARNING: каталог WAL-архива $WAL_ARCHIVE_DIR не найден — очистка пропущена" >&2
+        return 0
+    fi
+    if [[ ! -x "$PG_BIN/pg_archivecleanup" ]]; then
+        echo "WARNING: $PG_BIN/pg_archivecleanup не найден — очистка WAL-архива пропущена" >&2
+        return 0
+    fi
+
+    local oldest_full wal_segment
+    oldest_full=$(find "$BACKUP_ROOT" -maxdepth 1 -type d -name 'full_*' 2>/dev/null | sort | head -n1)
+    if [[ -z "$oldest_full" || ! -f "$oldest_full/data/backup_label" ]]; then
+        echo "WARNING: не найдена самая старая цепочка full_* с backup_label — очистка WAL-архива пропущена" >&2
+        return 0
+    fi
+
+    wal_segment=$(grep '^START WAL LOCATION' "$oldest_full/data/backup_label" \
+        | sed -n 's/.*(file \([0-9A-Fa-f]\{24\}\)).*/\1/p' \
+        | head -n1)
+    if [[ -z "$wal_segment" ]]; then
+        echo "WARNING: в $oldest_full/data/backup_label нет строки START WAL LOCATION — очистка WAL-архива пропущена" >&2
+        return 0
+    fi
+
+    log "Очистка WAL-архива: граница $wal_segment (из $oldest_full), dry-run:"
+    if ! "$PG_BIN/pg_archivecleanup" -n "$WAL_ARCHIVE_DIR" "$wal_segment"; then
+        echo "WARNING: dry-run pg_archivecleanup завершился с ошибкой — архив не тронут" >&2
+        return 0
+    fi
+
+    if [[ "$WAL_ARCHIVE_CLEANUP_DRY_RUN" == "1" ]]; then
+        log "WAL_ARCHIVE_CLEANUP_DRY_RUN=1 — реальное удаление не выполнено"
+        return 0
+    fi
+
+    if "$PG_BIN/pg_archivecleanup" "$WAL_ARCHIVE_DIR" "$wal_segment"; then
+        log "Очистка WAL-архива: сегменты старше $wal_segment удалены"
+    else
+        echo "WARNING: очистка WAL-архива не выполнена — архив не тронут (бэкап успешен)" >&2
+    fi
+}
+
+cleanup_wal_archive
 
 # ---------------------------------------------------------------------------
 # Удаление маркерного файла после успешного полного бэкапа.
